@@ -694,10 +694,18 @@ pub struct ArchiveEntryInfo {
     pub crc32: Option<String>,
 }
 
-/// Inspect `.zip`, `.7z`, `.rar` contents via `7z l -slt` without extracting the archive.
+fn sevenzip_bin() -> &'static str {
+    if Path::new("/usr/bin/7zz").exists() {
+        "7zz"
+    } else {
+        "7z"
+    }
+}
+
+/// Inspect `.zip`, `.7z`, `.rar` contents via `7zz`/`7z l -slt` without extracting the archive.
 /// Returns list of files inside (with their uncompressed CRC32!).
 pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
-    let output = match Command::new("7z")
+    let output = match Command::new(sevenzip_bin())
         .arg("l")
         .arg("-slt")
         .arg("-ba")
@@ -761,7 +769,7 @@ pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
 
 /// Extract only the first `max_bytes` of a specific file inside an archive into memory using `7z e -so`.
 fn peek_archive_entry_bytes(archive_path: &Path, inner_path: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    let mut child = Command::new("7z")
+    let mut child = Command::new(sevenzip_bin())
         .arg("e")
         .arg("-so")
         .arg(archive_path)
