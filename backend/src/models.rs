@@ -4,15 +4,44 @@ use serde::{Deserialize, Serialize};
 pub struct User {
     pub id: i64,
     pub username: String,
+    pub display_name: Option<String>,
     pub role: String, // "admin" or "user"
     pub can_download: bool,
     pub can_import: bool,
     pub can_edit_metadata: bool,
     pub can_delete: bool,
+    pub totp_enabled: bool,
     pub blocked_until: Option<String>,
     pub block_reason: Option<String>,
     pub last_login_at: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: i64,
+    pub username: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub role: String,
+    pub can_download: bool,
+    pub can_import: bool,
+    pub can_edit_metadata: bool,
+    pub can_delete: bool,
+    pub totp_enabled: bool,
+    pub recovery_codes_remaining: usize,
+    pub passkeys_count: i64,
+    pub created_at: String,
+    pub last_login_at: Option<String>,
+    pub recent_activity: Vec<AuditLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyInfo {
+    pub id: i64,
+    pub label: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

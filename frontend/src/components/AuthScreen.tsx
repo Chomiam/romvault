@@ -1,7 +1,18 @@
 import React, { useState } from 'react';
-import { Gamepad2, Lock, ShieldCheck, Sparkles, User as UserIcon, Wifi } from 'lucide-react';
+import {
+  ArrowLeft,
+  Fingerprint,
+  Gamepad2,
+  Lock,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  User as UserIcon,
+  Wifi,
+} from 'lucide-react';
 import { api } from '../api';
 import type { User } from '../types';
+import { getPasskeyCredential, isWebAuthnSupported } from '../webauthn';
 
 interface Props {
   needsSetup: boolean;
@@ -13,7 +24,15 @@ export const AuthScreen: React.FC<Props> = ({ needsSetup, onAuthenticated }) => 
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [loading, setLoading] = useState(false);
+  const [passkeyLoading, setPasskeyLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Step 2: TOTP Challenge
+  const [totpChallengeToken, setTotpChallengeToken] = useState<string | null>(null);
+  const [totpUsername, setTotpUsername] = useState<string>('');
+  const [totpCode, setTotpCode] = useState('');
+
+  const webAuthnAvailable = isWebAuthnSupported();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,14 +45,60 @@ export const AuthScreen: React.FC<Props> = ({ needsSetup, onAuthenticated }) => 
 
     setLoading(true);
     try {
-      const res = needsSetup
-        ? await api.setupAdmin(username, password)
-        : await api.login(username, password);
-      onAuthenticated(res.user);
+      if (needsSetup) {
+        const res = await api.setupAdmin(username, password);
+        onAuthenticated(res.user);
+      } else {
+        const res = await api.login(username, password);
+        if (res.requires_totp && res.challenge_token) {
+          setTotpChallengeToken(res.challenge_token);
+          setTotpUsername(res.username || username);
+          setTotpCode('');
+        } else if (res.user) {
+          onAuthenticated(res.user);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur de connexion');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleTotpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!totpChallengeToken) return;
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await api.loginTotp(totpChallengeToken, totpCode);
+      onAuthenticated(res.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Code invalide');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePasskeyLogin = async () => {
+    setError(null);
+    if (!webAuthnAvailable) {
+      setError(
+        'Les clés d’authentification (Passkeys) nécessitent une connexion HTTPS ou localhost.'
+      );
+      return;
+    }
+
+    setPasskeyLoading(true);
+    try {
+      const start = await api.passkeyLoginStart(username.trim() || undefined);
+      const credential = await getPasskeyCredential(start.options);
+      const res = await api.passkeyLoginFinish(start.challenge_id, credential);
+      onAuthenticated(res.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Échec de la connexion par clé');
+    } finally {
+      setPasskeyLoading(false);
     }
   };
 
@@ -59,106 +124,197 @@ export const AuthScreen: React.FC<Props> = ({ needsSetup, onAuthenticated }) => 
         </div>
 
         <div className="glass-card rounded-2xl p-7 shadow-2xl">
-          {needsSetup ? (
-            <div className="mb-6">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs font-medium mb-3">
-                <Wifi className="w-3.5 h-3.5" />
-                Premier lancement réseau local
+          {totpChallengeToken ? (
+            <>
+              <div className="mb-6">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs font-medium mb-3">
+                  <Smartphone className="w-3.5 h-3.5" />
+                  Vérification en 2 étapes
+                </div>
+                <h2 className="text-xl font-bold text-white">Code de sécurité (2FA)</h2>
+                <p className="text-sm text-slate-400 mt-1">
+                  Saisissez le code à 6 chiffres généré par votre application pour{' '}
+                  <span className="text-white font-medium">{totpUsername}</span>, ou un code de
+                  secours.
+                </p>
               </div>
-              <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                <ShieldCheck className="w-5 h-5 text-violet-400" />
-                Créer le compte Administrateur
-              </h2>
-              <p className="text-sm text-slate-400 mt-1">
-                Configurez le premier compte administrateur pour sécuriser l’accès à votre bibliothèque sur le réseau local.
-              </p>
-            </div>
-          ) : (
-            <div className="mb-6">
-              <h2 className="text-xl font-bold text-white">Connexion</h2>
-              <p className="text-sm text-slate-400 mt-1">
-                Connectez-vous pour accéder à vos consoles et ROMs.
-              </p>
-            </div>
-          )}
 
-          {error && (
-            <div className="mb-4 px-4 py-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm">
-              {error}
-            </div>
-          )}
+              {error && (
+                <div className="mb-4 px-4 py-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm">
+                  {error}
+                </div>
+              )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                Nom d’utilisateur
-              </label>
-              <div className="relative">
-                <UserIcon className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  required
-                  minLength={3}
-                  autoFocus
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder={needsSetup ? 'admin' : 'Votre identifiant'}
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                Mot de passe
-              </label>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition"
-                />
-              </div>
-            </div>
-
-            {needsSetup && (
-              <div>
-                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                  Confirmer le mot de passe
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <form onSubmit={handleTotpSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Code TOTP ou code de secours
+                  </label>
                   <input
-                    type="password"
+                    type="text"
                     required
-                    minLength={6}
-                    value={confirm}
-                    onChange={(e) => setConfirm(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition"
+                    autoFocus
+                    autoComplete="one-time-code"
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value)}
+                    placeholder="123456 ou XXXX-XXXX"
+                    className="w-full px-4 py-3 rounded-xl bg-slate-950/70 border border-white/10 text-white font-mono text-center text-lg tracking-widest placeholder-slate-600 focus:outline-none focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/20 transition"
                   />
                 </div>
-              </div>
-            )}
 
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full mt-2 py-3 px-4 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white font-semibold shadow-lg shadow-violet-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
-            >
-              {loading ? (
-                <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 disabled:opacity-50 text-white font-semibold shadow-lg shadow-emerald-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  {loading ? (
+                    <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4" />
+                  )}
+                  Vérifier et se connecter
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTotpChallengeToken(null);
+                    setTotpCode('');
+                    setError(null);
+                  }}
+                  className="w-full py-2.5 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-sm flex items-center justify-center gap-1.5 transition cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Retour à la connexion
+                </button>
+              </form>
+            </>
+          ) : (
+            <>
+              {needsSetup ? (
+                <div className="mb-6">
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs font-medium mb-3">
+                    <Wifi className="w-3.5 h-3.5" />
+                    Premier lancement réseau local
+                  </div>
+                  <h2 className="text-xl font-bold text-white flex items-center gap-2">
+                    <ShieldCheck className="w-5 h-5 text-violet-400" />
+                    Créer le compte Administrateur
+                  </h2>
+                  <p className="text-sm text-slate-400 mt-1">
+                    Configurez le premier compte administrateur pour sécuriser l’accès à votre
+                    bibliothèque sur le réseau local.
+                  </p>
+                </div>
               ) : (
-                <Sparkles className="w-4 h-4" />
+                <div className="mb-6">
+                  <h2 className="text-xl font-bold text-white">Connexion</h2>
+                  <p className="text-sm text-slate-400 mt-1">
+                    Connectez-vous pour accéder à vos consoles et ROMs.
+                  </p>
+                </div>
               )}
-              {needsSetup ? 'Initialiser RomVault' : 'Se connecter'}
-            </button>
-          </form>
+
+              {error && (
+                <div className="mb-4 px-4 py-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm">
+                  {error}
+                </div>
+              )}
+
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Nom d’utilisateur
+                  </label>
+                  <div className="relative">
+                    <UserIcon className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      autoFocus
+                      autoComplete="username"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder={needsSetup ? 'admin' : 'Votre identifiant'}
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Mot de passe
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition"
+                    />
+                  </div>
+                </div>
+
+                {needsSetup && (
+                  <div>
+                    <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                      Confirmer le mot de passe
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={confirm}
+                        onChange={(e) => setConfirm(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading || passkeyLoading}
+                  className="w-full mt-2 py-3 px-4 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white font-semibold shadow-lg shadow-violet-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  {loading ? (
+                    <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  {needsSetup ? 'Initialiser RomVault' : 'Se connecter'}
+                </button>
+              </form>
+
+              {!needsSetup && (
+                <div className="mt-5 pt-5 border-t border-white/10">
+                  <button
+                    type="button"
+                    disabled={loading || passkeyLoading}
+                    onClick={handlePasskeyLogin}
+                    className="w-full py-2.5 px-4 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 hover:border-cyan-500/40 disabled:opacity-50 text-slate-200 text-sm font-medium flex items-center justify-center gap-2 transition cursor-pointer"
+                  >
+                    {passkeyLoading ? (
+                      <span className="w-4 h-4 border-2 border-cyan-400/30 border-t-cyan-400 rounded-full animate-spin" />
+                    ) : (
+                      <Fingerprint className="w-4 h-4 text-cyan-400" />
+                    )}
+                    Se connecter avec une clé d’authentification
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         </div>
       </div>
     </div>

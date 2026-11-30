@@ -140,6 +140,18 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
         CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id);
         CREATE INDEX IF NOT EXISTS idx_audit_category ON audit_logs(category);
+
+        CREATE TABLE IF NOT EXISTS webauthn_credentials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            credential_id TEXT NOT NULL UNIQUE,
+            label TEXT NOT NULL,
+            passkey_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_used_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
         ",
     )?;
 
@@ -160,6 +172,11 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     let _ = conn.execute("ALTER TABLE users ADD COLUMN blocked_until TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN block_reason TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN email_enc TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_secret_enc TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_recovery_codes_enc TEXT", []);
     // Ensure existing admin accounts always have full permissions
     let _ = conn.execute(
         "UPDATE users SET can_download = 1, can_import = 1, can_edit_metadata = 1, can_delete = 1 WHERE role = 'admin'",

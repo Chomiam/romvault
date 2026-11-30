@@ -10,11 +10,16 @@ import type {
   GameDetailResponse,
   IgdbTestResult,
   ImportJob,
+  LoginResponse,
   MediaCandidate,
+  PasskeyInfo,
   ScanResult,
   ScreenScraperTestResult,
+  TotpSetupResponse,
+  TotpVerifyResponse,
   UpdateSettingsPayload,
   User,
+  UserProfile,
 } from './types';
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -59,11 +64,66 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   login: (username: string, password: string) =>
-    apiFetch<{ user: User }>('/api/auth/login', {
+    apiFetch<LoginResponse>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
+  loginTotp: (challenge_token: string, code: string) =>
+    apiFetch<{ user: User; token: string }>('/api/auth/login/totp', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_token, code }),
+    }),
+  passkeyLoginStart: (username?: string) =>
+    apiFetch<{ challenge_id: string; options: unknown }>('/api/auth/passkey/login/start', {
+      method: 'POST',
+      body: JSON.stringify({ username: username || null }),
+    }),
+  passkeyLoginFinish: (challenge_id: string, credential: Record<string, unknown>) =>
+    apiFetch<{ user: User; token: string }>('/api/auth/passkey/login/finish', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_id, credential }),
+    }),
   logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  // User Profile, TOTP & Passkeys
+  getProfile: () => apiFetch<UserProfile>('/api/profile'),
+  updateProfile: (payload: { display_name: string | null; email: string | null }) =>
+    apiFetch<UserProfile>('/api/profile', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  changeOwnPassword: (current_password: string, new_password: string) =>
+    apiFetch<{ ok: boolean }>('/api/profile/password', {
+      method: 'PUT',
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+  totpSetup: () => apiFetch<TotpSetupResponse>('/api/profile/totp/setup', { method: 'POST' }),
+  totpVerify: (code: string) =>
+    apiFetch<TotpVerifyResponse>('/api/profile/totp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  totpDisable: (password: string, code: string) =>
+    apiFetch<{ ok: boolean }>('/api/profile/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password, code }),
+    }),
+  listPasskeys: () => apiFetch<PasskeyInfo[]>('/api/profile/passkeys'),
+  deletePasskey: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/api/profile/passkeys/${id}`, { method: 'DELETE' }),
+  passkeyRegisterStart: () =>
+    apiFetch<{ challenge_id: string; options: unknown }>('/api/profile/passkeys/register/start', {
+      method: 'POST',
+    }),
+  passkeyRegisterFinish: (
+    challenge_id: string,
+    label: string,
+    credential: Record<string, unknown>
+  ) =>
+    apiFetch<PasskeyInfo>('/api/profile/passkeys/register/finish', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_id, label, credential }),
+    }),
 
   // Users & Admin Dashboard
   listUsers: () => apiFetch<User[]>('/api/users'),

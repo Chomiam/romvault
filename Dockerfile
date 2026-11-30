@@ -16,7 +16,7 @@ RUN touch src/main.rs && cargo build --release
 
 # Stage 3: Minimal runtime image
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata 7zip \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 tzdata 7zip \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

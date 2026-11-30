@@ -8,6 +8,7 @@ import {
   Shield,
   ShieldCheck,
   UploadCloud,
+  UserCircle,
 } from 'lucide-react';
 import { api } from './api';
 import { AdminDashboardView } from './components/AdminDashboardView';
@@ -16,10 +17,11 @@ import { DashboardView } from './components/DashboardView';
 import { GameDetailModal } from './components/GameDetailModal';
 import { ImportView } from './components/ImportView';
 import { LibraryView } from './components/LibraryView';
+import { ProfileView } from './components/ProfileView';
 import { SettingsView } from './components/SettingsView';
 import type { ConsoleSummary, DashboardStats, ImportJob, User } from './types';
 
-type Tab = 'dashboard' | 'library' | 'import' | 'admin' | 'settings';
+type Tab = 'dashboard' | 'library' | 'import' | 'profile' | 'admin' | 'settings';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -139,6 +141,12 @@ export default function App() {
       visible: canImport,
     },
     {
+      id: 'profile',
+      label: 'Mon Profil',
+      icon: <UserCircle className="w-4 h-4" />,
+      visible: true,
+    },
+    {
       id: 'admin',
       label: 'Administration',
       icon: <ShieldCheck className="w-4 h-4" />,
@@ -228,19 +236,32 @@ export default function App() {
 
         {/* User Profile Footer (Desktop) */}
         <div className="hidden lg:block p-4 border-t border-white/8">
-          <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white/[0.03] border border-white/8">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <div
+            className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition ${
+              tab === 'profile'
+                ? 'bg-violet-600/15 border-violet-500/40'
+                : 'bg-white/[0.03] border-white/8 hover:border-white/20'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+              title="Ouvrir mon profil et sécurité"
+            >
               <div className="w-8 h-8 rounded-lg bg-violet-500/20 border border-violet-500/30 flex items-center justify-center text-violet-300 font-bold text-xs uppercase shrink-0">
-                {user.username[0]}
+                {(user.display_name || user.username)[0]}
               </div>
               <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">{user.username}</div>
+                <div className="text-xs font-semibold text-white truncate">
+                  {user.display_name || user.username}
+                </div>
                 <div className="text-[10px] text-slate-400 flex items-center gap-1">
                   {isAdmin && <Shield className="w-2.5 h-2.5 text-violet-400" />}
                   {isAdmin ? 'Administrateur' : 'Utilisateur'}
                 </div>
               </div>
-            </div>
+            </button>
             <button
               onClick={handleLogout}
               className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-rose-300 transition cursor-pointer"
@@ -286,6 +307,22 @@ export default function App() {
             jobs={jobs}
             onJobsChanged={refreshJobs}
             onOpenGame={(id) => setSelectedGameId(id)}
+          />
+        )}
+
+        {tab === 'profile' && (
+          <ProfileView
+            onProfileChanged={(p) =>
+              setUser((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      display_name: p.display_name,
+                      totp_enabled: p.totp_enabled,
+                    }
+                  : prev
+              )
+            }
           />
         )}
 

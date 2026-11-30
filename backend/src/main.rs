@@ -11,6 +11,7 @@ mod retroachievements;
 mod routes;
 mod scanner;
 mod scraper;
+mod security;
 mod systems;
 
 use axum::{
@@ -68,7 +69,26 @@ async fn main() -> anyhow::Result<()> {
         .route("/auth/status", get(auth::auth_status))
         .route("/auth/setup", post(auth::setup_admin))
         .route("/auth/login", post(auth::login))
+        .route("/auth/login/totp", post(security::login_totp))
+        .route("/auth/passkey/login/start", post(security::passkey_login_start))
+        .route("/auth/passkey/login/finish", post(security::passkey_login_finish))
         .route("/auth/logout", post(auth::logout))
+        // User Profile, TOTP & Passkeys
+        .route("/profile", get(security::get_profile).put(security::update_profile))
+        .route("/profile/password", put(security::change_own_password))
+        .route("/profile/totp/setup", post(security::totp_setup))
+        .route("/profile/totp/verify", post(security::totp_verify))
+        .route("/profile/totp/disable", post(security::totp_disable))
+        .route("/profile/passkeys", get(security::list_passkeys))
+        .route("/profile/passkeys/{id}", delete(security::delete_passkey))
+        .route(
+            "/profile/passkeys/register/start",
+            post(security::passkey_register_start),
+        )
+        .route(
+            "/profile/passkeys/register/finish",
+            post(security::passkey_register_finish),
+        )
         .route("/users", get(auth::list_users).post(auth::create_user))
         .route("/users/{id}/password", put(auth::update_password))
         .route("/users/{id}", delete(auth::delete_user))

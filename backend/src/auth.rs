@@ -22,23 +22,25 @@ use crate::AppState;
 
 const COOKIE_NAME: &str = "romvault_session";
 
-const USER_SELECT_COLS: &str = "id, username, role, can_download, can_import, can_edit_metadata, can_delete, blocked_until, block_reason, last_login_at, created_at";
+pub(crate) const USER_SELECT_COLS: &str = "id, username, display_name, role, can_download, can_import, can_edit_metadata, can_delete, totp_enabled, blocked_until, block_reason, last_login_at, created_at";
 
-fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
-    let role: String = r.get(2)?;
+pub(crate) fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
+    let role: String = r.get(3)?;
     let is_admin = role == "admin";
     Ok(User {
         id: r.get(0)?,
         username: r.get(1)?,
+        display_name: r.get(2)?,
         role,
-        can_download: is_admin || r.get::<_, i64>(3).unwrap_or(1) != 0,
-        can_import: is_admin || r.get::<_, i64>(4).unwrap_or(0) != 0,
-        can_edit_metadata: is_admin || r.get::<_, i64>(5).unwrap_or(0) != 0,
-        can_delete: is_admin || r.get::<_, i64>(6).unwrap_or(0) != 0,
-        blocked_until: r.get(7)?,
-        block_reason: r.get(8)?,
-        last_login_at: r.get(9)?,
-        created_at: r.get(10)?,
+        can_download: is_admin || r.get::<_, i64>(4).unwrap_or(1) != 0,
+        can_import: is_admin || r.get::<_, i64>(5).unwrap_or(0) != 0,
+        can_edit_metadata: is_admin || r.get::<_, i64>(6).unwrap_or(0) != 0,
+        can_delete: is_admin || r.get::<_, i64>(7).unwrap_or(0) != 0,
+        totp_enabled: r.get::<_, i64>(8).unwrap_or(0) != 0,
+        blocked_until: r.get(9)?,
+        block_reason: r.get(10)?,
+        last_login_at: r.get(11)?,
+        created_at: r.get(12)?,
     })
 }
 
@@ -61,6 +63,8 @@ pub struct Claims {
     pub username: String,
     pub role: String,
     pub exp: usize,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +112,7 @@ pub fn create_token(user: &User, secret: &str) -> Result<String, String> {
         username: user.username.clone(),
         role: user.role.clone(),
         exp,
+        scope: Some("session".to_string()),
     };
     encode(
         &Header::default(),
@@ -115,6 +120,37 @@ pub fn create_token(user: &User, secret: &str) -> Result<String, String> {
         &EncodingKey::from_secret(secret.as_bytes()),
     )
     .map_err(|e| e.to_string())
+}
+
+pub fn create_totp_challenge_token(user: &User, secret: &str) -> Result<String, String> {
+    let exp = (Utc::now() + Duration::minutes(5)).timestamp() as usize;
+    let claims = Claims {
+        sub: user.id,
+        username: user.username.clone(),
+        role: user.role.clone(),
+        exp,
+        scope: Some("totp_challenge".to_string()),
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn verify_totp_challenge_token(token: &str, secret: &str) -> Option<Claims> {
+    let data = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::default(),
+    )
+    .ok()?;
+    if data.claims.scope.as_deref() == Some("totp_challenge") {
+        Some(data.claims)
+    } else {
+        None
+    }
 }
 
 fn extract_token_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -147,6 +183,11 @@ fn decode_user(headers: &HeaderMap, state: &AppState) -> Result<AuthUser, Option
     ) else {
         return Err(None);
     };
+
+    // Never allow a short-lived TOTP challenge token to act as a session token
+    if matches!(data.claims.scope.as_deref(), Some(s) if s != "session") {
+        return Err(None);
+    }
 
     let Ok(conn) = state.db.get() else {
         return Err(None);
@@ -220,7 +261,7 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
     }
 }
 
-fn build_session_cookie(token: &str) -> HeaderValue {
+pub(crate) fn build_session_cookie(token: &str) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "{}={}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}",
         COOKIE_NAME,
@@ -343,11 +384,13 @@ pub async fn setup_admin(
     let user = User {
         id,
         username: username.clone(),
+        display_name: None,
         role: "admin".to_string(),
         can_download: true,
         can_import: true,
         can_edit_metadata: true,
         can_delete: true,
+        totp_enabled: false,
         blocked_until: None,
         block_reason: None,
         last_login_at: Some(now.clone()),
@@ -414,7 +457,7 @@ pub async fn login(
         USER_SELECT_COLS
     );
     let row: Result<(User, String), _> = conn.query_row(&sql, params![req.username.trim()], |r| {
-        Ok((row_to_user(r)?, r.get::<_, String>(11)?))
+        Ok((row_to_user(r)?, r.get::<_, String>(13)?))
     });
 
     let (mut user, pw_hash) = match row {
@@ -456,6 +499,29 @@ pub async fn login(
             )
         };
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
+
+    // If TOTP 2FA is enabled, return a short-lived challenge token without setting the session cookie yet
+    if user.totp_enabled {
+        let challenge_token = match create_totp_challenge_token(&user, &state.config.jwt_secret) {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+                    .into_response()
+            }
+        };
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "requires_totp": true,
+                "challenge_token": challenge_token,
+                "username": user.username
+            })),
+        )
+            .into_response();
     }
 
     let now = Utc::now().to_rfc3339();
@@ -640,11 +706,13 @@ pub async fn create_user(
         Json(User {
             id,
             username,
+            display_name: None,
             role: role.to_string(),
             can_download,
             can_import,
             can_edit_metadata,
             can_delete,
+            totp_enabled: false,
             blocked_until: None,
             block_reason: None,
             last_login_at: None,

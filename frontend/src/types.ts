@@ -1,15 +1,61 @@
 export interface User {
   id: number;
   username: string;
+  display_name: string | null;
   role: 'admin' | 'user' | string;
   can_download: boolean;
   can_import: boolean;
   can_edit_metadata: boolean;
   can_delete: boolean;
+  totp_enabled: boolean;
   blocked_until: string | null;
   block_reason: string | null;
   last_login_at: string | null;
   created_at: string;
+}
+
+export interface UserProfile {
+  id: number;
+  username: string;
+  display_name: string | null;
+  email: string | null;
+  role: 'admin' | 'user' | string;
+  can_download: boolean;
+  can_import: boolean;
+  can_edit_metadata: boolean;
+  can_delete: boolean;
+  totp_enabled: boolean;
+  recovery_codes_remaining: number;
+  passkeys_count: number;
+  created_at: string;
+  last_login_at: string | null;
+  recent_activity: AuditLogEntry[];
+}
+
+export interface PasskeyInfo {
+  id: number;
+  label: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface TotpSetupResponse {
+  secret: string;
+  otpauth_uri: string;
+  qr_svg: string;
+}
+
+export interface TotpVerifyResponse {
+  ok: boolean;
+  recovery_codes: string[];
+}
+
+export interface LoginResponse {
+  user?: User;
+  token?: string;
+  requires_totp?: boolean;
+  challenge_token?: string;
+  username?: string;
 }
 
 export interface AuditLogEntry {
