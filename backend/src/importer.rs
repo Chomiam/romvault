@@ -50,6 +50,7 @@ fn load_job(pool: &DbPool, job_id: &str) -> Option<ImportJob> {
         "SELECT id, original_filename, staged_path, file_size, status, progress, stage_detail,
                 crc32, md5, sha1, detected_system, detection_method, candidates_json,
                 detected_title, COALESCE(content_kind, 'base'), title_id, version,
+                preview_box_art, preview_description,
                 game_id, error, created_at, updated_at
          FROM import_jobs WHERE id = ?1",
         params![job_id],
@@ -75,10 +76,12 @@ fn load_job(pool: &DbPool, job_id: &str) -> Option<ImportJob> {
                 content_kind: r.get(14)?,
                 title_id: r.get(15)?,
                 version: r.get(16)?,
-                game_id: r.get(17)?,
-                error: r.get(18)?,
-                created_at: r.get(19)?,
-                updated_at: r.get(20)?,
+                preview_box_art: r.get(17)?,
+                preview_description: r.get(18)?,
+                game_id: r.get(19)?,
+                error: r.get(20)?,
+                created_at: r.get(21)?,
+                updated_at: r.get(22)?,
             })
         },
     )
@@ -104,6 +107,7 @@ pub async fn list_import_jobs(
         "SELECT id, original_filename, staged_path, file_size, status, progress, stage_detail,
                 crc32, md5, sha1, detected_system, detection_method, candidates_json,
                 detected_title, COALESCE(content_kind, 'base'), title_id, version,
+                preview_box_art, preview_description,
                 game_id, error, created_at, updated_at
          FROM import_jobs ORDER BY created_at DESC LIMIT 100",
     ) {
@@ -140,10 +144,12 @@ pub async fn list_import_jobs(
                 content_kind: r.get(14)?,
                 title_id: r.get(15)?,
                 version: r.get(16)?,
-                game_id: r.get(17)?,
-                error: r.get(18)?,
-                created_at: r.get(19)?,
-                updated_at: r.get(20)?,
+                preview_box_art: r.get(17)?,
+                preview_description: r.get(18)?,
+                game_id: r.get(19)?,
+                error: r.get(20)?,
+                created_at: r.get(21)?,
+                updated_at: r.get(22)?,
             })
         })
         .map(|iter| iter.filter_map(|x| x.ok()).collect())
@@ -510,11 +516,18 @@ pub struct ResolveJobRequest {
 }
 
 pub async fn resolve_import_job(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(job_id): AxumPath<String>,
     Json(req): Json<ResolveJobRequest>,
 ) -> impl IntoResponse {
+    if !auth.can_import && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission d'importation requise" })),
+        )
+            .into_response();
+    }
     if find_system(&req.system_id).is_none() {
         return (
             StatusCode::BAD_REQUEST,
@@ -539,25 +552,125 @@ pub async fn resolve_import_job(
             .into_response();
     }
 
+    let class = classify_rom_content(&req.system_id, &job.original_filename);
+    let effective_title = req
+        .custom_title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| class.clean_base_title.clone());
+
     if let Ok(conn) = state.db.get() {
         let _ = conn.execute(
-            "UPDATE import_jobs SET status = 'moving', progress = 55, stage_detail = 'Console sélectionnée manuellement, reprise...', detected_system = ?1, detection_method = 'Sélection manuelle', detected_title = COALESCE(?2, detected_title), error = NULL, updated_at = ?3 WHERE id = ?4",
-            params![req.system_id, req.custom_title, Utc::now().to_rfc3339(), job_id],
+            "UPDATE import_jobs SET
+                status = 'prescraping',
+                progress = 65,
+                stage_detail = 'Console définie, pré-scraping en cours...',
+                detected_system = ?1,
+                detection_method = 'Sélection manuelle',
+                detected_title = ?2,
+                content_kind = ?3,
+                title_id = ?4,
+                version = ?5,
+                error = NULL,
+                updated_at = ?6
+             WHERE id = ?7",
+            params![
+                req.system_id,
+                effective_title,
+                class.kind.as_str(),
+                class.title_id,
+                class.version,
+                Utc::now().to_rfc3339(),
+                job_id
+            ],
         );
     }
 
+    // Pre-scrape preview artwork & pause at `ready` for final batch validation!
     let state_clone = Arc::clone(&state);
     let jid = job_id.clone();
     let sys = req.system_id.clone();
-    let custom_title = req.custom_title.clone();
     tokio::spawn(async move {
-        finalize_import_job(state_clone, jid, sys, custom_title).await;
+        prescrape_and_mark_ready(state_clone, jid, sys).await;
     });
 
     match load_job(&state.db, &job_id) {
         Some(updated) => Json(updated).into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+#[derive(Deserialize)]
+pub struct CommitJobsRequest {
+    pub job_ids: Vec<String>,
+}
+
+/// Validate & commit selected `ready` jobs: moves files into ES-DE folders (Base -> Update -> DLC),
+/// creates games/extras, and finishes full scrape + RetroAchievements.
+pub async fn commit_ready_jobs(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CommitJobsRequest>,
+) -> impl IntoResponse {
+    if !auth.can_import && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission d'importation requise" })),
+        )
+            .into_response();
+    }
+
+    let mut ready_jobs: Vec<ImportJob> = Vec::new();
+    for jid in &req.job_ids {
+        if let Some(job) = load_job(&state.db, jid) {
+            if job.status == "ready" && job.detected_system.is_some() {
+                ready_jobs.push(job);
+            }
+        }
+    }
+
+    if ready_jobs.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Aucun fichier prêt à valider" })),
+        )
+            .into_response();
+    }
+
+    // Sort strictly: Base Games -> Updates -> DLCs so grouping is 100% deterministic!
+    ready_jobs.sort_by_key(|j| match j.content_kind.as_str() {
+        "base" => 0,
+        "update" => 1,
+        _ => 2,
+    });
+
+    for j in &ready_jobs {
+        update_job_stage(
+            &state.db,
+            &j.id,
+            "moving",
+            80,
+            "Validé — en attente de placement ES-DE...",
+        );
+    }
+
+    let count = ready_jobs.len();
+    let state_clone = Arc::clone(&state);
+    tokio::spawn(async move {
+        for job in ready_jobs {
+            if let Some(sys) = job.detected_system.clone() {
+                finalize_import_job(
+                    Arc::clone(&state_clone),
+                    job.id,
+                    sys,
+                    job.detected_title,
+                )
+                .await;
+            }
+        }
+    });
+
+    Json(serde_json::json!({ "committed": count })).into_response()
 }
 
 pub async fn delete_import_job(
@@ -773,20 +886,97 @@ async fn process_import_job(
         );
     }
 
-    // If still unknown -> Pause for Manual Fallback!
+    // If still unknown -> Pause for Manual Intervention BEFORE validation!
     let Some(system_id) = chosen_system else {
         update_job_stage(
             &state.db,
             &job_id,
             "needs_manual",
             50,
-            "Console non détectée automatiquement — sélection manuelle requise",
+            "Intervention manuelle requise — choisissez la console pour pré-scraper et valider",
         );
         info!("Import job {} requires manual console selection", job_id);
         return;
     };
 
-    finalize_import_job(state, job_id, system_id, custom_title).await;
+    // Classify Base vs Update vs DLC with exact detected system
+    let class = classify_rom_content(&system_id, &job.original_filename);
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE import_jobs SET content_kind = ?1, title_id = ?2, version = ?3, detected_title = COALESCE(?4, detected_title), updated_at = ?5 WHERE id = ?6",
+            params![
+                class.kind.as_str(),
+                class.title_id,
+                class.version,
+                custom_title.as_deref().or(detected_title.as_deref()).or(Some(&class.clean_base_title)),
+                Utc::now().to_rfc3339(),
+                job_id
+            ],
+        );
+    }
+
+    // Run pre-scraping and pause at `ready` so the user can review everything before committing!
+    prescrape_and_mark_ready(state, job_id, system_id).await;
+}
+
+/// Pre-scrape preview artwork & metadata while file is still in staging, then mark job `ready` for user validation.
+async fn prescrape_and_mark_ready(
+    state: Arc<AppState>,
+    job_id: String,
+    system_id: String,
+) {
+    let Some(job) = load_job(&state.db, &job_id) else {
+        return;
+    };
+
+    update_job_stage(
+        &state.db,
+        &job_id,
+        "prescraping",
+        68,
+        "Pré-scraping de la jaquette et des informations...",
+    );
+
+    let mut preview_box: Option<String> = None;
+    if let Ok(settings) = crate::db::get_settings(&state.db, &state.config.jwt_secret) {
+        let search_title = job
+            .detected_title
+            .clone()
+            .unwrap_or_else(|| clean_title_from_filename(&job.original_filename));
+
+        let cands = crate::scraper::search_media_candidates(
+            &state.http,
+            &settings,
+            &system_id,
+            &job.original_filename,
+            &search_title,
+        )
+        .await;
+
+        preview_box = cands
+            .iter()
+            .find(|c| c.suggested_kind == "box")
+            .or_else(|| cands.first())
+            .map(|c| c.url.clone());
+    }
+
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE import_jobs SET preview_box_art = COALESCE(?1, preview_box_art), updated_at = ?2 WHERE id = ?3",
+            params![preview_box, Utc::now().to_rfc3339(), job_id],
+        );
+    }
+
+    let sys_label = find_system(&system_id)
+        .map(|s| s.name)
+        .unwrap_or(&system_id);
+    update_job_stage(
+        &state.db,
+        &job_id,
+        "ready",
+        75,
+        &format!("Prêt pour {} — en attente de votre validation", sys_label),
+    );
 }
 
 async fn finalize_import_job(

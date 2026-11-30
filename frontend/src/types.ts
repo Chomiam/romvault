@@ -191,6 +191,8 @@ export interface ImportJob {
   content_kind: 'base' | 'update' | 'dlc' | string;
   title_id: string | null;
   version: string | null;
+  preview_box_art: string | null;
+  preview_description: string | null;
   game_id: number | null;
   error: string | null;
   created_at: string;

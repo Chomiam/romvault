@@ -225,6 +225,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ system_id, custom_title: custom_title || null }),
     }),
+  commitImportJobs: (job_ids: string[]) =>
+    apiFetch<{ committed: number }>('/api/import/commit', {
+      method: 'POST',
+      body: JSON.stringify({ job_ids }),
+    }),
   deleteImportJob: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/import/jobs/${id}`, { method: 'DELETE' }),
   clearFinishedJobs: () =>

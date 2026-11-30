@@ -123,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/import/jobs", get(importer::list_import_jobs))
         .route("/import/jobs/clear", post(importer::clear_finished_jobs))
+        .route("/import/commit", post(importer::commit_ready_jobs))
         .route("/import/jobs/{id}/resolve", post(importer::resolve_import_job))
         .route("/import/jobs/{id}", delete(importer::delete_import_job))
         // Config & ES-DE Scanner

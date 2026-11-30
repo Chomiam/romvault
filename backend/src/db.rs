@@ -151,6 +151,8 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN title_id TEXT", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN version TEXT", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN uploaded_by TEXT", []);
+    let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN preview_box_art TEXT", []);
+    let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN preview_description TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN can_download INTEGER NOT NULL DEFAULT 1", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN can_import INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN can_edit_metadata INTEGER NOT NULL DEFAULT 0", []);

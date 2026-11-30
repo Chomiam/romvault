@@ -189,6 +189,8 @@ pub struct ImportJob {
     pub content_kind: String, // "base", "update", "dlc"
     pub title_id: Option<String>,
     pub version: Option<String>,
+    pub preview_box_art: Option<String>,
+    pub preview_description: Option<String>,
     pub game_id: Option<i64>,
     pub error: Option<String>,
     pub created_at: String,

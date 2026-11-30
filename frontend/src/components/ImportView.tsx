@@ -5,9 +5,7 @@ import {
   CheckCircle2,
   Cpu,
   Eye,
-  FileUp,
-  Fingerprint,
-  FolderInput,
+  Gamepad2,
   HardDrive,
   Layers,
   Loader2,
@@ -15,13 +13,11 @@ import {
   Play,
   Sparkles,
   Trash2,
-  Trophy,
   UploadCloud,
   X,
   XCircle,
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
-import { analyzeFileLocally, type StagedImportFile } from '../romPreview';
 import type { ConsoleSummary, ImportJob } from '../types';
 import { ConsoleArtwork } from './ConsoleArtwork';
 
@@ -32,14 +28,6 @@ interface Props {
   onOpenGame: (gameId: number) => void;
 }
 
-const PIPELINE_STEPS = [
-  { key: 'hashing', label: 'Empreinte', icon: Fingerprint, minProgress: 20 },
-  { key: 'detecting', label: 'Détection', icon: Cpu, minProgress: 38 },
-  { key: 'moving', label: 'ES-DE', icon: FolderInput, minProgress: 60 },
-  { key: 'scraping', label: 'Scraping', icon: Sparkles, minProgress: 76 },
-  { key: 'checking_ra', label: 'Succès RA', icon: Trophy, minProgress: 92 },
-];
-
 export const ImportView: React.FC<Props> = ({
   consoles,
   jobs,
@@ -49,136 +37,101 @@ export const ImportView: React.FC<Props> = ({
   const [dragging, setDragging] = useState(false);
   const [preselectedSystem, setPreselectedSystem] = useState<string>('');
 
-  // Staging / Preview state (before user confirms launch!)
-  const [stagedFiles, setStagedFiles] = useState<StagedImportFile[]>([]);
-  const [analyzing, setAnalyzing] = useState(false);
-
-  // Active upload state
+  // Upload progress state (streaming to staging for server analysis & pre-scrape)
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadStats, setUploadStats] = useState('');
   const [currentFileLabel, setCurrentFileLabel] = useState('');
   const [overallPct, setOverallPct] = useState(0);
+
+  const [committing, setCommitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<'all' | 'active' | 'manual' | 'done'>('all');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Per-job manual selection state
+  // Manual intervention state
   const [manualSystems, setManualSystems] = useState<Record<string, string>>({});
   const [manualTitles, setManualTitles] = useState<Record<string, string>>({});
   const [resolvingId, setResolvingId] = useState<string | null>(null);
 
   const consoleMap = useMemo(() => new Map(consoles.map((c) => [c.id, c])), [consoles]);
 
-  // Poll jobs while any job is active
-  const hasActiveJobs = jobs.some(
-    (j) => !['completed', 'failed', 'needs_manual'].includes(j.status)
+  // Categorize server jobs into Pre-validation vs Finalized/History
+  const analyzingJobs = useMemo(
+    () =>
+      jobs.filter((j) =>
+        ['uploading', 'queued', 'hashing', 'detecting', 'prescraping'].includes(j.status)
+      ),
+    [jobs]
+  );
+  const manualJobs = useMemo(() => jobs.filter((j) => j.status === 'needs_manual'), [jobs]);
+  const readyJobs = useMemo(() => jobs.filter((j) => j.status === 'ready'), [jobs]);
+  const committingJobs = useMemo(
+    () => jobs.filter((j) => ['moving', 'scraping', 'checking_ra'].includes(j.status)),
+    [jobs]
+  );
+  const finishedJobs = useMemo(
+    () => jobs.filter((j) => j.status === 'completed' || j.status === 'failed'),
+    [jobs]
   );
 
+  // Poll while any server job is actively analyzing or committing
+  const hasBusyJobs = analyzingJobs.length > 0 || committingJobs.length > 0;
   useEffect(() => {
-    if (!hasActiveJobs) return;
+    if (!hasBusyJobs) return;
     const t = setInterval(() => {
       onJobsChanged();
-    }, 1500);
+    }, 1400);
     return () => clearInterval(t);
-  }, [hasActiveJobs, onJobsChanged]);
+  }, [hasBusyJobs, onJobsChanged]);
 
-  // Step 1: Stage & pre-analyze dropped/selected files locally (NO upload yet!)
-  const handleStageFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    setError(null);
-    setAnalyzing(true);
-    try {
-      const incoming = Array.from(fileList);
-      const analyzed: StagedImportFile[] = [];
-      for (const f of incoming) {
-        const res = await analyzeFileLocally(f, preselectedSystem || null, consoles);
-        analyzed.push(res);
-      }
-      setStagedFiles((prev) => {
-        // Avoid duplicate filename+size in staging
-        const existingKeys = new Set(prev.map((x) => `${x.file.name}::${x.file.size}`));
-        const deduped = analyzed.filter(
-          (a) => !existingKeys.has(`${a.file.name}::${a.file.size}`)
-        );
-        return [...prev, ...deduped];
-      });
-    } finally {
-      setAnalyzing(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
-
-  const removeStaged = (id: string) => {
-    setStagedFiles((prev) => prev.filter((f) => f.id !== id));
-  };
-
-  const setStagedOverride = (id: string, sysId: string) => {
-    setStagedFiles((prev) =>
-      prev.map((f) => (f.id === id ? { ...f, overrideSystemId: sysId || null } : f))
-    );
-  };
-
-  // Computed preview statistics & console groupings
-  const previewStats = useMemo(() => {
+  // Group `ready` jobs by console for visual preview before validation
+  const previewSummary = useMemo(() => {
+    const pendingAll = [...readyJobs, ...manualJobs, ...analyzingJobs];
     let totalBytes = 0;
     let baseCount = 0;
-    let updateCount = 0;
-    let dlcCount = 0;
-    const groups = new Map<
-      string,
-      { systemId: string | null; files: StagedImportFile[]; bytes: number }
-    >();
+    let extraCount = 0;
 
-    for (const sf of stagedFiles) {
-      totalBytes += sf.file.size;
-      if (sf.contentKind === 'base') baseCount++;
-      else if (sf.contentKind === 'update') updateCount++;
-      else dlcCount++;
-
-      const effSys = sf.overrideSystemId || sf.detectedSystemId;
-      const key = effSys || '__auto__';
-      const existing = groups.get(key) || { systemId: effSys, files: [], bytes: 0 };
-      existing.files.push(sf);
-      existing.bytes += sf.file.size;
-      groups.set(key, existing);
+    for (const j of pendingAll) {
+      totalBytes += j.file_size;
+      if (j.content_kind === 'base') baseCount++;
+      else extraCount++;
     }
 
-    // Sort files inside each group: Base -> Update -> DLC
-    const kindRank = { base: 0, update: 1, dlc: 2 };
-    const sortedGroups = Array.from(groups.values())
+    const groupsMap = new Map<string, { systemId: string; jobs: ImportJob[]; bytes: number }>();
+    for (const j of readyJobs) {
+      const sysId = j.detected_system || 'unknown';
+      const entry = groupsMap.get(sysId) || { systemId: sysId, jobs: [], bytes: 0 };
+      entry.jobs.push(j);
+      entry.bytes += j.file_size;
+      groupsMap.set(sysId, entry);
+    }
+
+    const kindRank: Record<string, number> = { base: 0, update: 1, dlc: 2 };
+    const groups = Array.from(groupsMap.values())
       .map((g) => ({
         ...g,
-        files: [...g.files].sort(
-          (a, b) => kindRank[a.contentKind] - kindRank[b.contentKind] || a.file.name.localeCompare(b.file.name)
+        jobs: [...g.jobs].sort(
+          (a, b) =>
+            (kindRank[a.content_kind] ?? 2) - (kindRank[b.content_kind] ?? 2) ||
+            a.original_filename.localeCompare(b.original_filename)
         ),
       }))
-      .sort((a, b) => {
-        if (a.systemId === null) return 1;
-        if (b.systemId === null) return -1;
-        return b.bytes - a.bytes;
-      });
+      .sort((a, b) => b.bytes - a.bytes);
 
-    const detectedConsolesCount = sortedGroups.filter((g) => g.systemId !== null).length;
     return {
       totalBytes,
+      readyBytes: readyJobs.reduce((acc, j) => acc + j.file_size, 0),
       baseCount,
-      updateCount,
-      dlcCount,
-      detectedConsolesCount,
-      groups: sortedGroups,
+      extraCount,
+      groups,
     };
-  }, [stagedFiles]);
+  }, [readyJobs, manualJobs, analyzingJobs]);
 
-  // Step 2: Launch validated batch upload (sorted Base -> Update -> DLC, 32MB chunks)
-  const handleLaunchImport = async () => {
-    if (stagedFiles.length === 0 || uploading) return;
-    const kindRank = { base: 0, update: 1, dlc: 2 };
-    const ordered = [...stagedFiles].sort(
-      (a, b) => kindRank[a.contentKind] - kindRank[b.contentKind]
-    );
-
-    const totalBatchBytes = ordered.reduce((acc, s) => acc + s.file.size, 0);
+  // Drop/select files -> stream to staging so server inspects 7z/ISO/Hasheous & pre-scrapes BEFORE user validates!
+  const handleFilesDropped = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    const totalBatchBytes = files.reduce((acc, f) => acc + f.size, 0);
     let completedBatchBytes = 0;
 
     setError(null);
@@ -186,55 +139,70 @@ export const ImportView: React.FC<Props> = ({
     setUploadPct(0);
     setOverallPct(0);
 
-    const errors: string[] = [];
+    const errs: string[] = [];
 
-    for (let i = 0; i < ordered.length; i++) {
-      const item = ordered[i];
-      const targetSys = item.overrideSystemId || item.detectedSystemId;
-      setCurrentFileLabel(`Fichier ${i + 1} / ${ordered.length} : ${item.file.name}`);
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      setCurrentFileLabel(`Analyse ${i + 1} / ${files.length} : ${file.name}`);
       setUploadPct(0);
-      setUploadStats(`0 o / ${formatBytes(item.file.size)}`);
+      setUploadStats(`0 o / ${formatBytes(file.size)}`);
 
       try {
-        await api.uploadFileChunked(item.file, targetSys, (loaded, total) => {
+        await api.uploadFileChunked(file, preselectedSystem || null, (loaded, total) => {
           const pct = Math.round((loaded / Math.max(total, 1)) * 100);
           setUploadPct(pct);
           setUploadStats(`${formatBytes(loaded)} / ${formatBytes(total)} (${pct}%)`);
           const batchLoaded = completedBatchBytes + loaded;
           setOverallPct(Math.round((batchLoaded / Math.max(totalBatchBytes, 1)) * 100));
         });
-        completedBatchBytes += item.file.size;
-        setStagedFiles((prev) => prev.filter((x) => x.id !== item.id));
+        completedBatchBytes += file.size;
         onJobsChanged();
       } catch (e) {
-        const msg = e instanceof Error ? e.message : 'Erreur upload';
-        errors.push(`${item.file.name} : ${msg}`);
-        completedBatchBytes += item.file.size;
+        errs.push(`${file.name} : ${e instanceof Error ? e.message : 'Erreur envoi'}`);
+        completedBatchBytes += file.size;
       }
     }
 
-    if (errors.length > 0) {
-      setError(`Certains fichiers ont échoué : ${errors.join(' • ')}`);
+    if (errs.length > 0) {
+      setError(`Erreurs d'envoi : ${errs.join(' • ')}`);
     }
 
     setUploading(false);
     setUploadPct(0);
     setOverallPct(0);
     setCurrentFileLabel('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const handleResolveManual = async (job: ImportJob, systemOverride?: string) => {
-    const sysId = systemOverride || manualSystems[job.id] || job.candidates[0]?.system_id;
-    if (!sysId) return;
-    setResolvingId(job.id);
+  const handleResolveOrRetarget = async (
+    jobId: string,
+    systemId: string,
+    customTitle?: string
+  ) => {
+    if (!systemId) return;
+    setResolvingId(jobId);
     setError(null);
     try {
-      await api.resolveImportJob(job.id, sysId, manualTitles[job.id]);
+      await api.resolveImportJob(jobId, systemId, customTitle);
       onJobsChanged();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Impossible de reprendre l’importation');
+      setError(e instanceof Error ? e.message : 'Impossible de mettre à jour la console');
     } finally {
       setResolvingId(null);
+    }
+  };
+
+  const handleCommitAllReady = async () => {
+    if (readyJobs.length === 0 || committing) return;
+    setCommitting(true);
+    setError(null);
+    try {
+      await api.commitImportJobs(readyJobs.map((j) => j.id));
+      onJobsChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Erreur lors de la validation de l'import");
+    } finally {
+      setCommitting(false);
     }
   };
 
@@ -248,20 +216,6 @@ export const ImportView: React.FC<Props> = ({
     onJobsChanged();
   };
 
-  const counts = {
-    all: jobs.length,
-    active: jobs.filter((j) => !['completed', 'failed', 'needs_manual'].includes(j.status)).length,
-    manual: jobs.filter((j) => j.status === 'needs_manual').length,
-    done: jobs.filter((j) => j.status === 'completed' || j.status === 'failed').length,
-  };
-
-  const visibleJobs = jobs.filter((j) => {
-    if (filter === 'active') return !['completed', 'failed', 'needs_manual'].includes(j.status);
-    if (filter === 'manual') return j.status === 'needs_manual';
-    if (filter === 'done') return j.status === 'completed' || j.status === 'failed';
-    return true;
-  });
-
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -269,38 +223,38 @@ export const ImportView: React.FC<Props> = ({
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-white">Centre d’importation</h1>
           <p className="text-sm text-slate-400 mt-1">
-            Déposez vos fichiers pour prévisualiser le tri par console et le volume, ajustez si besoin, puis validez le lancement.
+            Déposez vos fichiers : RomVault inspecte les archives (7zz), identifie la console, pré-scrape les jaquettes et vous laisse valider avant l’ajout final.
           </p>
         </div>
 
-        {counts.done > 0 && (
+        {finishedJobs.length > 0 && (
           <button
             onClick={handleClearFinished}
             className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-xs font-medium flex items-center gap-1.5 cursor-pointer w-fit"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            Nettoyer l’historique
+            Nettoyer l’historique ({finishedJobs.length})
           </button>
         )}
       </div>
 
-      {/* Top 2-Column Workspace: Dropzone (Left) + Staged Preview & Stats (Right) */}
+      {/* Top 2-Column Workspace: Dropzone (Left) + Server-Analyzed Preview & Validation (Right) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* LEFT COLUMN: Dropzone + Upload Progress */}
-        <div className="xl:col-span-5 glass-card rounded-3xl p-5 space-y-4">
+        {/* LEFT COLUMN: Dropzone + Transfer Progress */}
+        <div className="xl:col-span-4 glass-card rounded-3xl p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              1. Sélection des fichiers
+              1. Déposer des ROMs
             </span>
             <select
               value={preselectedSystem}
               onChange={(e) => setPreselectedSystem(e.target.value)}
-              className="px-3 py-1.5 rounded-xl bg-slate-950/80 border border-white/10 text-xs text-slate-200 focus:outline-none focus:border-violet-500/60 max-w-[220px]"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-950/80 border border-white/10 text-xs text-slate-200 max-w-[190px]"
             >
               <option value="">✨ Détection auto</option>
               {consoles.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.name} (/{c.id})
+                  {c.name}
                 </option>
               ))}
             </select>
@@ -315,10 +269,10 @@ export const ImportView: React.FC<Props> = ({
             onDrop={(e) => {
               e.preventDefault();
               setDragging(false);
-              handleStageFiles(e.dataTransfer.files);
+              handleFilesDropped(e.dataTransfer.files);
             }}
             onClick={() => !uploading && fileInputRef.current?.click()}
-            className={`relative rounded-2xl border-2 border-dashed p-8 text-center transition-all cursor-pointer ${
+            className={`relative rounded-2xl border-2 border-dashed p-7 text-center transition-all cursor-pointer ${
               dragging
                 ? 'border-violet-400 bg-violet-500/15 scale-[1.01]'
                 : 'border-white/15 hover:border-violet-500/50 bg-slate-950/45 hover:bg-slate-950/75'
@@ -329,45 +283,56 @@ export const ImportView: React.FC<Props> = ({
               type="file"
               multiple
               className="hidden"
-              onChange={(e) => handleStageFiles(e.target.files)}
+              onChange={(e) => handleFilesDropped(e.target.files)}
             />
 
-            <div className="w-14 h-14 rounded-2xl bg-violet-500/15 border border-violet-500/30 flex items-center justify-center mx-auto mb-3.5">
-              {analyzing ? (
-                <Loader2 className="w-7 h-7 text-violet-400 animate-spin" />
-              ) : (
-                <UploadCloud className="w-7 h-7 text-violet-400" />
-              )}
+            <div className="w-14 h-14 rounded-2xl bg-violet-500/15 border border-violet-500/30 flex items-center justify-center mx-auto mb-3">
+              <UploadCloud className="w-7 h-7 text-violet-400" />
             </div>
             <h3 className="text-base font-bold text-white">
-              {analyzing ? 'Pré-analyse locale...' : 'Glissez-déposez vos ROMs, Updates & DLC'}
+              Glissez-déposez vos fichiers ici
             </h3>
             <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              Aucun fichier n’est envoyé avant votre validation.
-              <br />
-              Supporte .nsp, .xci, .iso, .rvz, .chd, .zip, .7z, .rar...
+              Les fichiers sont d’abord analysés (7zz, empreinte, pré-scraping) dans la zone de prévisualisation avant d’être ajoutés à ES-DE.
             </p>
           </div>
 
-          {/* Live Upload Progress Card */}
           {uploading && (
-            <div className="rounded-2xl bg-violet-500/10 border border-violet-500/35 p-4 space-y-3">
+            <div className="rounded-2xl bg-violet-500/10 border border-violet-500/35 p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2 text-xs text-violet-200 font-semibold">
                 <span className="flex items-center gap-1.5 truncate">
                   <Loader2 className="w-4 h-4 animate-spin shrink-0 text-violet-400" />
-                  <span className="truncate">{currentFileLabel || 'Envoi vers le NAS...'}</span>
+                  <span className="truncate">{currentFileLabel}</span>
                 </span>
                 <span className="font-mono shrink-0">{uploadStats}</span>
               </div>
-              <div className="h-2.5 rounded-full bg-slate-950 overflow-hidden border border-white/10">
+              <div className="h-2 rounded-full bg-slate-950 overflow-hidden border border-white/10">
                 <div
                   className="h-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all duration-150"
                   style={{ width: `${uploadPct}%` }}
                 />
               </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-300">
-                <span>Progression globale du lot (blocs 32 Mo)</span>
-                <span className="font-mono font-bold text-cyan-300">{overallPct}%</span>
+              <div className="flex justify-between text-[11px] text-slate-400">
+                <span>Envoi en zone de transit (blocs 32 Mo)</span>
+                <span className="font-mono text-cyan-300 font-bold">{overallPct}%</span>
+              </div>
+            </div>
+          )}
+
+          {/* Active server analysis indicator */}
+          {analyzingJobs.length > 0 && (
+            <div className="rounded-2xl bg-cyan-500/10 border border-cyan-500/30 p-3.5 space-y-2">
+              <div className="text-xs font-bold text-cyan-200 flex items-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                Analyse & pré-scraping en cours ({analyzingJobs.length})
+              </div>
+              <div className="space-y-1.5">
+                {analyzingJobs.map((j) => (
+                  <div key={j.id} className="text-[11px] text-slate-300 flex items-center justify-between gap-2">
+                    <span className="truncate">{j.original_filename}</span>
+                    <span className="font-mono text-cyan-300 shrink-0">{j.progress}%</span>
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -379,189 +344,323 @@ export const ImportView: React.FC<Props> = ({
           )}
         </div>
 
-        {/* RIGHT COLUMN: Staged Preview, Volume Evaluation & Console Grouping */}
-        <div className="xl:col-span-7 glass-card rounded-3xl p-5 space-y-5">
+        {/* RIGHT COLUMN: Server-Analyzed Preview, Manual Interventions & Final Validation */}
+        <div className="xl:col-span-8 glass-card rounded-3xl p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <span className="text-xs font-bold uppercase tracking-wider text-cyan-300">
-                2. Prévisualisation & Évaluation du lot
+                2. Prévisualisation, Pré-scraping & Validation
               </span>
               <p className="text-xs text-slate-400 mt-0.5">
-                Vérifiez le volume, les consoles détectées et le regroupement Jeux / Updates / DLC avant de lancer.
+                Vérifiez les jaquettes pré-scrapées, réglez les éventuelles interventions manuelles puis validez l’importation.
               </p>
             </div>
-            {stagedFiles.length > 0 && !uploading && (
-              <button
-                onClick={() => setStagedFiles([])}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 text-xs font-medium transition cursor-pointer"
-              >
-                Vider
-              </button>
-            )}
           </div>
 
-          {stagedFiles.length === 0 ? (
+          {readyJobs.length === 0 && manualJobs.length === 0 && analyzingJobs.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-white/10 bg-slate-950/35 py-12 px-6 text-center">
               <Layers className="w-9 h-9 text-slate-600 mx-auto mb-2.5" />
-              <p className="text-sm font-medium text-slate-300">Aucun fichier en attente de validation</p>
+              <p className="text-sm font-medium text-slate-300">
+                Aucune ROM en attente de validation
+              </p>
               <p className="text-xs text-slate-500 mt-1">
-                Déposez un ou plusieurs fichiers à gauche pour voir le récapitulatif par console et l’estimation du volume.
+                Déposez vos fichiers à gauche : leurs archives seront inspectées et pré-scrapées ici avant l’import final.
               </p>
             </div>
           ) : (
             <>
-              {/* Batch Evaluation KPI Bar */}
+              {/* Evaluation KPI Bar */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <PreviewStat
                   icon={<HardDrive className="w-4 h-4 text-emerald-400" />}
-                  label="Volume total"
-                  value={formatBytes(previewStats.totalBytes)}
+                  label="Volume du lot"
+                  value={formatBytes(previewSummary.totalBytes)}
                 />
                 <PreviewStat
-                  icon={<FileUp className="w-4 h-4 text-violet-400" />}
-                  label="Jeux de base"
-                  value={String(previewStats.baseCount)}
+                  icon={<CheckCircle2 className="w-4 h-4 text-violet-400" />}
+                  label="Prêts à valider"
+                  value={String(readyJobs.length)}
                 />
                 <PreviewStat
-                  icon={<Package className="w-4 h-4 text-fuchsia-400" />}
-                  label="Updates / DLC"
-                  value={`${previewStats.updateCount} / ${previewStats.dlcCount}`}
+                  icon={<AlertTriangle className="w-4 h-4 text-amber-400" />}
+                  label="Interventions"
+                  value={String(manualJobs.length)}
+                  highlight={manualJobs.length > 0}
                 />
                 <PreviewStat
                   icon={<Cpu className="w-4 h-4 text-cyan-400" />}
                   label="Consoles"
-                  value={String(previewStats.detectedConsolesCount)}
+                  value={String(previewSummary.groups.length)}
                 />
               </div>
 
-              {/* Grouped by Console */}
-              <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
-                {previewStats.groups.map((grp) => {
-                  const cInfo = grp.systemId ? consoleMap.get(grp.systemId) : null;
-                  const accent = cInfo?.accent_color || '#f59e0b';
-                  return (
-                    <div
-                      key={grp.systemId || '__auto__'}
-                      className="rounded-2xl bg-slate-950/70 border border-white/10 overflow-hidden"
-                    >
-                      {/* Console Group Header */}
+              {/* Manual Interventions Block (Always shown prominently on top!) */}
+              {manualJobs.length > 0 && (
+                <div className="rounded-2xl bg-amber-500/10 border border-amber-500/40 p-4 space-y-3">
+                  <div className="flex items-center gap-2 text-amber-200 font-bold text-sm">
+                    <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                    Interventions manuelles requises ({manualJobs.length})
+                  </div>
+                  <p className="text-xs text-amber-200/80">
+                    La console n’a pas pu être déterminée automatiquement pour ces fichiers. Sélectionnez la console cible pour lancer leur pré-scraping :
+                  </p>
+
+                  <div className="space-y-3">
+                    {manualJobs.map((job) => (
                       <div
-                        className="px-4 py-2.5 flex items-center justify-between gap-3 border-b border-white/8"
-                        style={{
-                          background: `linear-gradient(90deg, ${accent}22, transparent 70%)`,
-                        }}
+                        key={job.id}
+                        className="p-3.5 rounded-xl bg-slate-950/80 border border-amber-500/25 space-y-2.5"
                       >
-                        <div className="flex items-center gap-3 min-w-0">
-                          {cInfo ? (
-                            <div className="w-11 h-8 rounded-lg bg-slate-950/80 border border-white/10 p-1 flex items-center justify-center shrink-0">
-                              <ConsoleArtwork
-                                systemId={cInfo.id}
-                                accentColor={cInfo.accent_color}
-                                className="w-full h-full"
-                              />
-                            </div>
-                          ) : (
-                            <div className="w-11 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
-                              <Cpu className="w-4 h-4 text-amber-400" />
-                            </div>
-                          )}
+                        <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
                             <div className="text-sm font-bold text-white truncate">
-                              {cInfo ? cInfo.name : 'Détection serveur (7zz / Hasheous)'}
+                              {job.original_filename}
                             </div>
-                            <div className="text-[11px] text-slate-400 font-mono">
-                              {grp.files.length} fichier{grp.files.length > 1 ? 's' : ''} •{' '}
-                              {formatBytes(grp.bytes)}
+                            <div className="text-[11px] font-mono text-slate-400">
+                              {formatBytes(job.file_size)}
+                              {job.crc32 ? ` • CRC32: ${job.crc32}` : ''}
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => handleDeleteJob(job.id)}
+                            className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            title="Annuler ce fichier"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {job.candidates.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {job.candidates.slice(0, 5).map((cand) => (
+                              <button
+                                key={cand.system_id}
+                                disabled={resolvingId === job.id}
+                                onClick={() => handleResolveOrRetarget(job.id, cand.system_id)}
+                                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-100 text-[11px] font-medium cursor-pointer"
+                              >
+                                {cand.system_name} ({cand.reason})
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <select
+                            value={manualSystems[job.id] || job.candidates[0]?.system_id || ''}
+                            onChange={(e) =>
+                              setManualSystems((prev) => ({ ...prev, [job.id]: e.target.value }))
+                            }
+                            className="px-3 py-2 rounded-xl bg-slate-900 border border-white/15 text-xs text-white"
+                          >
+                            <option value="">-- Choisir la console ES-DE --</option>
+                            {consoles.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name} (/{c.id})
+                              </option>
+                            ))}
+                          </select>
+
+                          <input
+                            type="text"
+                            value={manualTitles[job.id] ?? job.detected_title ?? ''}
+                            onChange={(e) =>
+                              setManualTitles((prev) => ({ ...prev, [job.id]: e.target.value }))
+                            }
+                            placeholder="Titre du jeu (optionnel)"
+                            className="px-3 py-2 rounded-xl bg-slate-900 border border-white/15 text-xs text-white placeholder-slate-500"
+                          />
+
+                          <button
+                            disabled={
+                              resolvingId === job.id ||
+                              !(manualSystems[job.id] || job.candidates[0]?.system_id)
+                            }
+                            onClick={() =>
+                              handleResolveOrRetarget(
+                                job.id,
+                                manualSystems[job.id] || job.candidates[0]?.system_id || '',
+                                manualTitles[job.id]
+                              )
+                            }
+                            className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            {resolvingId === job.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            Pré-scraper
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Ready Jobs Grouped by Console with Pre-scraped Box Art */}
+              {previewSummary.groups.length > 0 && (
+                <div className="space-y-3 max-h-[440px] overflow-y-auto pr-1">
+                  {previewSummary.groups.map((grp) => {
+                    const cInfo = consoleMap.get(grp.systemId);
+                    const accent = cInfo?.accent_color || '#7c3aed';
+                    return (
+                      <div
+                        key={grp.systemId}
+                        className="rounded-2xl bg-slate-950/75 border border-white/10 overflow-hidden"
+                      >
+                        <div
+                          className="px-4 py-2.5 flex items-center justify-between gap-3 border-b border-white/8"
+                          style={{
+                            background: `linear-gradient(90deg, ${accent}25, transparent 70%)`,
+                          }}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            {cInfo && (
+                              <div className="w-11 h-8 rounded-lg bg-slate-950/80 border border-white/10 p-1 flex items-center justify-center shrink-0">
+                                <ConsoleArtwork
+                                  systemId={cInfo.id}
+                                  accentColor={cInfo.accent_color}
+                                  className="w-full h-full"
+                                />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold text-white truncate">
+                                {cInfo ? cInfo.name : grp.systemId}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-400">
+                                {grp.jobs.length} fichier{grp.jobs.length > 1 ? 's' : ''} •{' '}
+                                {formatBytes(grp.bytes)}
+                              </div>
                             </div>
                           </div>
                         </div>
-                      </div>
 
-                      {/* Files inside Console Group */}
-                      <div className="divide-y divide-white/6">
-                        {grp.files.map((sf) => (
-                          <div
-                            key={sf.id}
-                            className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {sf.contentKind === 'update' ? (
-                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[10px] font-bold uppercase">
-                                    <ArrowUpCircle className="w-3 h-3" />
-                                    Update {sf.version || ''}
-                                  </span>
-                                ) : sf.contentKind === 'dlc' ? (
-                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-300 text-[10px] font-bold uppercase">
-                                    <Package className="w-3 h-3" />
-                                    DLC
-                                  </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 text-[10px] font-bold uppercase">
-                                    Jeu
-                                  </span>
-                                )}
-                                <span className="font-medium text-white truncate max-w-xs sm:max-w-sm">
-                                  {sf.file.name}
-                                </span>
+                        <div className="divide-y divide-white/6">
+                          {grp.jobs.map((job) => (
+                            <div
+                              key={job.id}
+                              className="p-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition"
+                            >
+                              <div className="flex items-center gap-3 min-w-0 flex-1">
+                                {/* Pre-scraped Box Art Thumbnail */}
+                                <div className="w-11 h-14 rounded-lg bg-slate-900 border border-white/10 overflow-hidden flex items-center justify-center shrink-0">
+                                  {job.preview_box_art ? (
+                                    <img
+                                      src={job.preview_box_art}
+                                      alt={job.detected_title || job.original_filename}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <Gamepad2
+                                      className="w-5 h-5 opacity-45"
+                                      style={{ color: accent }}
+                                    />
+                                  )}
+                                </div>
+
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {job.content_kind === 'update' ? (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[10px] font-bold uppercase">
+                                        <ArrowUpCircle className="w-3 h-3" />
+                                        Update {job.version || ''}
+                                      </span>
+                                    ) : job.content_kind === 'dlc' ? (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-300 text-[10px] font-bold uppercase">
+                                        <Package className="w-3 h-3" />
+                                        DLC
+                                      </span>
+                                    ) : (
+                                      <span className="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 text-[10px] font-bold uppercase">
+                                        Jeu
+                                      </span>
+                                    )}
+                                    <span className="text-sm font-bold text-white truncate">
+                                      {job.detected_title || job.original_filename}
+                                    </span>
+                                  </div>
+
+                                  <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+                                    {job.original_filename} • {formatBytes(job.file_size)}
+                                  </div>
+                                  {job.detection_method && (
+                                    <div className="text-[10px] text-emerald-400/90 mt-0.5">
+                                      ✓ {job.detection_method}
+                                    </div>
+                                  )}
+                                </div>
                               </div>
-                              <div className="text-[10px] text-slate-500 mt-0.5 flex items-center gap-2 font-mono">
-                                <span>{formatBytes(sf.file.size)}</span>
-                                <span>•</span>
-                                <span>{sf.detectionHint}</span>
-                                {sf.titleId && <span>• [{sf.titleId}]</span>}
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <select
+                                  disabled={resolvingId === job.id || committing}
+                                  value={job.detected_system || ''}
+                                  onChange={(e) =>
+                                    handleResolveOrRetarget(
+                                      job.id,
+                                      e.target.value,
+                                      job.detected_title || undefined
+                                    )
+                                  }
+                                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/10 text-[11px] text-slate-200 max-w-[135px]"
+                                  title="Changer la console cible"
+                                >
+                                  {consoles.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.short_name} (/{c.id})
+                                    </option>
+                                  ))}
+                                </select>
+
+                                <button
+                                  type="button"
+                                  disabled={committing}
+                                  onClick={() => handleDeleteJob(job.id)}
+                                  className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 cursor-pointer"
+                                  title="Retirer avant import"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
                               </div>
                             </div>
-
-                            <div className="flex items-center gap-2 shrink-0">
-                              <select
-                                disabled={uploading}
-                                value={sf.overrideSystemId || sf.detectedSystemId || ''}
-                                onChange={(e) => setStagedOverride(sf.id, e.target.value)}
-                                className="px-2 py-1 rounded-lg bg-slate-900 border border-white/10 text-[11px] text-slate-200 max-w-[140px]"
-                              >
-                                <option value="">Auto (serveur)</option>
-                                {consoles.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.short_name} (/{c.id})
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                type="button"
-                                disabled={uploading}
-                                onClick={() => removeStaged(sf.id)}
-                                className="p-1 rounded-lg hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 cursor-pointer disabled:opacity-40"
-                                title="Retirer du lot"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Validation & Launch Button */}
-              <div className="pt-2 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="text-xs text-slate-400">
-                  Ordre d’envoi automatique : <span className="text-slate-200 font-medium">Jeux de base → Updates → DLC</span> + scraping auto.
+                    );
+                  })}
                 </div>
+              )}
+
+              {/* Final Validation Action Bar */}
+              <div className="pt-3 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-slate-400">
+                  {manualJobs.length > 0 ? (
+                    <span className="text-amber-300">
+                      {manualJobs.length} fichier(s) attendent votre choix de console (les {readyJobs.length} fichiers prêts peuvent déjà être validés).
+                    </span>
+                  ) : (
+                    <span>
+                      Tout est prêt ! Les jeux de base seront importés avant leurs Updates et DLC.
+                    </span>
+                  )}
+                </div>
+
                 <button
                   type="button"
-                  disabled={uploading || stagedFiles.length === 0}
-                  onClick={handleLaunchImport}
-                  className="px-6 py-3 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 hover:from-violet-500 hover:via-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-violet-600/25 flex items-center justify-center gap-2 transition cursor-pointer shrink-0"
+                  disabled={readyJobs.length === 0 || committing}
+                  onClick={handleCommitAllReady}
+                  className="px-6 py-3 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:via-teal-500 hover:to-cyan-500 disabled:opacity-40 text-white font-bold text-sm shadow-lg shadow-emerald-600/25 flex items-center justify-center gap-2 transition cursor-pointer shrink-0"
                 >
-                  {uploading ? (
+                  {committing ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
                     <Play className="w-4 h-4 fill-current" />
                   )}
-                  Valider & Lancer l’import ({stagedFiles.length} • {formatBytes(previewStats.totalBytes)})
+                  Valider & Importer ({readyJobs.length} prêt{readyJobs.length > 1 ? 's' : ''} •{' '}
+                  {formatBytes(previewSummary.readyBytes)})
                 </button>
               </div>
             </>
@@ -569,285 +668,111 @@ export const ImportView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Bottom Section: Live Import & Scraping Queue */}
-      <div className="space-y-4 pt-2">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-lg font-bold text-white flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-violet-400" />
-            Suivi d’importation & Scraping
+      {/* Bottom Section: Active Commits & Completed History */}
+      {(committingJobs.length > 0 || finishedJobs.length > 0) && (
+        <div className="space-y-3 pt-2">
+          <h2 className="text-base font-bold text-white flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-emerald-400" />
+            Importations validées & Historique
           </h2>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {[
-              { id: 'all', label: `Toutes (${counts.all})` },
-              { id: 'active', label: `En cours (${counts.active})` },
-              { id: 'manual', label: `Sélection manuelle (${counts.manual})` },
-              { id: 'done', label: `Terminées (${counts.done})` },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                onClick={() => setFilter(tab.id as typeof filter)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                  filter === tab.id
-                    ? tab.id === 'manual' && counts.manual > 0
-                      ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
-                      : 'bg-violet-600/25 border-violet-500/40 text-violet-200'
-                    : 'bg-slate-950/60 border-white/10 text-slate-400 hover:text-white'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="space-y-3">
-          {visibleJobs.length === 0 ? (
-            <div className="glass-card rounded-2xl p-8 text-center text-slate-400 text-sm">
-              Aucune tâche d’importation dans cette catégorie.
-            </div>
-          ) : (
-            visibleJobs.map((job) => {
+          <div className="space-y-2.5">
+            {[...committingJobs, ...finishedJobs].map((job) => {
               const sysInfo = job.detected_system ? consoleMap.get(job.detected_system) : null;
-              const isManual = job.status === 'needs_manual';
-              const isFailed = job.status === 'failed';
               const isCompleted = job.status === 'completed';
-
+              const isFailed = job.status === 'failed';
               return (
                 <div
                   key={job.id}
-                  className={`glass-card rounded-2xl p-4 sm:p-5 space-y-3.5 border transition ${
-                    isManual
-                      ? 'border-amber-500/45 shadow-lg shadow-amber-500/10'
-                      : isFailed
+                  className={`glass-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 border ${
+                    isFailed
                       ? 'border-rose-500/35'
                       : isCompleted
                       ? 'border-emerald-500/25'
-                      : 'border-white/10'
+                      : 'border-violet-500/30'
                   }`}
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    {isCompleted ? (
+                      <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                    ) : isFailed ? (
+                      <XCircle className="w-5 h-5 text-rose-400 shrink-0" />
+                    ) : (
+                      <Loader2 className="w-5 h-5 text-violet-400 animate-spin shrink-0" />
+                    )}
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        {isCompleted ? (
-                          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-                        ) : isFailed ? (
-                          <XCircle className="w-5 h-5 text-rose-400 shrink-0" />
-                        ) : isManual ? (
-                          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
-                        ) : (
-                          <Loader2 className="w-5 h-5 text-violet-400 animate-spin shrink-0" />
-                        )}
-
-                        <h3 className="font-bold text-white truncate">{job.original_filename}</h3>
-                        <span className="text-xs font-mono text-slate-400">
-                          {formatBytes(job.file_size)}
+                        <span className="font-bold text-sm text-white truncate">
+                          {job.detected_title || job.original_filename}
                         </span>
-
                         {sysInfo && (
                           <span
-                            className="px-2.5 py-0.5 rounded-md text-[11px] font-bold uppercase text-white"
+                            className="px-2 py-0.5 rounded text-[10px] font-bold uppercase text-white"
                             style={{ backgroundColor: sysInfo.accent_color }}
                           >
                             {sysInfo.short_name}
                           </span>
                         )}
-
-                        {job.content_kind === 'update' && (
-                          <span className="px-2 py-0.5 rounded-md text-[11px] font-bold uppercase bg-cyan-500/20 border border-cyan-500/40 text-cyan-300">
-                            Mise à jour {job.version ? `(${job.version})` : ''}
-                          </span>
-                        )}
-
-                        {job.content_kind === 'dlc' && (
-                          <span className="px-2 py-0.5 rounded-md text-[11px] font-bold uppercase bg-fuchsia-500/20 border border-fuchsia-500/40 text-fuchsia-300">
-                            DLC
-                          </span>
-                        )}
-
-                        {job.detection_method && (
-                          <span className="px-2 py-0.5 rounded-md text-[11px] bg-white/8 text-slate-300">
-                            {job.detection_method}
-                          </span>
-                        )}
-                      </div>
-
-                      <p className="text-xs text-slate-400 mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <span
-                          className={
-                            isManual
-                              ? 'text-amber-300 font-medium'
-                              : isFailed
-                              ? 'text-rose-300'
-                              : 'text-slate-300'
-                          }
-                        >
-                          {job.error || job.stage_detail}
+                        <span className="text-[11px] font-mono text-slate-400">
+                          {formatBytes(job.file_size)}
                         </span>
-                        {job.crc32 && (
-                          <span className="font-mono text-[11px] text-slate-500">
-                            CRC32: {job.crc32}
-                          </span>
-                        )}
-                      </p>
+                      </div>
+                      <div className={`text-xs mt-0.5 ${isFailed ? 'text-rose-300' : 'text-slate-400'}`}>
+                        {job.error || job.stage_detail}
+                      </div>
                     </div>
+                  </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {isCompleted && job.game_id && (
-                        <button
-                          onClick={() => onOpenGame(job.game_id!)}
-                          className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          Voir le jeu
-                        </button>
-                      )}
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isCompleted && job.game_id && (
                       <button
-                        onClick={() => handleDeleteJob(job.id)}
-                        className="p-2 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition cursor-pointer"
-                        title="Supprimer cette tâche"
+                        onClick={() => onOpenGame(job.game_id!)}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Eye className="w-3.5 h-3.5" />
+                        Voir le jeu
                       </button>
-                    </div>
+                    )}
+                    <button
+                      onClick={() => handleDeleteJob(job.id)}
+                      className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
-
-                  {/* Progress Bar + 5-Step Pipeline */}
-                  <div className="space-y-2">
-                    <div className="h-2 rounded-full bg-slate-950 overflow-hidden border border-white/8">
-                      <div
-                        className={`h-full transition-all duration-500 ${
-                          isFailed
-                            ? 'bg-rose-500'
-                            : isManual
-                            ? 'bg-amber-400'
-                            : isCompleted
-                            ? 'bg-emerald-500'
-                            : 'bg-gradient-to-r from-violet-500 via-indigo-500 to-cyan-400'
-                        }`}
-                        style={{ width: `${job.progress}%` }}
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-5 gap-2">
-                      {PIPELINE_STEPS.map((step) => {
-                        const Icon = step.icon;
-                        const reached = job.progress >= step.minProgress;
-                        const current = job.status === step.key;
-                        return (
-                          <div
-                            key={step.key}
-                            className={`flex items-center justify-center sm:justify-start gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border ${
-                              current
-                                ? 'bg-violet-500/20 border-violet-500/40 text-violet-200'
-                                : reached
-                                ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
-                                : 'bg-slate-950/50 border-white/5 text-slate-500'
-                            }`}
-                          >
-                            <Icon className="w-3.5 h-3.5 shrink-0" />
-                            <span className="hidden sm:inline truncate">{step.label}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Manual Fallback Panel */}
-                  {isManual && (
-                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 space-y-3">
-                      <div className="flex items-start gap-2.5">
-                        <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-                        <div>
-                          <h4 className="text-sm font-bold text-amber-200">
-                            Sélection manuelle de la console requise
-                          </h4>
-                          <p className="text-xs text-amber-200/80 mt-0.5">
-                            Choisissez la console ES-DE correspondante pour finaliser le placement et le scraping.
-                          </p>
-                        </div>
-                      </div>
-
-                      {job.candidates.length > 0 && (
-                        <div className="flex flex-wrap gap-2">
-                          {job.candidates.slice(0, 6).map((cand) => (
-                            <button
-                              key={cand.system_id}
-                              disabled={resolvingId === job.id}
-                              onClick={() => handleResolveManual(job, cand.system_id)}
-                              className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-amber-100 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
-                            >
-                              <span>{cand.system_name}</span>
-                              <span className="text-[10px] opacity-75">({cand.reason})</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
-                        <select
-                          value={manualSystems[job.id] || job.candidates[0]?.system_id || ''}
-                          onChange={(e) =>
-                            setManualSystems((prev) => ({ ...prev, [job.id]: e.target.value }))
-                          }
-                          className="px-3 py-2 rounded-xl bg-slate-950/90 border border-white/15 text-sm text-white"
-                        >
-                          <option value="">-- Choisir une console ES-DE --</option>
-                          {consoles.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name} (/{c.id})
-                            </option>
-                          ))}
-                        </select>
-
-                        <input
-                          type="text"
-                          value={manualTitles[job.id] ?? job.detected_title ?? ''}
-                          onChange={(e) =>
-                            setManualTitles((prev) => ({ ...prev, [job.id]: e.target.value }))
-                          }
-                          placeholder="Titre du jeu (optionnel)"
-                          className="px-3 py-2 rounded-xl bg-slate-950/90 border border-white/15 text-sm text-white placeholder-slate-500"
-                        />
-
-                        <button
-                          disabled={
-                            resolvingId === job.id ||
-                            !(manualSystems[job.id] || job.candidates[0]?.system_id)
-                          }
-                          onClick={() => handleResolveManual(job)}
-                          className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition cursor-pointer flex items-center justify-center gap-2"
-                        >
-                          {resolvingId === job.id ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <CheckCircle2 className="w-4 h-4" />
-                          )}
-                          Confirmer & Importer
-                        </button>
-                      </div>
-                    </div>
-                  )}
                 </div>
               );
-            })
-          )}
+            })}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };
 
-const PreviewStat: React.FC<{ icon: React.ReactNode; label: string; value: string }> = ({
-  icon,
-  label,
-  value,
-}) => (
-  <div className="p-3 rounded-xl bg-slate-950/65 border border-white/8">
+const PreviewStat: React.FC<{
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  highlight?: boolean;
+}> = ({ icon, label, value, highlight }) => (
+  <div
+    className={`p-3 rounded-xl border ${
+      highlight
+        ? 'bg-amber-500/15 border-amber-500/40'
+        : 'bg-slate-950/65 border-white/8'
+    }`}
+  >
     <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
       {icon}
       <span>{label}</span>
     </div>
-    <div className="text-lg font-bold text-white font-display mt-1">{value}</div>
+    <div
+      className={`text-lg font-bold font-display mt-1 ${
+        highlight ? 'text-amber-300' : 'text-white'
+      }`}
+    >
+      {value}
+    </div>
   </div>
 );
