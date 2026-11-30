@@ -806,6 +806,82 @@ pub async fn set_game_media_from_url(
     Json(serde_json::json!({ "ok": true, "url": media_url })).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct MediaCandidatesQuery {
+    pub query: Option<String>,
+}
+
+pub async fn get_game_media_candidates(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    AxumPath(game_id): AxumPath<i64>,
+    Query(q): Query<MediaCandidatesQuery>,
+) -> impl IntoResponse {
+    if !auth.can_edit_metadata && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de modification requise" })),
+        )
+            .into_response();
+    }
+
+    let row: Option<(String, String, String)> = {
+        let conn = match state.db.get() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+        conn.query_row(
+            "SELECT system_id, filename, title FROM games WHERE id = ?1",
+            params![game_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+    };
+
+    let Some((system_id, filename, title)) = row else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Jeu introuvable" })),
+        )
+            .into_response();
+    };
+
+    let settings = match get_settings(&state.db, &state.config.jwt_secret) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let search_q = q
+        .query
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&title);
+
+    let candidates = crate::scraper::search_media_candidates(
+        &state.http,
+        &settings,
+        &system_id,
+        &filename,
+        search_q,
+    )
+    .await;
+
+    Json(candidates).into_response()
+}
+
 pub async fn delete_game_media(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,

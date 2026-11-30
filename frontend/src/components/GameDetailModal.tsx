@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
-import type { Game, GameDetailResponse, User } from '../types';
+import type { Game, GameDetailResponse, MediaCandidate, User } from '../types';
 import { LanguageChips, RegionBadges } from './RegionFlags';
 
 interface Props {
@@ -68,6 +68,10 @@ export const GameDetailModal: React.FC<Props> = ({
   });
   const [mediaUrls, setMediaUrls] = useState({ box: '', ss: '', fanart: '' });
   const [mediaBusy, setMediaBusy] = useState<string | null>(null);
+  const [mediaSearchQuery, setMediaSearchQuery] = useState('');
+  const [mediaCandidates, setMediaCandidates] = useState<MediaCandidate[]>([]);
+  const [searchingMedia, setSearchingMedia] = useState(false);
+  const [applyingUrl, setApplyingUrl] = useState<string | null>(null);
   const [sameConsoleGames, setSameConsoleGames] = useState<Game[]>([]);
   const [convertTargetId, setConvertTargetId] = useState<string>('');
   const [convertKind, setConvertKind] = useState<'update' | 'dlc'>('update');
@@ -85,6 +89,7 @@ export const GameDetailModal: React.FC<Props> = ({
       const res = await api.getGameDetail(gameId);
       setData(res);
       setCustomQuery(res.game.title);
+      setMediaSearchQuery(res.game.title);
       setMetaForm({
         title: res.game.title || '',
         description: res.game.description || '',
@@ -144,6 +149,46 @@ export const GameDetailModal: React.FC<Props> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Erreur lors de la sauvegarde');
     } finally {
       setSavingMeta(false);
+    }
+  };
+
+  const handleSearchMediaCandidates = async (overrideQuery?: string) => {
+    setSearchingMedia(true);
+    setErrorMsg(null);
+    try {
+      const q = (overrideQuery ?? mediaSearchQuery).trim();
+      const list = await api.getGameMediaCandidates(gameId, q || undefined);
+      setMediaCandidates(list);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erreur recherche médias');
+    } finally {
+      setSearchingMedia(false);
+    }
+  };
+
+  useEffect(() => {
+    if (showEditor && editorTab === 'media' && mediaCandidates.length === 0 && data) {
+      handleSearchMediaCandidates(data.game.title);
+    }
+  }, [showEditor, editorTab, data?.game.id]);
+
+  const handleApplyCandidate = async (url: string, kind: 'box' | 'ss' | 'fanart') => {
+    setApplyingUrl(`${url}::${kind}`);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await api.setGameMediaFromUrl(gameId, kind, url);
+      setStatusMsg(
+        `Image appliquée comme ${
+          kind === 'box' ? 'Jaquette' : kind === 'ss' ? "Capture d'écran" : 'Fanart'
+        } !`
+      );
+      await load();
+      onUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Erreur d'application de l'image");
+    } finally {
+      setApplyingUrl(null);
     }
   };
 
@@ -585,87 +630,197 @@ export const GameDetailModal: React.FC<Props> = ({
                   )}
 
                   {editorTab === 'media' && (
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      {(
-                        [
-                          { kind: 'box', label: 'Jaquette (Box Art)', current: data.game.box_art_url },
-                          { kind: 'ss', label: 'Capture d’écran', current: data.game.screenshot_url },
-                          { kind: 'fanart', label: 'Arrière-plan (Fanart)', current: data.game.fanart_url },
-                        ] as const
-                      ).map((slot) => (
-                        <div
-                          key={slot.kind}
-                          className="p-3.5 rounded-xl bg-slate-900/80 border border-white/10 space-y-3 flex flex-col justify-between"
-                        >
-                          <div>
-                            <div className="flex items-center justify-between mb-2">
-                              <span className="text-xs font-bold text-white">{slot.label}</span>
-                              {slot.current && (
+                    <div className="space-y-5">
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        {(
+                          [
+                            { kind: 'box', label: 'Jaquette (Box Art)', current: data.game.box_art_url },
+                            { kind: 'ss', label: 'Capture d’écran', current: data.game.screenshot_url },
+                            { kind: 'fanart', label: 'Arrière-plan (Fanart)', current: data.game.fanart_url },
+                          ] as const
+                        ).map((slot) => (
+                          <div
+                            key={slot.kind}
+                            className="p-3.5 rounded-xl bg-slate-900/80 border border-white/10 space-y-3 flex flex-col justify-between"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between mb-2">
+                                <span className="text-xs font-bold text-white">{slot.label}</span>
+                                {slot.current && (
+                                  <button
+                                    type="button"
+                                    disabled={mediaBusy === slot.kind}
+                                    onClick={() => handleDeleteMedia(slot.kind)}
+                                    className="text-[11px] text-rose-400 hover:text-rose-300 flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    Supprimer
+                                  </button>
+                                )}
+                              </div>
+
+                              <div className="h-32 rounded-lg bg-slate-950 border border-white/8 flex items-center justify-center overflow-hidden mb-3">
+                                {slot.current ? (
+                                  <img
+                                    src={slot.current}
+                                    alt={slot.label}
+                                    className="w-full h-full object-contain"
+                                  />
+                                ) : (
+                                  <span className="text-xs text-slate-600">Aucune image</span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="space-y-2">
+                              <label className="w-full py-2 px-3 rounded-lg bg-violet-600/20 hover:bg-violet-600/35 border border-violet-500/35 text-violet-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition">
+                                {mediaBusy === slot.kind ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Upload className="w-3.5 h-3.5" />
+                                )}
+                                Importer un fichier image
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) =>
+                                    handleUploadMedia(slot.kind, e.target.files?.[0] || null)
+                                  }
+                                />
+                              </label>
+
+                              <div className="flex gap-1.5">
+                                <input
+                                  type="url"
+                                  value={mediaUrls[slot.kind]}
+                                  onChange={(e) =>
+                                    setMediaUrls((prev) => ({ ...prev, [slot.kind]: e.target.value }))
+                                  }
+                                  placeholder="Ou coller une URL https://..."
+                                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-white/10 text-[11px] text-white placeholder-slate-600 focus:outline-none focus:border-violet-500"
+                                />
                                 <button
                                   type="button"
-                                  disabled={mediaBusy === slot.kind}
-                                  onClick={() => handleDeleteMedia(slot.kind)}
-                                  className="text-[11px] text-rose-400 hover:text-rose-300 flex items-center gap-1 cursor-pointer"
+                                  disabled={mediaBusy === slot.kind || !mediaUrls[slot.kind].trim()}
+                                  onClick={() => handleSetMediaUrl(slot.kind)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-40"
                                 >
-                                  <Trash2 className="w-3 h-3" />
-                                  Supprimer
+                                  OK
                                 </button>
-                              )}
-                            </div>
-
-                            <div className="h-32 rounded-lg bg-slate-950 border border-white/8 flex items-center justify-center overflow-hidden mb-3">
-                              {slot.current ? (
-                                <img
-                                  src={slot.current}
-                                  alt={slot.label}
-                                  className="w-full h-full object-contain"
-                                />
-                              ) : (
-                                <span className="text-xs text-slate-600">Aucune image</span>
-                              )}
+                              </div>
                             </div>
                           </div>
+                        ))}
+                      </div>
 
-                          <div className="space-y-2">
-                            <label className="w-full py-2 px-3 rounded-lg bg-violet-600/20 hover:bg-violet-600/35 border border-violet-500/35 text-violet-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition">
-                              {mediaBusy === slot.kind ? (
+                      {/* Online Media Picker Gallery */}
+                      <div className="rounded-xl bg-slate-900/60 border border-white/10 p-4 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                          <div>
+                            <h4 className="text-xs font-bold uppercase tracking-wider text-cyan-300">
+                              Médias trouvés en ligne (sélection en 1 clic)
+                            </h4>
+                            <p className="text-[11px] text-slate-400">
+                              Libretro Thumbnails • Wikipedia (EN/FR) • ScreenScraper
+                            </p>
+                          </div>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              value={mediaSearchQuery}
+                              onChange={(e) => setMediaSearchQuery(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSearchMediaCandidates();
+                                }
+                              }}
+                              placeholder="Nom du jeu à chercher..."
+                              className="px-3 py-1.5 rounded-lg bg-slate-950 border border-white/10 text-xs text-white w-52 focus:outline-none focus:border-cyan-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={searchingMedia}
+                              onClick={() => handleSearchMediaCandidates()}
+                              className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              {searchingMedia ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                               ) : (
-                                <Upload className="w-3.5 h-3.5" />
+                                <Search className="w-3.5 h-3.5" />
                               )}
-                              Importer un fichier image
-                              <input
-                                type="file"
-                                accept="image/*"
-                                className="hidden"
-                                onChange={(e) =>
-                                  handleUploadMedia(slot.kind, e.target.files?.[0] || null)
-                                }
-                              />
-                            </label>
-
-                            <div className="flex gap-1.5">
-                              <input
-                                type="url"
-                                value={mediaUrls[slot.kind]}
-                                onChange={(e) =>
-                                  setMediaUrls((prev) => ({ ...prev, [slot.kind]: e.target.value }))
-                                }
-                                placeholder="Ou coller une URL https://..."
-                                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-white/10 text-[11px] text-white placeholder-slate-600 focus:outline-none focus:border-violet-500"
-                              />
-                              <button
-                                type="button"
-                                disabled={mediaBusy === slot.kind || !mediaUrls[slot.kind].trim()}
-                                onClick={() => handleSetMediaUrl(slot.kind)}
-                                className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-40"
-                              >
-                                OK
-                              </button>
-                            </div>
+                              Rechercher
+                            </button>
                           </div>
                         </div>
-                      ))}
+
+                        {searchingMedia ? (
+                          <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400">
+                            <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                            Recherche des jaquettes et captures en ligne...
+                          </div>
+                        ) : mediaCandidates.length === 0 ? (
+                          <div className="py-6 text-center text-xs text-slate-500">
+                            Aucun média trouvé pour cette recherche. Essayez un titre simplifié (ex. sans sous-titre).
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-80 overflow-y-auto pr-1">
+                            {mediaCandidates.map((cand) => (
+                              <div
+                                key={cand.url}
+                                className="rounded-xl bg-slate-950/85 border border-white/10 overflow-hidden flex flex-col justify-between group"
+                              >
+                                <div className="relative h-32 bg-black/60 flex items-center justify-center p-1.5">
+                                  <img
+                                    src={cand.url}
+                                    alt={cand.label}
+                                    loading="lazy"
+                                    className="max-h-full max-w-full object-contain"
+                                  />
+                                  <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 border border-white/10 text-[9px] font-bold uppercase text-cyan-300">
+                                    {cand.source}
+                                  </span>
+                                </div>
+                                <div className="p-2 space-y-2 border-t border-white/8">
+                                  <div
+                                    title={cand.label}
+                                    className="text-[10px] text-slate-300 truncate"
+                                  >
+                                    {cand.label}
+                                  </div>
+                                  <div className="grid grid-cols-3 gap-1">
+                                    {(
+                                      [
+                                        { k: 'box', t: 'Jaq.' },
+                                        { k: 'ss', t: 'Capt.' },
+                                        { k: 'fanart', t: 'Fond' },
+                                      ] as const
+                                    ).map((btn) => {
+                                      const busy = applyingUrl === `${cand.url}::${btn.k}`;
+                                      return (
+                                        <button
+                                          key={btn.k}
+                                          type="button"
+                                          disabled={applyingUrl !== null}
+                                          onClick={() => handleApplyCandidate(cand.url, btn.k)}
+                                          className={`py-1 rounded text-[10px] font-semibold transition cursor-pointer disabled:opacity-40 ${
+                                            cand.suggested_kind === btn.k
+                                              ? 'bg-violet-600 hover:bg-violet-500 text-white'
+                                              : 'bg-white/8 hover:bg-white/18 text-slate-300'
+                                          }`}
+                                        >
+                                          {busy ? '...' : btn.t}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 

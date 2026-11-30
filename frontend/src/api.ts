@@ -9,6 +9,7 @@ import type {
   Game,
   GameDetailResponse,
   ImportJob,
+  MediaCandidate,
   ScanResult,
   ScreenScraperTestResult,
   UpdateSettingsPayload,
@@ -182,6 +183,10 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/games/${id}/media/${kind}`, {
       method: 'DELETE',
     }),
+  getGameMediaCandidates: (id: number, query?: string) => {
+    const qs = query ? `?query=${encodeURIComponent(query)}` : '';
+    return apiFetch<MediaCandidate[]>(`/api/games/${id}/media-candidates${qs}`);
+  },
   convertGameToExtra: (
     sourceGameId: number,
     targetGameId: number,

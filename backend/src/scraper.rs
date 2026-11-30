@@ -964,6 +964,190 @@ async fn scrape_libretro_fallback(
     (box_local, ss_local)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MediaCandidate {
+    pub url: String,
+    pub label: String,
+    pub source: String,
+    pub suggested_kind: String, // "box" | "ss" | "fanart"
+}
+
+/// Search multiple online sources (Libretro GitHub, Wikipedia EN/FR with `pilicense=any`,
+/// and ScreenScraper if configured) to offer a gallery of selectable media in the editor.
+pub async fn search_media_candidates(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+    system_id: &str,
+    filename: &str,
+    query: &str,
+) -> Vec<MediaCandidate> {
+    let mut results: Vec<MediaCandidate> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_unique = |cand: MediaCandidate| {
+        if seen.insert(cand.url.clone()) {
+            results.push(cand);
+        }
+    };
+
+    // 1. Libretro Thumbnails (GitHub) — check Boxarts, Snaps, Titles across region variants via HEAD
+    if let Some(repo) = libretro_github_repo(system_id) {
+        let stem = Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(query);
+        let mut names = vec![
+            sanitize_libretro_name(stem),
+            sanitize_libretro_name(&format!("{} (USA)", query)),
+            sanitize_libretro_name(&format!("{} (Europe)", query)),
+            sanitize_libretro_name(&format!("{} (France)", query)),
+            sanitize_libretro_name(&format!("{} (USA, Europe)", query)),
+            sanitize_libretro_name(&format!("{} (World)", query)),
+            sanitize_libretro_name(&format!("{} (Japan)", query)),
+            sanitize_libretro_name(query),
+        ];
+        names.dedup();
+
+        let kinds = [
+            ("Named_Boxarts", "box", "Jaquette"),
+            ("Named_Snaps", "ss", "Capture"),
+            ("Named_Titles", "fanart", "Écran titre"),
+        ];
+
+        for (folder, skind, klabel) in kinds {
+            let mut kind_hits = 0usize;
+            for name in &names {
+                let enc = encode_github_path_segment(name);
+                let url = format!(
+                    "https://raw.githubusercontent.com/libretro-thumbnails/{}/master/{}/{}.png",
+                    repo, folder, enc
+                );
+                if let Ok(resp) = http
+                    .head(&url)
+                    .timeout(std::time::Duration::from_secs(4))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        push_unique(MediaCandidate {
+                            url,
+                            label: format!("{} ({})", name, klabel),
+                            source: "Libretro".to_string(),
+                            suggested_kind: skind.to_string(),
+                        });
+                        kind_hits += 1;
+                        if kind_hits >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Wikipedia EN & FR (pilicense=any returns official game box art covers!)
+    let console_short = find_system(system_id)
+        .map(|s| s.short_name)
+        .unwrap_or(system_id);
+
+    for lang in ["en", "fr"] {
+        let base = format!("https://{}.wikipedia.org/w/api.php", lang);
+        let search_q = format!("{} {}", query, console_short);
+        if let Ok(resp) = http
+            .get(&base)
+            .query(&[
+                ("action", "query"),
+                ("generator", "search"),
+                ("gsrsearch", search_q.as_str()),
+                ("gsrlimit", "6"),
+                ("prop", "pageimages"),
+                ("piprop", "thumbnail|original"),
+                ("pilicense", "any"),
+                ("pithumbsize", "600"),
+                ("format", "json"),
+            ])
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<Value>().await {
+                    if let Some(pages) = json
+                        .get("query")
+                        .and_then(|q| q.get("pages"))
+                        .and_then(|p| p.as_object())
+                    {
+                        let mut sorted_pages: Vec<&Value> = pages.values().collect();
+                        sorted_pages.sort_by_key(|p| {
+                            p.get("index").and_then(|v| v.as_u64()).unwrap_or(99)
+                        });
+                        for p in sorted_pages {
+                            let ptitle = p
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(query);
+                            let img_url = p
+                                .get("thumbnail")
+                                .and_then(|t| t.get("source"))
+                                .and_then(|v| v.as_str())
+                                .or_else(|| {
+                                    p.get("original")
+                                        .and_then(|t| t.get("source"))
+                                        .and_then(|v| v.as_str())
+                                });
+                            if let Some(u) = img_url {
+                                push_unique(MediaCandidate {
+                                    url: u.to_string(),
+                                    label: format!("{} ({})", ptitle, lang.to_uppercase()),
+                                    source: "Wikipedia".to_string(),
+                                    suggested_kind: "box".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. ScreenScraper (if dev + user creds are configured and not in cooldown)
+    if has_screenscraper_creds(settings)
+        && has_screenscraper_dev_creds(settings)
+        && ss_cooldown_remaining_secs() == 0
+    {
+        if let Ok(Some(ss)) =
+            query_screenscraper_by_name(http, settings, Some(system_id), query).await
+        {
+            if let Some(u) = ss.box_art_remote {
+                push_unique(MediaCandidate {
+                    url: u,
+                    label: "ScreenScraper — Jaquette 2D".to_string(),
+                    source: "ScreenScraper".to_string(),
+                    suggested_kind: "box".to_string(),
+                });
+            }
+            if let Some(u) = ss.screenshot_remote {
+                push_unique(MediaCandidate {
+                    url: u,
+                    label: "ScreenScraper — Capture".to_string(),
+                    source: "ScreenScraper".to_string(),
+                    suggested_kind: "ss".to_string(),
+                });
+            }
+            if let Some(u) = ss.fanart_remote {
+                push_unique(MediaCandidate {
+                    url: u,
+                    label: "ScreenScraper — Fanart".to_string(),
+                    source: "ScreenScraper".to_string(),
+                    suggested_kind: "fanart".to_string(),
+                });
+            }
+        }
+    }
+
+    results
+}
+
 pub async fn scrape_game_and_save(
     http: &reqwest::Client,
     pool: &DbPool,

@@ -90,6 +90,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/games/{id}/scrape", post(routes::scrape_game))
         .route("/games/{id}/check-ra", post(routes::check_game_ra))
         .route(
+            "/games/{id}/media-candidates",
+            get(routes::get_game_media_candidates),
+        )
+        .route(
             "/games/{id}/media/{kind}",
             post(routes::upload_game_media)
                 .delete(routes::delete_game_media)

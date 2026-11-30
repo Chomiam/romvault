@@ -141,6 +141,13 @@ export interface RaAchievement {
   display_order: number;
 }
 
+export interface MediaCandidate {
+  url: string;
+  label: string;
+  source: string;
+  suggested_kind: 'box' | 'ss' | 'fanart' | string;
+}
+
 export interface GameDetailResponse {
   game: Game;
   console: ConsoleSummary | null;
