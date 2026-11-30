@@ -99,6 +99,7 @@ pub struct ScrapedGameInfo {
     pub players: Option<String>,
     pub rating: Option<f64>,
     pub region: Option<String>,
+    pub languages: Option<String>,
     pub box_art_remote: Option<String>,
     pub screenshot_remote: Option<String>,
     pub fanart_remote: Option<String>,
@@ -312,6 +313,53 @@ fn pick_media(medias: Option<&Vec<Value>>, media_type: &str, pref_regions: &[&st
     None
 }
 
+fn normalize_match_title(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn score_title_similarity(query: &str, candidate: &str) -> f64 {
+    let q = normalize_match_title(query);
+    let c = normalize_match_title(candidate);
+    if q.is_empty() || c.is_empty() {
+        return 0.0;
+    }
+    if q == c {
+        return 1.0;
+    }
+    if c.starts_with(&q) || q.starts_with(&c) {
+        return 0.85;
+    }
+    let q_words: std::collections::HashSet<&str> = q.split_whitespace().collect();
+    let c_words: std::collections::HashSet<&str> = c.split_whitespace().collect();
+    let inter = q_words.intersection(&c_words).count() as f64;
+    let union = q_words.union(&c_words).count().max(1) as f64;
+    inter / union
+}
+
+fn map_ss_region_code(raw: &str) -> Option<&'static str> {
+    match raw.to_lowercase().as_str() {
+        "eu" | "eur" => Some("EU"),
+        "fr" | "fra" => Some("FR"),
+        "us" | "usa" => Some("US"),
+        "jp" | "jpn" => Some("JP"),
+        "wor" | "world" => Some("WOR"),
+        "uk" | "gb" => Some("UK"),
+        "de" | "ger" => Some("DE"),
+        "es" | "spa" => Some("ES"),
+        "it" | "ita" => Some("IT"),
+        "au" | "aus" => Some("AU"),
+        "kr" | "kor" => Some("KR"),
+        "cn" | "chn" => Some("CN"),
+        _ => None,
+    }
+}
+
 fn parse_jeu_object(jeu: &Value, settings: &AppSettings) -> ScrapedGameInfo {
     let lang_pref = [settings.ss_language.as_str(), "fr", "en", "us"];
     let reg_pref = [settings.ss_region.as_str(), "eu", "fr", "wor", "us", "ss", "jp"];
@@ -338,14 +386,58 @@ fn parse_jeu_object(jeu: &Value, settings: &AppSettings) -> ScrapedGameInfo {
         .and_then(|v| v.get("text"))
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<f64>().ok())
-        .map(|n| (n / 20.0) * 5.0); // ScreenScraper is /20 -> normalize to /5
+        .map(|n| ((n / 20.0) * 5.0 * 10.0).round() / 10.0); // ScreenScraper is /20 -> normalize to /5
 
+    // Extract up to 2 localized genres ("Combat / Action")
     let genre = jeu
         .get("genres")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|g| g.get("noms").and_then(|v| v.as_array()))
-        .and_then(|noms| pick_localized(Some(noms), &lang_pref, "langue"));
+        .map(|arr| {
+            let mut gs: Vec<String> = Vec::new();
+            for g in arr.iter().take(2) {
+                if let Some(noms) = g.get("noms").and_then(|v| v.as_array()) {
+                    if let Some(lbl) = pick_localized(Some(noms), &lang_pref, "langue") {
+                        if !gs.contains(&lbl) {
+                            gs.push(lbl);
+                        }
+                    }
+                }
+            }
+            gs.join(" / ")
+        })
+        .filter(|s| !s.is_empty());
+
+    // Extract actual matched ROM region & languages from `jeu.rom` when available
+    let rom_region = jeu
+        .get("rom")
+        .and_then(|r| r.get("regions"))
+        .and_then(|r| r.get("regions_shortname"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().and_then(map_ss_region_code))
+                .next()
+        })
+        .map(|s| s.to_string());
+
+    let rom_languages = jeu
+        .get("rom")
+        .and_then(|r| r.get("langues"))
+        .and_then(|r| r.get("langues_shortname"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            let mut langs: Vec<String> = Vec::new();
+            for v in arr {
+                if let Some(code) = v.as_str() {
+                    let up = code.trim().to_uppercase();
+                    if up.len() == 2 && !langs.contains(&up) {
+                        langs.push(up);
+                    }
+                }
+            }
+            langs.join(",")
+        })
+        .filter(|s| !s.is_empty());
 
     let medias = jeu.get("medias").and_then(|v| v.as_array());
     let box_art_remote = pick_media(medias, "box-2D", &reg_pref)
@@ -355,8 +447,9 @@ fn parse_jeu_object(jeu: &Value, settings: &AppSettings) -> ScrapedGameInfo {
         .or_else(|| pick_media(medias, "sstitle", &reg_pref));
     let fanart_remote = pick_media(medias, "fanart", &reg_pref)
         .or_else(|| pick_media(medias, "screenmarquee", &reg_pref));
-    let wheel_remote = pick_media(medias, "wheel", &reg_pref)
-        .or_else(|| pick_media(medias, "wheel-hd", &reg_pref));
+    let wheel_remote = pick_media(medias, "wheel-hd", &reg_pref)
+        .or_else(|| pick_media(medias, "wheel", &reg_pref))
+        .or_else(|| pick_media(medias, "wheel-steel", &reg_pref));
 
     ScrapedGameInfo {
         screenscraper_id: ss_id,
@@ -369,7 +462,8 @@ fn parse_jeu_object(jeu: &Value, settings: &AppSettings) -> ScrapedGameInfo {
         genre,
         players,
         rating,
-        region: Some(settings.ss_region.clone()),
+        region: rom_region,
+        languages: rom_languages,
         box_art_remote,
         screenshot_remote,
         fanart_remote,
@@ -483,16 +577,165 @@ pub async fn query_screenscraper_by_name(
     }
 
     let json: Value = resp.json().await?;
-    if let Some(first_jeu) = json
+    if let Some(jeux) = json
         .get("response")
         .and_then(|r| r.get("jeux"))
         .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
     {
-        return Ok(Some(parse_jeu_object(first_jeu, settings)));
+        // Score all candidates by best localized title match so sequels/spin-offs don't win blindly
+        let mut best_jeu: Option<&Value> = None;
+        let mut best_score = -1.0_f64;
+        for jeu in jeux.iter().take(12) {
+            let mut local_best = 0.0_f64;
+            if let Some(noms) = jeu.get("noms").and_then(|v| v.as_array()) {
+                for n in noms {
+                    if let Some(t) = n.get("text").and_then(|v| v.as_str()) {
+                        let sc = score_title_similarity(query, t);
+                        if sc > local_best {
+                            local_best = sc;
+                        }
+                    }
+                }
+            }
+            if local_best > best_score {
+                best_score = local_best;
+                best_jeu = Some(jeu);
+            }
+        }
+        if let Some(chosen) = best_jeu.or_else(|| jeux.first()) {
+            return Ok(Some(parse_jeu_object(chosen, settings)));
+        }
     }
 
     Ok(None)
+}
+
+/// Fetch rich media gallery variants directly from ScreenScraper (`box-2D`, `box-3D`, `mixrbv2`,
+/// `ss`, `sstitle`, `fanart`, `wheel-hd`, `screenmarquee`) across regions.
+async fn query_screenscraper_media_gallery(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+    system_id: Option<&str>,
+    query: &str,
+) -> Vec<MediaCandidate> {
+    if !has_screenscraper_creds(settings)
+        || !has_screenscraper_dev_creds(settings)
+        || ss_cooldown_remaining_secs() > 0
+    {
+        return Vec::new();
+    }
+    let Ok(_permit) = acquire_ss_slot().await else {
+        return Vec::new();
+    };
+
+    let mut params_vec = base_ss_params(settings);
+    params_vec.push(("recherche", query.to_string()));
+    if let Some(sys_id) = system_id {
+        if let Some(sys) = find_system(sys_id) {
+            if let Some(ss_sys) = sys.screenscraper_id {
+                params_vec.push(("systemeid", ss_sys.to_string()));
+            }
+        }
+    }
+
+    let Ok(resp) = http
+        .get("https://api.screenscraper.fr/api2/jeuRecherche.php")
+        .query(&params_vec)
+        .timeout(std::time::Duration::from_secs(18))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        if matches!(code, 423 | 426 | 429 | 430 | 431) {
+            let _ = trigger_ss_cooldown(code);
+        }
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(jeux) = json
+        .get("response")
+        .and_then(|r| r.get("jeux"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    // Pick best-matching game
+    let best_jeu = jeux
+        .iter()
+        .take(10)
+        .max_by(|a, b| {
+            let score_of = |j: &Value| {
+                j.get("noms")
+                    .and_then(|v| v.as_array())
+                    .map(|noms| {
+                        noms.iter()
+                            .filter_map(|n| n.get("text").and_then(|v| v.as_str()))
+                            .map(|t| score_title_similarity(query, t))
+                            .fold(0.0_f64, f64::max)
+                    })
+                    .unwrap_or(0.0)
+            };
+            score_of(a)
+                .partial_cmp(&score_of(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .or_else(|| jeux.first());
+
+    let Some(medias) = best_jeu.and_then(|j| j.get("medias")).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let wanted = [
+        ("box-2D", "box", "Jaquette 2D"),
+        ("box-3D", "box", "Boîte 3D"),
+        ("mixrbv2", "box", "Mix v2"),
+        ("fanart", "fanart", "Fanart HD"),
+        ("screenmarquee", "fanart", "Marquee"),
+        ("ss", "ss", "Capture in-game"),
+        ("sstitle", "ss", "Écran titre"),
+        ("wheel-hd", "fanart", "Logo Wheel HD"),
+    ];
+    let pref_regions = [settings.ss_region.as_str(), "fr", "eu", "wor", "us", "jp", "ss"];
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for (mtype, skind, label) in wanted {
+        let mut hits = 0usize;
+        for reg in pref_regions {
+            for m in medias {
+                let t = m.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let r = m.get("region").and_then(|v| v.as_str()).unwrap_or("");
+                if t == mtype && r.eq_ignore_ascii_case(reg) {
+                    if let Some(u) = m.get("url").and_then(|v| v.as_str()) {
+                        if !u.is_empty() && seen.insert(u.to_string()) {
+                            out.push(MediaCandidate {
+                                url: u.to_string(),
+                                label: format!("{} ({})", label, r.to_uppercase()),
+                                source: "ScreenScraper".to_string(),
+                                suggested_kind: skind.to_string(),
+                            });
+                            hits += 1;
+                            if hits >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if hits >= 2 {
+                break;
+            }
+        }
+    }
+
+    out
 }
 
 async fn download_media_to_local(
@@ -1142,39 +1385,9 @@ pub async fn search_media_candidates(
         }
     }
 
-    // 3. ScreenScraper (if dev + user creds are configured and not in cooldown)
-    if has_screenscraper_creds(settings)
-        && has_screenscraper_dev_creds(settings)
-        && ss_cooldown_remaining_secs() == 0
-    {
-        if let Ok(Some(ss)) =
-            query_screenscraper_by_name(http, settings, Some(system_id), query).await
-        {
-            if let Some(u) = ss.box_art_remote {
-                push_unique(MediaCandidate {
-                    url: u,
-                    label: "ScreenScraper — Jaquette 2D".to_string(),
-                    source: "ScreenScraper".to_string(),
-                    suggested_kind: "box".to_string(),
-                });
-            }
-            if let Some(u) = ss.screenshot_remote {
-                push_unique(MediaCandidate {
-                    url: u,
-                    label: "ScreenScraper — Capture".to_string(),
-                    source: "ScreenScraper".to_string(),
-                    suggested_kind: "ss".to_string(),
-                });
-            }
-            if let Some(u) = ss.fanart_remote {
-                push_unique(MediaCandidate {
-                    url: u,
-                    label: "ScreenScraper — Fanart".to_string(),
-                    source: "ScreenScraper".to_string(),
-                    suggested_kind: "fanart".to_string(),
-                });
-            }
-        }
+    // 3. ScreenScraper rich media gallery (box-2D, box-3D, mixrbv2, fanart, ss, sstitle, wheel-hd)
+    for cand in query_screenscraper_media_gallery(http, settings, Some(system_id), query).await {
+        push_unique(cand);
     }
 
     results
@@ -1245,13 +1458,42 @@ pub async fn scrape_game_and_save(
         None
     };
 
-    // 2. Try IGDB API v4 if configured and ScreenScraper didn't return a match
-    if info_opt.is_none() && has_igdb_creds(&settings) {
-        let search_title = custom_query.unwrap_or(&current_title);
-        if let Ok(Some(igdb_info)) =
-            query_igdb_best_match(http, &settings, Some(&system_id), search_title).await
-        {
-            info_opt = Some(igdb_info);
+    // 2. Multi-source fusion with IGDB API v4:
+    //    - If ScreenScraper didn't match, IGDB is primary.
+    //    - If ScreenScraper matched but is missing media/metadata (e.g. fanart, box art, rating, description),
+    //      IGDB seamlessly fills ONLY the missing fields while preserving ScreenScraper's French metadata!
+    if has_igdb_creds(&settings) {
+        let needs_igdb = match &info_opt {
+            None => true,
+            Some(ss) => {
+                ss.box_art_remote.is_none()
+                    || ss.fanart_remote.is_none()
+                    || ss.screenshot_remote.is_none()
+                    || ss.description.is_none()
+                    || ss.rating.is_none()
+            }
+        };
+        if needs_igdb {
+            let search_title = custom_query
+                .or_else(|| info_opt.as_ref().and_then(|i| i.title.as_deref()))
+                .unwrap_or(&current_title);
+            if let Ok(Some(igdb_info)) =
+                query_igdb_best_match(http, &settings, Some(&system_id), search_title).await
+            {
+                if let Some(ref mut ss) = info_opt {
+                    if ss.description.is_none() { ss.description = igdb_info.description; }
+                    if ss.release_date.is_none() { ss.release_date = igdb_info.release_date; }
+                    if ss.developer.is_none() { ss.developer = igdb_info.developer; }
+                    if ss.publisher.is_none() { ss.publisher = igdb_info.publisher; }
+                    if ss.genre.is_none() { ss.genre = igdb_info.genre; }
+                    if ss.rating.is_none() { ss.rating = igdb_info.rating; }
+                    if ss.box_art_remote.is_none() { ss.box_art_remote = igdb_info.box_art_remote; }
+                    if ss.screenshot_remote.is_none() { ss.screenshot_remote = igdb_info.screenshot_remote; }
+                    if ss.fanart_remote.is_none() { ss.fanart_remote = igdb_info.fanart_remote; }
+                } else {
+                    info_opt = Some(igdb_info);
+                }
+            }
         }
     }
 
@@ -1333,7 +1575,11 @@ pub async fn scrape_game_and_save(
     };
 
     // Respect ScreenScraper bandwidth: skip re-downloading media that are already cached locally
-    let (has_box, has_ss, has_fanart, has_wheel): (bool, bool, bool, bool) = {
+    // unless the user explicitly requested a custom re-scrape query.
+    let force_media_refresh = custom_query.is_some();
+    let (has_box, has_ss, has_fanart, has_wheel): (bool, bool, bool, bool) = if force_media_refresh {
+        (false, false, false, false)
+    } else {
         let conn = pool.get()?;
         conn.query_row(
             "SELECT box_art_url, screenshot_url, fanart_url, wheel_url FROM games WHERE id = ?1",
@@ -1355,7 +1601,7 @@ pub async fn scrape_game_and_save(
         .unwrap_or((false, false, false, false))
     };
 
-    let box_art_local = if has_box {
+    let mut box_art_local = if has_box {
         None
     } else {
         match info.box_art_remote.as_deref() {
@@ -1363,7 +1609,7 @@ pub async fn scrape_game_and_save(
             None => None,
         }
     };
-    let screenshot_local = if has_ss {
+    let mut screenshot_local = if has_ss {
         None
     } else {
         match info.screenshot_remote.as_deref() {
@@ -1371,6 +1617,19 @@ pub async fn scrape_game_and_save(
             None => None,
         }
     };
+    // Libretro fallback if box art or screenshot is still missing after ScreenScraper + IGDB
+    if (!has_box && box_art_local.is_none()) || (!has_ss && screenshot_local.is_none()) {
+        let title_for_lr = info.title.as_deref().unwrap_or(&current_title);
+        let (lr_box, lr_ss) =
+            scrape_libretro_fallback(http, media_dir, &system_id, game_id, &filename, title_for_lr)
+                .await;
+        if !has_box && box_art_local.is_none() {
+            box_art_local = lr_box;
+        }
+        if !has_ss && screenshot_local.is_none() {
+            screenshot_local = lr_ss;
+        }
+    }
     let fanart_local = if has_fanart {
         None
     } else {
@@ -1401,14 +1660,15 @@ pub async fn scrape_game_and_save(
             players = COALESCE(?7, players),
             rating = COALESCE(?8, rating),
             region = COALESCE(?9, region),
-            box_art_url = COALESCE(?10, box_art_url),
-            screenshot_url = COALESCE(?11, screenshot_url),
-            fanart_url = COALESCE(?12, fanart_url),
-            wheel_url = COALESCE(?13, wheel_url),
-            screenscraper_id = COALESCE(?14, screenscraper_id),
+            languages = COALESCE(?10, languages),
+            box_art_url = COALESCE(?11, box_art_url),
+            screenshot_url = COALESCE(?12, screenshot_url),
+            fanart_url = COALESCE(?13, fanart_url),
+            wheel_url = COALESCE(?14, wheel_url),
+            screenscraper_id = COALESCE(?15, screenscraper_id),
             scraped = 1,
-            updated_at = ?15
-         WHERE id = ?16",
+            updated_at = ?16
+         WHERE id = ?17",
         params![
             info.title,
             info.description,
@@ -1419,6 +1679,7 @@ pub async fn scrape_game_and_save(
             info.players,
             info.rating,
             info.region,
+            info.languages,
             box_art_local,
             screenshot_local,
             fanart_local,
@@ -1884,6 +2145,7 @@ pub async fn query_igdb_best_match(
         players: None,
         rating: best.rating,
         region: None,
+        languages: None,
         box_art_remote,
         screenshot_remote,
         fanart_remote,

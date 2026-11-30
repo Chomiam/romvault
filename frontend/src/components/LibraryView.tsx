@@ -1,18 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  Download,
   FolderCheck,
   Gamepad2,
   Grid2X2,
+  LayoutGrid,
+  List,
   Search,
   SlidersHorizontal,
+  Star,
   Trophy,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, formatBytes } from '../api';
 import { getBoxArtProfile } from '../boxArtFormat';
 import type { ConsoleSummary, Game } from '../types';
 import { ConsoleArtwork } from './ConsoleArtwork';
 import { GameCard } from './GameCard';
+import { RegionBadges } from './RegionFlags';
 
 interface Props {
   consoles: ConsoleSummary[];
@@ -39,6 +46,36 @@ export const LibraryView: React.FC<Props> = ({
   const [search, setSearch] = useState('');
   const [hasRa, setHasRa] = useState(false);
   const [sort, setSort] = useState('title');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => {
+    try {
+      return localStorage.getItem('romvault_library_view_mode') === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
+  });
+  const [zoomLevel, setZoomLevel] = useState<number>(() => {
+    try {
+      const saved = parseInt(localStorage.getItem('romvault_library_zoom') || '3', 10);
+      return saved >= 1 && saved <= 5 ? saved : 3;
+    } catch {
+      return 3;
+    }
+  });
+
+  const handleSetViewMode = (mode: 'grid' | 'list') => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem('romvault_library_view_mode', mode);
+    } catch {}
+  };
+
+  const handleSetZoom = (z: number) => {
+    const clamped = Math.max(1, Math.min(5, z));
+    setZoomLevel(clamped);
+    try {
+      localStorage.setItem('romvault_library_zoom', String(clamped));
+    } catch {}
+  };
 
   const consoleMap = new Map(consoles.map((c) => [c.id, c]));
   const activeConsole = selectedConsoleId ? consoleMap.get(selectedConsoleId) : null;
@@ -346,25 +383,221 @@ export const LibraryView: React.FC<Props> = ({
             <option value="size" className="bg-slate-900">Tri : Taille fichier</option>
           </select>
         </div>
+
+        {/* Grid Zoom Control (only in Grid mode) */}
+        {viewMode === 'grid' && (
+          <div
+            className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-950/70 border border-white/10"
+            title="Zoom / densité de la grille"
+          >
+            <button
+              type="button"
+              onClick={() => handleSetZoom(zoomLevel - 1)}
+              disabled={zoomLevel <= 1}
+              className="p-1 rounded-lg text-slate-400 hover:text-white disabled:opacity-30 transition cursor-pointer"
+              title="Dézoomer (plus de jeux par ligne)"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <input
+              type="range"
+              min={1}
+              max={5}
+              step={1}
+              value={zoomLevel}
+              onChange={(e) => handleSetZoom(parseInt(e.target.value, 10))}
+              className="w-16 sm:w-20 accent-violet-500 cursor-pointer h-1.5"
+              aria-label="Niveau de zoom de la grille"
+            />
+            <button
+              type="button"
+              onClick={() => handleSetZoom(zoomLevel + 1)}
+              disabled={zoomLevel >= 5}
+              className="p-1 rounded-lg text-slate-400 hover:text-white disabled:opacity-30 transition cursor-pointer"
+              title="Zoomer (jaquettes plus grandes)"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Grid / List View Switcher */}
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-950/70 border border-white/10">
+          <button
+            type="button"
+            onClick={() => handleSetViewMode('grid')}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              viewMode === 'grid'
+                ? 'bg-violet-600 text-white shadow'
+                : 'text-slate-400 hover:text-white'
+            }`}
+            title="Vue Grille"
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Grille</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSetViewMode('list')}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              viewMode === 'list'
+                ? 'bg-violet-600 text-white shadow'
+                : 'text-slate-400 hover:text-white'
+            }`}
+            title="Vue Liste"
+          >
+            <List className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Liste</span>
+          </button>
+        </div>
       </div>
 
-      {/* Games Grid */}
+      {/* Games Grid or List */}
       {loadingGames ? (
         <div className="py-16 flex justify-center">
           <div className="w-8 h-8 border-2 border-violet-500/30 border-t-violet-400 rounded-full animate-spin" />
         </div>
       ) : games.length > 0 ? (
-        <div className={`grid ${boxProfile.gridClass}`}>
-          {games.map((g) => (
-            <GameCard
-              key={g.id}
-              game={g}
-              consoleInfo={consoleMap.get(g.system_id)}
-              onSelect={onSelectGame}
-              uniformAspect={isMixedAll}
-            />
-          ))}
-        </div>
+        viewMode === 'grid' ? (
+          <div
+            className="grid gap-4"
+            style={{
+              gridTemplateColumns: (() => {
+                const isLandscape = !isMixedAll && boxProfile.shape === 'landscape';
+                const isTall = !isMixedAll && boxProfile.shape === 'tall';
+                const widths = isLandscape
+                  ? [180, 225, 270, 330, 400]
+                  : isTall
+                  ? [115, 145, 175, 215, 265]
+                  : [125, 155, 190, 235, 290];
+                const minPx = widths[zoomLevel - 1] ?? 190;
+                return `repeat(auto-fill, minmax(${minPx}px, 1fr))`;
+              })(),
+            }}
+          >
+            {games.map((g) => (
+              <GameCard
+                key={g.id}
+                game={g}
+                consoleInfo={consoleMap.get(g.system_id)}
+                onSelect={onSelectGame}
+                uniformAspect={isMixedAll}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="glass-card rounded-2xl overflow-hidden divide-y divide-white/6 border border-white/10">
+            {games.map((g) => {
+              const cInfo = consoleMap.get(g.system_id);
+              const gAccent = cInfo?.accent_color || '#7c3aed';
+              const gProfile = getBoxArtProfile(g.system_id);
+              const cover = g.box_art_url || g.screenshot_url;
+              const thumbWidth =
+                gProfile.shape === 'landscape'
+                  ? 'w-16'
+                  : gProfile.shape === 'square'
+                  ? 'w-12'
+                  : 'w-11';
+              return (
+                <div
+                  key={g.id}
+                  onClick={() => onSelectGame(g.id)}
+                  className="group flex items-center gap-3.5 px-4 py-2.5 hover:bg-white/[0.04] transition cursor-pointer"
+                >
+                  {/* Box-art thumbnail respecting console format */}
+                  <div
+                    className={`relative ${thumbWidth} ${gProfile.aspectClass} rounded-lg overflow-hidden bg-slate-950 border border-white/10 shrink-0 flex items-center justify-center`}
+                  >
+                    {cover ? (
+                      <>
+                        <img
+                          src={cover}
+                          alt=""
+                          aria-hidden="true"
+                          loading="lazy"
+                          className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-md opacity-35"
+                        />
+                        <img
+                          src={cover}
+                          alt={g.title}
+                          loading="lazy"
+                          className="relative z-[1] w-full h-full object-contain"
+                        />
+                      </>
+                    ) : (
+                      <Gamepad2 className="w-4 h-4 opacity-50" style={{ color: gAccent }} />
+                    )}
+                  </div>
+
+                  {/* Main title & metadata */}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-sm text-white group-hover:text-violet-300 transition truncate">
+                        {g.title}
+                      </span>
+                      {isMixedAll && (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase text-white shrink-0"
+                          style={{ backgroundColor: `${gAccent}cc` }}
+                        >
+                          {cInfo?.short_name || g.system_id}
+                        </span>
+                      )}
+                      <RegionBadges region={g.region} languages={g.languages} compact />
+                      {g.updates_count > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/35 text-cyan-300 text-[10px] font-bold uppercase">
+                          {g.updates_count > 1 ? `${g.updates_count} UPD` : 'UPD'}
+                        </span>
+                      )}
+                      {g.dlcs_count > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/20 border border-fuchsia-500/35 text-fuchsia-300 text-[10px] font-bold uppercase">
+                          {g.dlcs_count} DLC
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-400 truncate mt-0.5">
+                      {[g.genre, g.release_date?.slice(0, 4), g.developer || g.publisher]
+                        .filter(Boolean)
+                        .join(' • ') || g.filename}
+                    </div>
+                  </div>
+
+                  {/* Right stats & download */}
+                  <div className="flex items-center gap-3 sm:gap-4 shrink-0 text-xs">
+                    {g.rating != null && g.rating > 0 && (
+                      <span className="hidden sm:flex items-center gap-1 text-amber-400 font-semibold">
+                        <Star className="w-3.5 h-3.5 fill-amber-400" />
+                        {g.rating.toFixed(1)}
+                      </span>
+                    )}
+                    {g.ra_achievements_count > 0 && (
+                      <span
+                        title={`${g.ra_achievements_count} RetroAchievements (${g.ra_points} pts)`}
+                        className="hidden md:flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 font-semibold"
+                      >
+                        <Trophy className="w-3 h-3" />
+                        {g.ra_achievements_count}
+                      </span>
+                    )}
+                    <span className="font-mono text-[11px] text-slate-400 w-16 text-right">
+                      {formatBytes(g.file_size)}
+                    </span>
+                    {!g.file_path.startsWith('pending://') && (
+                      <a
+                        href={`/api/games/${g.id}/download`}
+                        onClick={(e) => e.stopPropagation()}
+                        title="Télécharger la ROM"
+                        className="w-8 h-8 rounded-lg bg-white/5 hover:bg-violet-600 border border-white/10 hover:border-violet-400 text-slate-300 hover:text-white flex items-center justify-center transition"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
       ) : (
         <div className="glass-card rounded-2xl p-12 text-center border-dashed border-white/15">
           <Gamepad2 className="w-10 h-10 text-slate-500 mx-auto mb-3" />
