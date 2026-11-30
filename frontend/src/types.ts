@@ -249,6 +249,7 @@ export interface AppSettings {
   roms_dir: string;
   ss_dev_id: string;
   ss_dev_password_set: boolean;
+  ss_dev_from_env: boolean;
   ss_user: string;
   ss_password_set: boolean;
   ss_language: string;

@@ -93,8 +93,8 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
     try {
       const saved = await api.saveSettings({
         roms_dir: settings.roms_dir,
-        ss_dev_id: settings.ss_dev_id,
-        ss_dev_password: ssDevPasswordInput || undefined,
+        ss_dev_id: settings.ss_dev_from_env ? undefined : settings.ss_dev_id,
+        ss_dev_password: settings.ss_dev_from_env ? undefined : (ssDevPasswordInput || undefined),
         ss_user: settings.ss_user,
         ss_password: ssPasswordInput || undefined,
         ss_language: settings.ss_language,
@@ -130,8 +130,8 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
       const res = await api.testScreenScraper(
         settings.ss_user,
         ssPasswordInput || undefined,
-        settings.ss_dev_id,
-        ssDevPasswordInput || undefined
+        settings.ss_dev_from_env ? undefined : settings.ss_dev_id,
+        settings.ss_dev_from_env ? undefined : (ssDevPasswordInput || undefined)
       );
       setSsTestResult(res);
       if (ssPasswordInput) {
@@ -509,42 +509,51 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
               Scraper automatiquement lors de chaque importation
             </label>
 
-            {/* Collapsible ScreenScraper Dev Keys (required by ScreenScraper API v2) */}
-            <div className="rounded-xl bg-slate-950/50 border border-white/8 p-3 space-y-3">
-              <button
-                type="button"
-                onClick={() => setShowDevKeys((v) => !v)}
-                className="w-full flex items-center justify-between text-xs text-slate-400 hover:text-slate-200 transition cursor-pointer"
-              >
-                <span className="font-medium">
-                  Clés API Développeur (requis par ScreenScraper API v2)
+            {/* ScreenScraper Dev Keys: masked when provided via server .env */}
+            {settings.ss_dev_from_env ? (
+              <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-200 text-xs flex items-center gap-2">
+                <Lock className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  <strong>Clés API Développeur ScreenScraper</strong> configurées côté serveur (<code>.env</code>).
                 </span>
-                <span className="text-[11px] font-mono">
-                  {settings.ss_dev_password_set ? '✓ Configurées' : showDevKeys ? 'Masquer' : 'Configurer'}
-                </span>
-              </button>
-              {showDevKeys && (
-                <div className="grid grid-cols-2 gap-3 pt-1">
-                  <Field
-                    label="Dev ID"
-                    value={settings.ss_dev_id}
-                    onChange={(v) => setSettings({ ...settings, ss_dev_id: v })}
-                    placeholder="devid"
-                  />
-                  <Field
-                    label="Dev Password"
-                    type="password"
-                    value={ssDevPasswordInput}
-                    onChange={setSsDevPasswordInput}
-                    placeholder={
-                      settings.ss_dev_password_set
-                        ? '•••••••• (chiffré)'
-                        : 'devpassword'
-                    }
-                  />
-                </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              <div className="rounded-xl bg-slate-950/50 border border-white/8 p-3 space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setShowDevKeys((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs text-slate-400 hover:text-slate-200 transition cursor-pointer"
+                >
+                  <span className="font-medium">
+                    Clés API Développeur (requis par ScreenScraper API v2)
+                  </span>
+                  <span className="text-[11px] font-mono">
+                    {settings.ss_dev_password_set ? '✓ Configurées' : showDevKeys ? 'Masquer' : 'Configurer'}
+                  </span>
+                </button>
+                {showDevKeys && (
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <Field
+                      label="Dev ID"
+                      value={settings.ss_dev_id}
+                      onChange={(v) => setSettings({ ...settings, ss_dev_id: v })}
+                      placeholder="devid"
+                    />
+                    <Field
+                      label="Dev Password"
+                      type="password"
+                      value={ssDevPasswordInput}
+                      onChange={setSsDevPasswordInput}
+                      placeholder={
+                        settings.ss_dev_password_set
+                          ? '•••••••• (chiffré)'
+                          : 'devpassword'
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"

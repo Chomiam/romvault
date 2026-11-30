@@ -249,6 +249,7 @@ pub struct SafeSettingsResponse {
     pub roms_dir: String,
     pub ss_dev_id: String,
     pub ss_dev_password_set: bool,
+    pub ss_dev_from_env: bool,
     pub ss_user: String,
     pub ss_password_set: bool,
     pub ss_language: String,

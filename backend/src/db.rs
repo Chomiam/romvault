@@ -285,10 +285,14 @@ pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
 
 pub fn get_safe_settings(pool: &DbPool, master_secret: &str) -> Result<SafeSettingsResponse> {
     let s = get_settings(pool, master_secret)?;
+    let env_dev_id = std::env::var("SS_DEV_ID").unwrap_or_default();
+    let env_dev_pw = std::env::var("SS_DEV_PASSWORD").unwrap_or_default();
+    let ss_dev_from_env = !env_dev_id.trim().is_empty() && !env_dev_pw.trim().is_empty();
     Ok(SafeSettingsResponse {
         roms_dir: s.roms_dir,
-        ss_dev_id: s.ss_dev_id,
+        ss_dev_id: if ss_dev_from_env { String::new() } else { s.ss_dev_id },
         ss_dev_password_set: !s.ss_dev_password.is_empty(),
+        ss_dev_from_env,
         ss_user: s.ss_user,
         ss_password_set: !s.ss_password.is_empty(),
         ss_language: s.ss_language,

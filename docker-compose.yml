@@ -14,6 +14,8 @@ services:
       - DATA_DIR=/data
       - ROMS_DIR=/roms
       - TZ=Europe/Paris
+      - SS_DEV_ID=${SS_DEV_ID:-}
+      - SS_DEV_PASSWORD=${SS_DEV_PASSWORD:-}
     volumes:
       # Dossier des données persistantes Docker (base SQLite, jaquettes, staging, secret JWT)
       - ${DATA_DIR:-/mnt/nvme/docker/romvault/data}:/data
