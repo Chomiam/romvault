@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Database,
   FolderPlus,
   FolderSync,
   HardDrive,
@@ -21,6 +22,7 @@ import { api } from '../api';
 import type {
   AppSettings,
   FsStatus,
+  IgdbTestResult,
   ScanResult,
   ScreenScraperTestResult,
   User,
@@ -37,8 +39,11 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
   const [ssDevPasswordInput, setSsDevPasswordInput] = useState('');
   const [showDevKeys, setShowDevKeys] = useState(false);
   const [raApiKeyInput, setRaApiKeyInput] = useState('');
+  const [igdbSecretInput, setIgdbSecretInput] = useState('');
   const [testingSs, setTestingSs] = useState(false);
   const [ssTestResult, setSsTestResult] = useState<ScreenScraperTestResult | null>(null);
+  const [testingIgdb, setTestingIgdb] = useState(false);
+  const [igdbTestResult, setIgdbTestResult] = useState<IgdbTestResult | null>(null);
 
   const [fsStatus, setFsStatus] = useState<FsStatus | null>(null);
   const [users, setUsers] = useState<User[]>([]);
@@ -94,6 +99,8 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
         ss_password: ssPasswordInput || undefined,
         ss_language: settings.ss_language,
         ss_region: settings.ss_region,
+        igdb_client_id: settings.igdb_client_id,
+        igdb_client_secret: igdbSecretInput || undefined,
         ra_username: settings.ra_username,
         ra_api_key: raApiKeyInput || undefined,
         auto_scrape_on_import: settings.auto_scrape_on_import,
@@ -102,6 +109,7 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
       setSettings(saved);
       setSsPasswordInput('');
       setSsDevPasswordInput('');
+      setIgdbSecretInput('');
       setRaApiKeyInput('');
       const fs = await api.getFsStatus();
       setFsStatus(fs);
@@ -149,6 +157,30 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
       });
     } finally {
       setTestingSs(false);
+    }
+  };
+
+  const handleTestIgdb = async () => {
+    if (!settings) return;
+    setTestingIgdb(true);
+    setIgdbTestResult(null);
+    setError(null);
+    try {
+      const res = await api.testIgdb(settings.igdb_client_id, igdbSecretInput || undefined);
+      setIgdbTestResult(res);
+      if (igdbSecretInput) {
+        setIgdbSecretInput('');
+      }
+      const fresh = await api.getSettings();
+      setSettings(fresh);
+    } catch (err) {
+      setIgdbTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Erreur lors du test IGDB',
+        token_expires_in: null,
+      });
+    } finally {
+      setTestingIgdb(false);
     }
   };
 
@@ -559,8 +591,102 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
             )}
           </section>
 
-          {/* RetroAchievements */}
+          {/* IGDB API v4 (Twitch) */}
           <section className="glass-card rounded-3xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-purple-500/15 border border-purple-500/30 flex items-center justify-center shrink-0">
+                  <Database className="w-5 h-5 text-purple-400" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-white">IGDB API v4 (Twitch)</h2>
+                  <p className="text-xs text-slate-400">
+                    Scraping complet (synopsis, notes, studios, dates) & découverte de médias HD (jaquettes, artworks, captures).
+                  </p>
+                </div>
+              </div>
+              {settings.igdb_client_secret_set && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-semibold shrink-0">
+                  <Lock className="w-3 h-3" />
+                  Chiffré
+                </span>
+              )}
+            </div>
+
+            <div className="px-3.5 py-2.5 rounded-xl bg-purple-500/10 border border-purple-500/25 text-purple-200 text-xs">
+              Créez une application gratuite sur{' '}
+              <a
+                href="https://dev.twitch.tv/console/apps"
+                target="_blank"
+                rel="noreferrer"
+                className="underline font-semibold text-purple-100 hover:text-white"
+              >
+                dev.twitch.tv/console/apps
+              </a>{' '}
+              pour obtenir votre <strong>Client ID</strong> et <strong>Client Secret</strong>. Le token OAuth2 est géré automatiquement.
+            </div>
+
+            <div className="space-y-3">
+              <Field
+                label="Twitch / IGDB Client ID"
+                value={settings.igdb_client_id}
+                onChange={(v) => setSettings({ ...settings, igdb_client_id: v })}
+                placeholder="ex: abc123def456..."
+              />
+              <Field
+                label="Twitch / IGDB Client Secret"
+                type="password"
+                value={igdbSecretInput}
+                onChange={setIgdbSecretInput}
+                placeholder={
+                  settings.igdb_client_secret_set
+                    ? '•••••••• (enregistré — laisser vide pour conserver)'
+                    : 'Votre Client Secret Twitch'
+                }
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleTestIgdb}
+              disabled={testingIgdb || !settings.igdb_client_id.trim()}
+              className="w-full py-2.5 px-4 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/35 text-purple-200 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+            >
+              {testingIgdb ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <PlugZap className="w-4 h-4" />
+              )}
+              {testingIgdb ? 'Test IGDB en cours...' : 'Enregistrer & Tester IGDB'}
+            </button>
+
+            {igdbTestResult && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                  igdbTestResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  {igdbTestResult.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  )}
+                  <span>{igdbTestResult.message}</span>
+                </div>
+                {igdbTestResult.ok && igdbTestResult.token_expires_in != null && (
+                  <div className="text-[11px] text-emerald-300/85 font-mono pl-6">
+                    Token OAuth2 valide ~{Math.round(igdbTestResult.token_expires_in / 86400)} jours (renouvellement automatique)
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* RetroAchievements */}
+          <section className="glass-card rounded-3xl p-6 space-y-4 lg:col-span-2">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">

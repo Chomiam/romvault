@@ -207,6 +207,8 @@ export interface AppSettings {
   ss_password_set: boolean;
   ss_language: string;
   ss_region: string;
+  igdb_client_id: string;
+  igdb_client_secret_set: boolean;
   ra_username: string;
   ra_api_key_set: boolean;
   auto_scrape_on_import: boolean;
@@ -221,10 +223,18 @@ export interface UpdateSettingsPayload {
   ss_password?: string;
   ss_language: string;
   ss_region: string;
+  igdb_client_id?: string;
+  igdb_client_secret?: string;
   ra_username: string;
   ra_api_key?: string;
   auto_scrape_on_import: boolean;
   auto_ra_on_import: boolean;
+}
+
+export interface IgdbTestResult {
+  ok: boolean;
+  message: string;
+  token_expires_in: number | null;
 }
 
 export interface ScreenScraperTestResult {

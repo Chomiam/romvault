@@ -8,6 +8,7 @@ import type {
   FsStatus,
   Game,
   GameDetailResponse,
+  IgdbTestResult,
   ImportJob,
   MediaCandidate,
   ScanResult,
@@ -321,6 +322,15 @@ export const api = {
         ss_password: ss_password && ss_password.length > 0 ? ss_password : null,
         ss_dev_id: ss_dev_id !== undefined ? ss_dev_id : null,
         ss_dev_password: ss_dev_password && ss_dev_password.length > 0 ? ss_dev_password : null,
+      }),
+    }),
+  testIgdb: (igdb_client_id: string, igdb_client_secret?: string) =>
+    apiFetch<IgdbTestResult>('/api/config/test-igdb', {
+      method: 'POST',
+      body: JSON.stringify({
+        igdb_client_id,
+        igdb_client_secret:
+          igdb_client_secret && igdb_client_secret.length > 0 ? igdb_client_secret : null,
       }),
     }),
   getFsStatus: () => apiFetch<FsStatus>('/api/config/fs-status'),

@@ -135,7 +135,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/config/init-esde", post(routes::init_esde_handler))
         .route("/config/scan", post(routes::scan_library_handler))
         .route("/config/batch-scrape", post(routes::batch_scrape_handler))
-        .route("/config/test-screenscraper", post(routes::test_screenscraper_handler));
+        .route("/config/test-screenscraper", post(routes::test_screenscraper_handler))
+        .route("/config/test-igdb", post(routes::test_igdb_handler));
 
     let index_html = static_dir.join("index.html");
     let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_html));

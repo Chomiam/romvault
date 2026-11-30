@@ -222,6 +222,22 @@ pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
         map.get("ss_password").map(|s| s.as_str()).unwrap_or(""),
         master_secret,
     );
+    let igdb_client_id_db = map.get("igdb_client_id").cloned().unwrap_or_default();
+    let igdb_client_secret_db = decrypt_secret(
+        map.get("igdb_client_secret").map(|s| s.as_str()).unwrap_or(""),
+        master_secret,
+    );
+    let igdb_client_id = if !igdb_client_id_db.trim().is_empty() {
+        igdb_client_id_db
+    } else {
+        std::env::var("IGDB_CLIENT_ID").unwrap_or_default()
+    };
+    let igdb_client_secret = if !igdb_client_secret_db.trim().is_empty() {
+        igdb_client_secret_db
+    } else {
+        std::env::var("IGDB_CLIENT_SECRET").unwrap_or_default()
+    };
+
     let ra_api_key = decrypt_secret(
         map.get("ra_api_key").map(|s| s.as_str()).unwrap_or(""),
         master_secret,
@@ -235,6 +251,8 @@ pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
         ss_password,
         ss_language: map.get("ss_language").cloned().unwrap_or_else(|| "fr".to_string()),
         ss_region: map.get("ss_region").cloned().unwrap_or_else(|| "eu".to_string()),
+        igdb_client_id,
+        igdb_client_secret,
         ra_username: map.get("ra_username").cloned().unwrap_or_default(),
         ra_api_key,
         auto_scrape_on_import: map
@@ -258,6 +276,8 @@ pub fn get_safe_settings(pool: &DbPool, master_secret: &str) -> Result<SafeSetti
         ss_password_set: !s.ss_password.is_empty(),
         ss_language: s.ss_language,
         ss_region: s.ss_region,
+        igdb_client_id: s.igdb_client_id,
+        igdb_client_secret_set: !s.igdb_client_secret.is_empty(),
         ra_username: s.ra_username,
         ra_api_key_set: !s.ra_api_key.is_empty(),
         auto_scrape_on_import: s.auto_scrape_on_import,
@@ -318,6 +338,23 @@ pub fn save_settings(pool: &DbPool, req: &UpdateSettingsRequest, master_secret: 
         }
     }
 
+    if let Some(ref cid) = req.igdb_client_id {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('igdb_client_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![cid.trim()],
+        )?;
+    }
+
+    if let Some(ref csec) = req.igdb_client_secret {
+        if !csec.is_empty() {
+            let enc = encrypt_secret(csec.trim(), master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('igdb_client_secret', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+
     if let Some(ref key) = req.ra_api_key {
         if !key.is_empty() {
             let enc = encrypt_secret(key.trim(), master_secret);
@@ -364,6 +401,29 @@ pub fn save_screenscraper_creds(
             let enc = encrypt_secret(dev_pw, master_secret);
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES ('ss_dev_password', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn save_igdb_creds(
+    pool: &DbPool,
+    client_id: &str,
+    client_secret: Option<&str>,
+    master_secret: &str,
+) -> Result<()> {
+    let conn = pool.get()?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('igdb_client_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![client_id.trim()],
+    )?;
+    if let Some(sec) = client_secret {
+        if !sec.is_empty() {
+            let enc = encrypt_secret(sec.trim(), master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('igdb_client_secret', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![enc],
             )?;
         }

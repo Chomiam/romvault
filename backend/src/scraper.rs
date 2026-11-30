@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
 
 use crate::db::DbPool;
-use crate::models::{AppSettings, ScreenScraperTestResult};
+use crate::models::{AppSettings, IgdbTestResult, ScreenScraperTestResult};
 use crate::systems::{find_system, find_system_by_screenscraper_id};
 
 /// ScreenScraper API v2 ToS compliance:
@@ -972,8 +972,8 @@ pub struct MediaCandidate {
     pub suggested_kind: String, // "box" | "ss" | "fanart"
 }
 
-/// Search multiple online sources (Libretro GitHub, Wikipedia EN/FR with `pilicense=any`,
-/// and ScreenScraper if configured) to offer a gallery of selectable media in the editor.
+/// Search multiple online sources (IGDB if configured, Libretro GitHub, Wikipedia EN/FR
+/// with `pilicense=any`, and ScreenScraper if configured) to offer a gallery of selectable media.
 pub async fn search_media_candidates(
     http: &reqwest::Client,
     settings: &AppSettings,
@@ -989,6 +989,38 @@ pub async fn search_media_candidates(
             results.push(cand);
         }
     };
+
+    // 0. IGDB API v4 (high-res covers, artworks & screenshots if configured)
+    if has_igdb_creds(settings) {
+        if let Ok(igdb_games) = query_igdb_games(http, settings, Some(system_id), query, 4).await {
+            for g in igdb_games.into_iter().take(3) {
+                if let Some(cid) = g.cover_image_id {
+                    push_unique(MediaCandidate {
+                        url: igdb_image_url(&cid, "t_cover_big_2x"),
+                        label: format!("{} — Jaquette", g.name),
+                        source: "IGDB".to_string(),
+                        suggested_kind: "box".to_string(),
+                    });
+                }
+                for (idx, aid) in g.artwork_image_ids.iter().take(2).enumerate() {
+                    push_unique(MediaCandidate {
+                        url: igdb_image_url(aid, "t_1080p"),
+                        label: format!("{} — Artwork {}", g.name, idx + 1),
+                        source: "IGDB".to_string(),
+                        suggested_kind: "fanart".to_string(),
+                    });
+                }
+                for (idx, sid) in g.screenshot_image_ids.iter().take(2).enumerate() {
+                    push_unique(MediaCandidate {
+                        url: igdb_image_url(sid, "t_screenshot_big"),
+                        label: format!("{} — Capture {}", g.name, idx + 1),
+                        source: "IGDB".to_string(),
+                        suggested_kind: "ss".to_string(),
+                    });
+                }
+            }
+        }
+    }
 
     // 1. Libretro Thumbnails (GitHub) — check Boxarts, Snaps, Titles across region variants via HEAD
     if let Some(repo) = libretro_github_repo(system_id) {
@@ -1186,7 +1218,7 @@ pub async fn scrape_game_and_save(
     };
 
     // 1. Try ScreenScraper API v2 if dev + user credentials are configured
-    let info_opt = if has_screenscraper_creds(&settings) && has_screenscraper_dev_creds(&settings) {
+    let mut info_opt = if has_screenscraper_creds(&settings) && has_screenscraper_dev_creds(&settings) {
         if let Some(q) = custom_query {
             query_screenscraper_by_name(http, &settings, Some(&system_id), q).await?
         } else {
@@ -1212,6 +1244,16 @@ pub async fn scrape_game_and_save(
     } else {
         None
     };
+
+    // 2. Try IGDB API v4 if configured and ScreenScraper didn't return a match
+    if info_opt.is_none() && has_igdb_creds(&settings) {
+        let search_title = custom_query.unwrap_or(&current_title);
+        if let Ok(Some(igdb_info)) =
+            query_igdb_best_match(http, &settings, Some(&system_id), search_title).await
+        {
+            info_opt = Some(igdb_info);
+        }
+    }
 
     let Some(info) = info_opt else {
         // 2. Free Multi-Source Scraper (0 API key): Hasheous + Libretro Thumbnails (GitHub) + Wikipedia FR/EN
@@ -1389,4 +1431,462 @@ pub async fn scrape_game_and_save(
 
     info!("Scraped game {} successfully", game_id);
     Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// IGDB API v4 (Twitch OAuth2 Client Credentials)
+// ---------------------------------------------------------------------------
+
+struct CachedIgdbToken {
+    client_id: String,
+    access_token: String,
+    expires_at: i64,
+}
+
+static IGDB_TOKEN_CACHE: OnceLock<Mutex<Option<CachedIgdbToken>>> = OnceLock::new();
+static IGDB_LAST_REQ: OnceLock<Mutex<i64>> = OnceLock::new();
+
+fn igdb_token_cache() -> &'static Mutex<Option<CachedIgdbToken>> {
+    IGDB_TOKEN_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn igdb_last_req() -> &'static Mutex<i64> {
+    IGDB_LAST_REQ.get_or_init(|| Mutex::new(0))
+}
+
+/// Respect IGDB's 4 requests/second rate limit (~260ms minimum spacing).
+async fn acquire_igdb_slot() {
+    let mut last = igdb_last_req().lock().await;
+    let now_ms = Utc::now().timestamp_millis();
+    let elapsed = now_ms - *last;
+    if elapsed < 260 {
+        tokio::time::sleep(std::time::Duration::from_millis((260 - elapsed) as u64)).await;
+    }
+    *last = Utc::now().timestamp_millis();
+}
+
+pub fn has_igdb_creds(settings: &AppSettings) -> bool {
+    !settings.igdb_client_id.trim().is_empty() && !settings.igdb_client_secret.trim().is_empty()
+}
+
+pub fn igdb_image_url(image_id: &str, size: &str) -> String {
+    format!("https://images.igdb.com/igdb/image/upload/{}/{}.jpg", size, image_id)
+}
+
+fn igdb_platform_id(system_id: &str) -> Option<u32> {
+    match system_id.to_lowercase().as_str() {
+        "nes" => Some(18),
+        "fds" => Some(51),
+        "snes" => Some(19),
+        "n64" => Some(4),
+        "gc" => Some(21),
+        "wii" => Some(5),
+        "wiiu" => Some(41),
+        "switch" => Some(130),
+        "gb" => Some(33),
+        "gbc" => Some(22),
+        "gba" => Some(24),
+        "nds" => Some(20),
+        "n3ds" => Some(37),
+        "virtualboy" => Some(87),
+        "mastersystem" => Some(64),
+        "megadrive" => Some(29),
+        "segacd" => Some(78),
+        "sega32x" => Some(30),
+        "saturn" => Some(32),
+        "dreamcast" => Some(23),
+        "gamegear" => Some(35),
+        "psx" => Some(7),
+        "ps2" => Some(8),
+        "ps3" => Some(9),
+        "psp" => Some(38),
+        "psvita" => Some(46),
+        "xbox" => Some(11),
+        "xbox360" => Some(12),
+        "pcengine" => Some(86),
+        "pcenginecd" => Some(150),
+        "neogeo" => Some(80),
+        "ngp" => Some(119),
+        "ngpc" => Some(120),
+        "wonderswan" => Some(57),
+        "wonderswancolor" => Some(123),
+        "atari2600" => Some(59),
+        "atari7800" => Some(60),
+        "atarilynx" => Some(61),
+        "atarijaguar" => Some(62),
+        "arcade" | "fbneo" | "mame" => Some(52),
+        "amiga" => Some(16),
+        "c64" => Some(15),
+        "msx" => Some(27),
+        _ => None,
+    }
+}
+
+async fn get_igdb_access_token(
+    http: &reqwest::Client,
+    client_id: &str,
+    client_secret: &str,
+    force_refresh: bool,
+) -> Result<(String, i64)> {
+    let cid = client_id.trim();
+    let csec = client_secret.trim();
+    let now = Utc::now().timestamp();
+
+    if !force_refresh {
+        let guard = igdb_token_cache().lock().await;
+        if let Some(ref cached) = *guard {
+            if cached.client_id == cid && cached.expires_at > now + 120 {
+                return Ok((cached.access_token.clone(), cached.expires_at - now));
+            }
+        }
+    }
+
+    let resp = http
+        .post("https://id.twitch.tv/oauth2/token")
+        .query(&[
+            ("client_id", cid),
+            ("client_secret", csec),
+            ("grant_type", "client_credentials"),
+        ])
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "Échec authentification Twitch/IGDB (HTTP {}) : {}",
+            status.as_u16(),
+            body.chars().take(180).collect::<String>()
+        ));
+    }
+
+    let json: Value = serde_json::from_str(&body)
+        .map_err(|_| anyhow!("Réponse OAuth2 Twitch invalide"))?;
+    let token = json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("access_token absent de la réponse Twitch"))?
+        .to_string();
+    let expires_in = json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+
+    {
+        let mut guard = igdb_token_cache().lock().await;
+        *guard = Some(CachedIgdbToken {
+            client_id: cid.to_string(),
+            access_token: token.clone(),
+            expires_at: now + expires_in,
+        });
+    }
+
+    Ok((token, expires_in))
+}
+
+pub async fn test_igdb_connection(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+) -> IgdbTestResult {
+    if !has_igdb_creds(settings) {
+        return IgdbTestResult {
+            ok: false,
+            message: "Veuillez renseigner le Client ID et le Client Secret Twitch/IGDB.".to_string(),
+            token_expires_in: None,
+        };
+    }
+
+    let (token, expires_in) = match get_igdb_access_token(
+        http,
+        &settings.igdb_client_id,
+        &settings.igdb_client_secret,
+        true,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return IgdbTestResult {
+                ok: false,
+                message: e.to_string(),
+                token_expires_in: None,
+            };
+        }
+    };
+
+    acquire_igdb_slot().await;
+    let resp = match http
+        .post("https://api.igdb.com/v4/platforms")
+        .header("Client-ID", settings.igdb_client_id.trim())
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Accept", "application/json")
+        .body("fields name; limit 1;")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return IgdbTestResult {
+                ok: false,
+                message: format!("Token OAuth2 obtenu mais impossible de joindre api.igdb.com : {}", e),
+                token_expires_in: Some(expires_in),
+            };
+        }
+    };
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return IgdbTestResult {
+            ok: false,
+            message: format!(
+                "Erreur API IGDB (HTTP {}) : {}",
+                code,
+                body.chars().take(160).collect::<String>()
+            ),
+            token_expires_in: Some(expires_in),
+        };
+    }
+
+    IgdbTestResult {
+        ok: true,
+        message: "Connexion IGDB API v4 réussie et identifiants chiffrés enregistrés !".to_string(),
+        token_expires_in: Some(expires_in),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IgdbGameEntry {
+    pub name: String,
+    pub summary: Option<String>,
+    pub release_date: Option<String>,
+    pub developer: Option<String>,
+    pub publisher: Option<String>,
+    pub genre: Option<String>,
+    pub rating: Option<f64>,
+    pub cover_image_id: Option<String>,
+    pub screenshot_image_ids: Vec<String>,
+    pub artwork_image_ids: Vec<String>,
+}
+
+fn sanitize_igdb_query(raw: &str) -> String {
+    raw.replace('"', " ")
+        .replace(';', " ")
+        .replace('\\', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn run_igdb_apicalypse(
+    http: &reqwest::Client,
+    client_id: &str,
+    token: &str,
+    body: String,
+) -> Result<Vec<IgdbGameEntry>> {
+    acquire_igdb_slot().await;
+    let resp = http
+        .post("https://api.igdb.com/v4/games")
+        .header("Client-ID", client_id.trim())
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Accept", "application/json")
+        .body(body)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        return Err(anyhow!("IGDB HTTP {}", resp.status().as_u16()));
+    }
+
+    let arr: Vec<Value> = resp.json().await.unwrap_or_default();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let summary = item
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let release_date = item
+            .get("first_release_date")
+            .and_then(|v| v.as_i64())
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|dt| dt.format("%Y-%m-%d").to_string());
+
+        let rating = item
+            .get("total_rating")
+            .and_then(|v| v.as_f64())
+            .map(|r| ((r / 20.0) * 10.0).round() / 10.0);
+
+        let genre = item
+            .get("genres")
+            .and_then(|v| v.as_array())
+            .map(|gs| {
+                gs.iter()
+                    .filter_map(|g| g.get("name").and_then(|n| n.as_str()))
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .filter(|s| !s.is_empty());
+
+        let mut developer: Option<String> = None;
+        let mut publisher: Option<String> = None;
+        if let Some(ics) = item.get("involved_companies").and_then(|v| v.as_array()) {
+            for ic in ics {
+                let cname = ic
+                    .get("company")
+                    .and_then(|c| c.get("name"))
+                    .and_then(|n| n.as_str())
+                    .map(|s| s.to_string());
+                if let Some(cn) = cname {
+                    if developer.is_none() && ic.get("developer").and_then(|b| b.as_bool()).unwrap_or(false) {
+                        developer = Some(cn.clone());
+                    }
+                    if publisher.is_none() && ic.get("publisher").and_then(|b| b.as_bool()).unwrap_or(false) {
+                        publisher = Some(cn);
+                    }
+                }
+            }
+        }
+
+        let cover_image_id = item
+            .get("cover")
+            .and_then(|c| c.get("image_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let screenshot_image_ids: Vec<String> = item
+            .get("screenshots")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.get("image_id").and_then(|id| id.as_str()).map(|x| x.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let artwork_image_ids: Vec<String> = item
+            .get("artworks")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.get("image_id").and_then(|id| id.as_str()).map(|x| x.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        out.push(IgdbGameEntry {
+            name,
+            summary,
+            release_date,
+            developer,
+            publisher,
+            genre,
+            rating,
+            cover_image_id,
+            screenshot_image_ids,
+            artwork_image_ids,
+        });
+    }
+
+    Ok(out)
+}
+
+pub async fn query_igdb_games(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+    system_id: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<IgdbGameEntry>> {
+    if !has_igdb_creds(settings) {
+        return Ok(Vec::new());
+    }
+    let clean = sanitize_igdb_query(query);
+    if clean.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let (token, _) = get_igdb_access_token(
+        http,
+        &settings.igdb_client_id,
+        &settings.igdb_client_secret,
+        false,
+    )
+    .await?;
+
+    let fields = "fields name,summary,first_release_date,total_rating,genres.name,involved_companies.company.name,involved_companies.developer,involved_companies.publisher,cover.image_id,screenshots.image_id,artworks.image_id;";
+
+    // 1. Platform-scoped query first for maximum precision
+    if let Some(pid) = system_id.and_then(igdb_platform_id) {
+        let body = format!(
+            "search \"{}\"; {} where platforms = ({}); limit {};",
+            clean, fields, pid, limit
+        );
+        if let Ok(list) = run_igdb_apicalypse(http, &settings.igdb_client_id, &token, body).await {
+            if !list.is_empty() {
+                return Ok(list);
+            }
+        }
+    }
+
+    // 2. Fallback to platform-agnostic search
+    let body = format!("search \"{}\"; {} limit {};", clean, fields, limit);
+    run_igdb_apicalypse(http, &settings.igdb_client_id, &token, body).await
+}
+
+pub async fn query_igdb_best_match(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+    system_id: Option<&str>,
+    query: &str,
+) -> Result<Option<ScrapedGameInfo>> {
+    let entries = query_igdb_games(http, settings, system_id, query, 5).await?;
+    let Some(best) = entries.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let box_art_remote = best
+        .cover_image_id
+        .as_deref()
+        .map(|id| igdb_image_url(id, "t_cover_big_2x"));
+    let screenshot_remote = best
+        .screenshot_image_ids
+        .first()
+        .map(|id| igdb_image_url(id, "t_screenshot_big"));
+    let fanart_remote = best
+        .artwork_image_ids
+        .first()
+        .map(|id| igdb_image_url(id, "t_1080p"))
+        .or_else(|| {
+            best.screenshot_image_ids
+                .get(1)
+                .map(|id| igdb_image_url(id, "t_1080p"))
+        });
+
+    Ok(Some(ScrapedGameInfo {
+        screenscraper_id: None,
+        detected_system_id: system_id.map(|s| s.to_string()),
+        title: Some(best.name),
+        description: best.summary,
+        release_date: best.release_date,
+        developer: best.developer,
+        publisher: best.publisher,
+        genre: best.genre,
+        players: None,
+        rating: best.rating,
+        region: None,
+        box_art_remote,
+        screenshot_remote,
+        fanart_remote,
+        wheel_remote: None,
+    }))
 }

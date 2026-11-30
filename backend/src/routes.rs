@@ -15,14 +15,18 @@ use tokio_util::io::ReaderStream;
 
 use crate::audit::log_event;
 use crate::auth::{AdminUser, AuthUser};
-use crate::db::{get_safe_settings, get_settings, save_screenscraper_creds, save_settings};
+use crate::db::{
+    get_safe_settings, get_settings, save_igdb_creds, save_screenscraper_creds, save_settings,
+};
 use crate::models::{
     ConsoleSummary, DashboardStats, Game, GameDetailResponse, GameExtra, RaAchievement,
     UpdateSettingsRequest,
 };
 use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
 use crate::scanner::{check_fs_status, init_esde_directories, scan_library};
-use crate::scraper::{scrape_game_and_save, test_screenscraper_connection};
+use crate::scraper::{
+    scrape_game_and_save, test_igdb_connection, test_screenscraper_connection,
+};
 use crate::systems::{find_system, ESDE_SYSTEMS};
 use crate::AppState;
 
@@ -1454,6 +1458,57 @@ pub async fn test_screenscraper_handler(
     };
 
     let result = test_screenscraper_connection(&state.http, &settings).await;
+    Json(result).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct TestIgdbRequest {
+    pub igdb_client_id: String,
+    #[serde(default)]
+    pub igdb_client_secret: Option<String>,
+}
+
+pub async fn test_igdb_handler(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TestIgdbRequest>,
+) -> impl IntoResponse {
+    if req.igdb_client_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "message": "Veuillez renseigner votre Client ID IGDB (Twitch)."
+            })),
+        )
+            .into_response();
+    }
+
+    if let Err(e) = save_igdb_creds(
+        &state.db,
+        &req.igdb_client_id,
+        req.igdb_client_secret.as_deref(),
+        &state.config.jwt_secret,
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "message": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let settings = match get_settings(&state.db, &state.config.jwt_secret) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "message": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let result = test_igdb_connection(&state.http, &settings).await;
     Json(result).into_response()
 }
 

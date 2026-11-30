@@ -206,6 +206,8 @@ pub struct AppSettings {
     pub ss_password: String,
     pub ss_language: String,
     pub ss_region: String,
+    pub igdb_client_id: String,
+    pub igdb_client_secret: String,
     pub ra_username: String,
     pub ra_api_key: String,
     pub auto_scrape_on_import: bool,
@@ -222,6 +224,8 @@ pub struct SafeSettingsResponse {
     pub ss_password_set: bool,
     pub ss_language: String,
     pub ss_region: String,
+    pub igdb_client_id: String,
+    pub igdb_client_secret_set: bool,
     pub ra_username: String,
     pub ra_api_key_set: bool,
     pub auto_scrape_on_import: bool,
@@ -240,6 +244,10 @@ pub struct UpdateSettingsRequest {
     pub ss_password: Option<String>,
     pub ss_language: String,
     pub ss_region: String,
+    #[serde(default)]
+    pub igdb_client_id: Option<String>,
+    #[serde(default)]
+    pub igdb_client_secret: Option<String>,
     pub ra_username: String,
     #[serde(default)]
     pub ra_api_key: Option<String>,
@@ -256,6 +264,13 @@ pub struct ScreenScraperTestResult {
     pub max_threads: Option<String>,
     pub requests_today: Option<String>,
     pub max_requests_per_day: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IgdbTestResult {
+    pub ok: bool,
+    pub message: String,
+    pub token_expires_in: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
