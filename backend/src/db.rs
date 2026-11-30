@@ -128,6 +128,7 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
 
     // Idempotent column migrations for existing DBs
     let _ = conn.execute("ALTER TABLE games ADD COLUMN title_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE games ADD COLUMN languages TEXT", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN content_kind TEXT DEFAULT 'base'", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN title_id TEXT", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN version TEXT", []);

@@ -5,6 +5,7 @@ mod crypto;
 mod db;
 mod importer;
 mod models;
+mod region_detect;
 mod retroachievements;
 mod routes;
 mod scanner;

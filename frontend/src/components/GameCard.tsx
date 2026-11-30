@@ -2,6 +2,7 @@ import React from 'react';
 import { Download, Gamepad2, Star, Trophy } from 'lucide-react';
 import { formatBytes } from '../api';
 import type { ConsoleSummary, Game } from '../types';
+import { RegionBadges } from './RegionFlags';
 
 interface Props {
   game: Game;
@@ -56,7 +57,7 @@ export const GameCard: React.FC<Props> = ({ game, consoleInfo, onSelect }) => {
         {/* Gradient vignette */}
         <div className="absolute inset-0 bg-gradient-to-t from-[#0b0f1d] via-transparent to-black/30 opacity-85" />
 
-        {/* Console Pill */}
+        {/* Console Pill + Region Flag */}
         <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5">
           <span
             className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider text-white shadow-md backdrop-blur-md"
@@ -64,6 +65,7 @@ export const GameCard: React.FC<Props> = ({ game, consoleInfo, onSelect }) => {
           >
             {consoleInfo?.short_name || game.system_id}
           </span>
+          <RegionBadges region={game.region} languages={game.languages} compact />
         </div>
 
         {/* RetroAchievements Badge */}

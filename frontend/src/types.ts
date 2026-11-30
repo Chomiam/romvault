@@ -46,6 +46,7 @@ export interface Game {
   players: string | null;
   rating: number | null;
   region: string | null;
+  languages: string | null;
   box_art_url: string | null;
   screenshot_url: string | null;
   fanart_url: string | null;

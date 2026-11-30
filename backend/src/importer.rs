@@ -968,6 +968,11 @@ async fn finalize_import_job(
     }
 
     // Branch B: Base Game -> insert, update existing path, or upgrade a pending shell created by an earlier Update/DLC!
+    let reg_lang = crate::region_detect::detect_region_and_languages(
+        &system_id,
+        &job.original_filename,
+        Some(&dest_path),
+    );
     let game_id: i64 = {
         let conn = match state.db.get() {
             Ok(c) => c,
@@ -1004,7 +1009,7 @@ async fn finalize_import_job(
 
         if let Some(id) = existing_by_path.or(existing_shell) {
             let _ = conn.execute(
-                "UPDATE games SET system_id = ?1, filename = ?2, file_path = ?3, file_size = ?4, crc32 = ?5, md5 = ?6, sha1 = ?7, title = ?8, title_id = COALESCE(?9, title_id), updated_at = ?10 WHERE id = ?11",
+                "UPDATE games SET system_id = ?1, filename = ?2, file_path = ?3, file_size = ?4, crc32 = ?5, md5 = ?6, sha1 = ?7, title = ?8, title_id = COALESCE(?9, title_id), region = COALESCE(region, ?10), languages = COALESCE(languages, ?11), updated_at = ?12 WHERE id = ?13",
                 params![
                     system_id,
                     job.original_filename,
@@ -1015,6 +1020,8 @@ async fn finalize_import_job(
                     job.sha1,
                     title,
                     classification.base_title_id,
+                    reg_lang.region,
+                    reg_lang.languages,
                     now,
                     id
                 ],
@@ -1024,8 +1031,8 @@ async fn finalize_import_job(
             if let Err(e) = conn.execute(
                 "INSERT INTO games (
                     system_id, filename, file_path, file_size,
-                    crc32, md5, sha1, title, title_id, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    crc32, md5, sha1, title, title_id, region, languages, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     system_id,
                     job.original_filename,
@@ -1036,6 +1043,8 @@ async fn finalize_import_job(
                     job.sha1,
                     title,
                     classification.base_title_id,
+                    reg_lang.region,
+                    reg_lang.languages,
                     now,
                     now
                 ],

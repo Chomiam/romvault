@@ -232,31 +232,48 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                 .ok();
 
             if let Some((game_id, old_size)) = existing {
+                let reg_lang = crate::region_detect::detect_region_and_languages(
+                    sys.id,
+                    &filename,
+                    Some(&path),
+                );
                 if old_size != file_size {
                     let hashes = compute_file_hashes(&path).ok();
                     let now = Utc::now().to_rfc3339();
                     conn.execute(
-                        "UPDATE games SET file_size = ?1, crc32 = COALESCE(?2, crc32), md5 = COALESCE(?3, md5), sha1 = COALESCE(?4, sha1), title_id = COALESCE(?5, title_id), updated_at = ?6 WHERE id = ?7",
+                        "UPDATE games SET file_size = ?1, crc32 = COALESCE(?2, crc32), md5 = COALESCE(?3, md5), sha1 = COALESCE(?4, sha1), title_id = COALESCE(?5, title_id), region = COALESCE(region, ?6), languages = COALESCE(languages, ?7), updated_at = ?8 WHERE id = ?9",
                         params![
                             file_size,
                             hashes.as_ref().map(|h| h.crc32.clone()),
                             hashes.as_ref().and_then(|h| if h.md5.is_empty() { None } else { Some(h.md5.clone()) }),
                             hashes.as_ref().and_then(|h| if h.sha1.is_empty() { None } else { Some(h.sha1.clone()) }),
                             class.base_title_id,
+                            reg_lang.region,
+                            reg_lang.languages,
                             now,
                             game_id
                         ],
                     )?;
                     updated_games += 1;
+                } else if reg_lang.region.is_some() || reg_lang.languages.is_some() {
+                    let _ = conn.execute(
+                        "UPDATE games SET region = COALESCE(region, ?1), languages = COALESCE(languages, ?2) WHERE id = ?3",
+                        params![reg_lang.region, reg_lang.languages, game_id],
+                    );
                 }
             } else {
                 let hashes = compute_file_hashes(&path).ok();
+                let reg_lang = crate::region_detect::detect_region_and_languages(
+                    sys.id,
+                    &filename,
+                    Some(&path),
+                );
                 let now = Utc::now().to_rfc3339();
                 conn.execute(
                     "INSERT INTO games (
                         system_id, filename, file_path, file_size,
-                        crc32, md5, sha1, title, title_id, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        crc32, md5, sha1, title, title_id, region, languages, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         sys.id,
                         filename,
@@ -267,6 +284,8 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                         hashes.as_ref().and_then(|h| if h.sha1.is_empty() { None } else { Some(h.sha1.clone()) }),
                         class.clean_base_title,
                         class.base_title_id,
+                        reg_lang.region,
+                        reg_lang.languages,
                         now,
                         now
                     ],

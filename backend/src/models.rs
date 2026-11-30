@@ -52,6 +52,7 @@ pub struct Game {
     pub players: Option<String>,
     pub rating: Option<f64>,
     pub region: Option<String>,
+    pub languages: Option<String>,
     pub box_art_url: Option<String>,
     pub screenshot_url: Option<String>,
     pub fanart_url: Option<String>,

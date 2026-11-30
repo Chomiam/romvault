@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
 import type { Game, GameDetailResponse } from '../types';
+import { LanguageChips, RegionBadges } from './RegionFlags';
 
 interface Props {
   gameId: number;
@@ -57,6 +58,8 @@ export const GameDetailModal: React.FC<Props> = ({
     genre: '',
     players: '',
     rating: '',
+    region: '',
+    languages: '',
     title_id: '',
   });
   const [mediaUrls, setMediaUrls] = useState({ box: '', ss: '', fanart: '' });
@@ -87,6 +90,8 @@ export const GameDetailModal: React.FC<Props> = ({
         genre: res.game.genre || '',
         players: res.game.players || '',
         rating: res.game.rating != null ? String(res.game.rating) : '',
+        region: res.game.region || '',
+        languages: res.game.languages || '',
         title_id: res.game.title_id || '',
       });
     } catch (e) {
@@ -124,6 +129,8 @@ export const GameDetailModal: React.FC<Props> = ({
         genre: metaForm.genre,
         players: metaForm.players,
         rating: parsedRating !== null && !Number.isNaN(parsedRating) ? parsedRating : null,
+        region: metaForm.region,
+        languages: metaForm.languages,
         title_id: metaForm.title_id,
       });
       setStatusMsg('Métadonnées enregistrées !');
@@ -344,6 +351,7 @@ export const GameDetailModal: React.FC<Props> = ({
                     >
                       {data.console?.name || data.game.system_id}
                     </span>
+                    <RegionBadges region={data.game.region} languages={data.game.languages} />
                     {data.game.genre && (
                       <span className="px-2.5 py-0.5 rounded-full text-xs bg-white/10 text-slate-200">
                         {data.game.genre}
@@ -507,6 +515,20 @@ export const GameDetailModal: React.FC<Props> = ({
                           value={metaForm.genre}
                           onChange={(v) => setMetaForm({ ...metaForm, genre: v })}
                         />
+                        <div className="grid grid-cols-2 gap-2">
+                          <EditInput
+                            label="Région (EU, FR, US, JP, WORLD)"
+                            value={metaForm.region}
+                            onChange={(v) => setMetaForm({ ...metaForm, region: v })}
+                            placeholder="EU"
+                          />
+                          <EditInput
+                            label="Langues (EN,FR,DE,ES,IT)"
+                            value={metaForm.languages}
+                            onChange={(v) => setMetaForm({ ...metaForm, languages: v })}
+                            placeholder="EN,FR,DE,ES,IT"
+                          />
+                        </div>
                         <div className="grid grid-cols-3 gap-2">
                           <EditInput
                             label="Sortie"
@@ -747,6 +769,10 @@ export const GameDetailModal: React.FC<Props> = ({
                   <InfoRow icon={<Gamepad2 className="w-3.5 h-3.5" />} label="Éditeur" value={data.game.publisher || '—'} />
                   <InfoRow icon={<Users className="w-3.5 h-3.5" />} label="Joueurs" value={data.game.players || '—'} />
                   <InfoRow icon={<HardDrive className="w-3.5 h-3.5" />} label="Taille" value={formatBytes(data.game.file_size)} />
+                  <div className="flex items-start justify-between gap-2 pt-1">
+                    <span className="text-slate-400 text-xs shrink-0">Langues</span>
+                    <LanguageChips languages={data.game.languages} />
+                  </div>
 
                   <div className="pt-2 border-t border-white/10 space-y-1.5">
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">

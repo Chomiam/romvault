@@ -600,6 +600,8 @@ pub struct HasheousMatch {
     pub title: String,
     pub system_id: Option<String>,
     pub ra_game_id: Option<i64>,
+    pub region: Option<String>,
+    pub languages: Option<String>,
 }
 
 /// Free, no-API-key ROM hash lookup via Hasheous (https://hasheous.org)
@@ -630,7 +632,7 @@ pub async fn lookup_hasheous_by_hash(
     }
 
     let resp = http
-        .post("https://hasheous.org/api/v1/Lookup/ByHash?returnAllSources=true")
+        .post("https://hasheous.org/api/v1/Lookup/ByHash?returnAllSources=true&returnFields=Metadata,Attributes")
         .json(&Value::Object(payload))
         .timeout(std::time::Duration::from_secs(12))
         .send()
@@ -671,10 +673,33 @@ pub async fn lookup_hasheous_by_hash(
             })
         });
 
+    // Extract region / languages from Hasheous attributes (e.g. No-Intro/Redump ROM name or Region/Language attrs)
+    let mut reg_lang = crate::region_detect::RegionLangInfo::default();
+    if let Some(attrs) = json.get("attributes").and_then(|v| v.as_array()) {
+        for a in attrs {
+            let name = a.get("attributeName").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let val = a.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if val.is_empty() {
+                continue;
+            }
+            if name.contains("region") || name.contains("name") || name.contains("lang") {
+                let parsed = crate::region_detect::detect_from_filename(&format!("({})", val));
+                if reg_lang.region.is_none() {
+                    reg_lang.region = parsed.region;
+                }
+                if reg_lang.languages.is_none() {
+                    reg_lang.languages = parsed.languages;
+                }
+            }
+        }
+    }
+
     Some(HasheousMatch {
         title,
         system_id,
         ra_game_id,
+        region: reg_lang.region,
+        languages: reg_lang.languages,
     })
 }
 
@@ -968,15 +993,19 @@ pub async fn scrape_game_and_save(
                     box_art_url = COALESCE(?3, box_art_url),
                     screenshot_url = COALESCE(?4, screenshot_url),
                     ra_game_id = COALESCE(ra_game_id, ?5),
+                    region = COALESCE(region, ?6),
+                    languages = COALESCE(languages, ?7),
                     scraped = 1,
-                    updated_at = ?6
-                 WHERE id = ?7",
+                    updated_at = ?8
+                 WHERE id = ?9",
                 params![
                     Some(&resolved_title),
                     description,
                     box_lr,
                     ss_lr,
                     hasheous.as_ref().and_then(|h| h.ra_game_id),
+                    hasheous.as_ref().and_then(|h| h.region.clone()),
+                    hasheous.as_ref().and_then(|h| h.languages.clone()),
                     now,
                     game_id
                 ],
