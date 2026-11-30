@@ -64,6 +64,9 @@ async fn main() -> anyhow::Result<()> {
         http,
     });
 
+    // Resume any import jobs that were in flight during a previous shutdown/deploy
+    importer::recover_interrupted_jobs(state.clone());
+
     let api = Router::new()
         // Auth, Users & Admin Dashboard
         .route("/auth/status", get(auth::auth_status))

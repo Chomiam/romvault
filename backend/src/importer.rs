@@ -944,14 +944,18 @@ async fn prescrape_and_mark_ready(
             .clone()
             .unwrap_or_else(|| clean_title_from_filename(&job.original_filename));
 
-        let cands = crate::scraper::search_media_candidates(
-            &state.http,
-            &settings,
-            &system_id,
-            &job.original_filename,
-            &search_title,
+        let cands = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            crate::scraper::search_media_candidates(
+                &state.http,
+                &settings,
+                &system_id,
+                &job.original_filename,
+                &search_title,
+            ),
         )
-        .await;
+        .await
+        .unwrap_or_default();
 
         preview_box = cands
             .iter()
@@ -977,6 +981,81 @@ async fn prescrape_and_mark_ready(
         75,
         &format!("Prêt pour {} — en attente de votre validation", sys_label),
     );
+}
+
+/// Automatically recover any import jobs that were interrupted by a server restart / deploy.
+pub fn recover_interrupted_jobs(state: Arc<AppState>) {
+    let stuck_jobs: Vec<(String, String, Option<String>, String)> = {
+        let Ok(conn) = state.db.get() else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, status, detected_system, staged_path FROM import_jobs
+             WHERE status IN ('queued', 'hashing', 'detecting', 'prescraping', 'moving', 'scraping', 'checking_ra')",
+        ) else {
+            return;
+        };
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|iter| iter.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default()
+    };
+
+    let mark_failed = |job_id: &str, msg: &str| {
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "UPDATE import_jobs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                params![msg, Utc::now().to_rfc3339(), job_id],
+            );
+        }
+    };
+
+    for (job_id, status, detected_system, staged_path) in stuck_jobs {
+        let staged_exists = !staged_path.is_empty() && Path::new(&staged_path).exists();
+        match status.as_str() {
+            "prescraping" => {
+                if let Some(sys_id) = detected_system {
+                    info!("Recovering interrupted prescraping job {} ({})", job_id, sys_id);
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        prescrape_and_mark_ready(st, job_id, sys_id).await;
+                    });
+                } else if staged_exists {
+                    info!("Re-processing interrupted job {} from scratch", job_id);
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        process_import_job(st, job_id, None, None).await;
+                    });
+                } else {
+                    mark_failed(&job_id, "Interrompu par un redémarrage serveur (fichier temporaire absent)");
+                }
+            }
+            "queued" | "hashing" | "detecting" => {
+                if staged_exists {
+                    info!("Recovering interrupted analysis job {} (was {})", job_id, status);
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        process_import_job(st, job_id, detected_system, None).await;
+                    });
+                } else {
+                    mark_failed(&job_id, "Interrompu par un redémarrage serveur (fichier temporaire absent)");
+                }
+            }
+            "moving" | "scraping" | "checking_ra" => {
+                if staged_exists && detected_system.is_some() {
+                    update_job_stage(
+                        &state.db,
+                        &job_id,
+                        "ready",
+                        75,
+                        "Import interrompu par un redémarrage — prêt à être revalidé",
+                    );
+                } else {
+                    mark_failed(&job_id, "Import interrompu par un redémarrage serveur");
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn finalize_import_job(

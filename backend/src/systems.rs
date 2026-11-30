@@ -794,7 +794,10 @@ fn peek_archive_entry_bytes(archive_path: &Path, inner_path: &str, max_bytes: us
 }
 
 /// Detect console from binary header bytes (supports up to 128 KB slice).
-fn detect_system_from_bytes(slice: &[u8]) -> (Option<(&'static str, String)>, Vec<DetectionCandidate>) {
+fn detect_system_from_bytes(
+    slice: &[u8],
+    uncompressed_size: u64,
+) -> (Option<(&'static str, String)>, Vec<DetectionCandidate>) {
     let mut candidates = Vec::new();
 
     // iNES header: "NES\x1A"
@@ -1024,37 +1027,97 @@ fn detect_system_from_bytes(slice: &[u8]) -> (Option<(&'static str, String)>, Ve
         );
     }
     if slice.windows(11).any(|w| w == b"PLAYSTATION") {
-        let is_ps2 = slice.windows(5).any(|w| w == b"BOOT2")
-            || slice.windows(7).any(|w| w == b"cdrom0:");
-        if is_ps2 {
+        // ISO-9660 Primary Volume Descriptor volume space size (sectors * 2048) at 0x8050
+        let iso_pvd_bytes: u64 = if slice.len() >= 0x8054 && &slice[0x8000..0x8006] == b"\x01CD001" {
+            let sectors = u32::from_le_bytes([
+                slice[0x8050],
+                slice[0x8051],
+                slice[0x8052],
+                slice[0x8053],
+            ]) as u64;
+            sectors * 2048
+        } else {
+            0
+        };
+
+        let is_dvd_size = uncompressed_size > 780_000_000 || iso_pvd_bytes > 780_000_000;
+        let has_udf = slice.windows(5).any(|w| w == b"BEA01" || w == b"NSR02" || w == b"NSR03");
+        let has_ps2_sig = slice.windows(5).any(|w| w == b"BOOT2")
+            || slice.windows(7).any(|w| w == b"cdrom0:")
+            || slice.windows(6).any(|w| {
+                w == b"SLES_5"
+                    || w == b"SLUS_2"
+                    || w == b"SCES_5"
+                    || w == b"SLPM_6"
+                    || w == b"SLPS_2"
+            })
+            || slice.windows(7).any(|w| w == b"SCUS_97");
+
+        if is_dvd_size || has_udf || has_ps2_sig {
+            let reason = if has_ps2_sig {
+                "Signature PLAYSTATION + BOOT2/cdrom0".to_string()
+            } else if has_udf {
+                "Image DVD PlayStation 2 (ISO9660 + UDF)".to_string()
+            } else {
+                "Image DVD PlayStation 2 (> 780 Mo)".to_string()
+            };
             return (
-                Some(("ps2", "Signature ISO PlayStation 2".to_string())),
+                Some(("ps2", format!("Signature ISO PlayStation 2"))),
                 vec![DetectionCandidate {
                     system_id: "ps2".into(),
                     system_name: "Sony PlayStation 2".into(),
-                    confidence: 0.96,
-                    reason: "Signature PLAYSTATION + BOOT2/cdrom0".into(),
+                    confidence: 0.98,
+                    reason,
                 }],
             );
-        } else {
+        }
+
+        let is_ps1_sig = slice.windows(16).any(|w| w == b"LICENSED BY SONY")
+            || slice.windows(8).any(|w| w == b"CD-XA001")
+            || slice.windows(6).any(|w| {
+                w == b"SLES_0" || w == b"SLUS_0" || w == b"SCES_0"
+            })
+            || slice.windows(7).any(|w| w == b"SCUS_94");
+
+        if is_ps1_sig {
             return (
                 Some(("psx", "Signature ISO PlayStation 1".to_string())),
                 vec![
                     DetectionCandidate {
                         system_id: "psx".into(),
                         system_name: "Sony PlayStation".into(),
-                        confidence: 0.92,
-                        reason: "Signature PLAYSTATION dans l'image disque".into(),
+                        confidence: 0.96,
+                        reason: "Signature CD-ROM PlayStation 1 (CD-XA / licence)".into(),
                     },
                     DetectionCandidate {
                         system_id: "ps2".into(),
                         system_name: "Sony PlayStation 2".into(),
-                        confidence: 0.55,
+                        confidence: 0.45,
                         reason: "Image disque PlayStation".into(),
                     },
                 ],
             );
         }
+
+        // Small PlayStation CD image (< 780 MB) without definitive PS1/PS2 marker in first 128 KB:
+        // let Hasheous or manual selection decide rather than misclassifying PS2 CD games as PS1.
+        return (
+            None,
+            vec![
+                DetectionCandidate {
+                    system_id: "ps2".into(),
+                    system_name: "Sony PlayStation 2".into(),
+                    confidence: 0.65,
+                    reason: "Image disque PlayStation (CD)".into(),
+                },
+                DetectionCandidate {
+                    system_id: "psx".into(),
+                    system_name: "Sony PlayStation".into(),
+                    confidence: 0.65,
+                    reason: "Image disque PlayStation (CD)".into(),
+                },
+            ],
+        );
     }
 
     (None, candidates)
@@ -1178,7 +1241,7 @@ pub fn detect_system_local(
         // peek only its first 128 KB in memory to inspect binary headers!
         if let Some(biggest) = entries.first() {
             if let Some(peek) = peek_archive_entry_bytes(path, &biggest.path, 131072) {
-                let (byte_match, byte_cands) = detect_system_from_bytes(&peek);
+                let (byte_match, byte_cands) = detect_system_from_bytes(&peek, biggest.size);
                 for c in byte_cands {
                     if !candidates.iter().any(|x| x.system_id == c.system_id) {
                         candidates.push(c);
@@ -1197,9 +1260,10 @@ pub fn detect_system_local(
 
     // 4. Direct binary header inspection on uncompressed file (128 KB)
     if let Ok(mut f) = File::open(path) {
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut buf = vec![0u8; 131072];
         if let Ok(n) = f.read(&mut buf) {
-            let (byte_match, byte_cands) = detect_system_from_bytes(&buf[..n]);
+            let (byte_match, byte_cands) = detect_system_from_bytes(&buf[..n], file_len);
             for c in byte_cands {
                 if !candidates.iter().any(|x| x.system_id == c.system_id) {
                     candidates.push(c);
