@@ -655,35 +655,40 @@ async fn process_import_job(
     let mut candidates: Vec<DetectionCandidate> = Vec::new();
     let mut detected_title: Option<String> = None;
 
+    let mut inner_crc32: Option<String> = None;
+
     if chosen_system.is_none() {
         let p_clone = staged_path.clone();
         let fname_clone = job.original_filename.clone();
-        let (local_match, local_cands) =
+        let (local_match, local_cands, icrc) =
             tokio::task::spawn_blocking(move || detect_system_local(&p_clone, &fname_clone))
                 .await
-                .unwrap_or((None, vec![]));
+                .unwrap_or((None, vec![], None));
 
         candidates = local_cands;
+        inner_crc32 = icrc;
         if let Some((sys_id, method)) = local_match {
             chosen_system = Some(sys_id.to_string());
             detection_method = Some(method);
         }
     }
 
-    // Step 2b: If still unknown, try free Hasheous hash lookup first!
+    // Step 2b: If still unknown, try free Hasheous hash lookup (using inner archive CRC32 if compressed!)
     if chosen_system.is_none() {
         update_job_stage(
             &state.db,
             &job_id,
             "detecting",
             43,
-            "Identification par empreinte via Hasheous...",
+            "Identification par empreinte via Hasheous (inclut CRC interne d'archive)...",
         );
+        let lookup_crc = inner_crc32.as_deref().unwrap_or(&hashes.crc32);
+        let use_outer_hashes = inner_crc32.is_none();
         if let Some(hm) = lookup_hasheous_by_hash(
             &state.http,
-            if hashes.md5.is_empty() { None } else { Some(&hashes.md5) },
-            if hashes.sha1.is_empty() { None } else { Some(&hashes.sha1) },
-            Some(&hashes.crc32),
+            if use_outer_hashes && !hashes.md5.is_empty() { Some(&hashes.md5) } else { None },
+            if use_outer_hashes && !hashes.sha1.is_empty() { Some(&hashes.sha1) } else { None },
+            Some(lookup_crc),
         )
         .await
         {

@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use crate::models::DetectionCandidate;
 
@@ -686,13 +687,403 @@ pub fn clean_title_from_filename(filename: &str) -> String {
     }
 }
 
-/// Detect console locally using extension, ZIP inner contents, and binary header magic bytes.
-/// Returns (Option<(system_id, method)>, Vec<DetectionCandidate>)
+#[derive(Debug, Clone)]
+pub struct ArchiveEntryInfo {
+    pub path: String,
+    pub size: u64,
+    pub crc32: Option<String>,
+}
+
+/// Inspect `.zip`, `.7z`, `.rar` contents via `7z l -slt` without extracting the archive.
+/// Returns list of files inside (with their uncompressed CRC32!).
+pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
+    let output = match Command::new("7z")
+        .arg("l")
+        .arg("-slt")
+        .arg("-ba")
+        .arg(archive_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut entries = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_size: u64 = 0;
+    let mut cur_crc: Option<String> = None;
+    let mut is_folder = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(p) = cur_path.take() {
+                if !is_folder && !p.is_empty() {
+                    entries.push(ArchiveEntryInfo {
+                        path: p,
+                        size: cur_size,
+                        crc32: cur_crc.take(),
+                    });
+                }
+            }
+            cur_size = 0;
+            cur_crc = None;
+            is_folder = false;
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("Path = ") {
+            cur_path = Some(v.to_string());
+        } else if let Some(v) = trimmed.strip_prefix("Size = ") {
+            cur_size = v.parse::<u64>().unwrap_or(0);
+        } else if let Some(v) = trimmed.strip_prefix("CRC = ") {
+            let c = v.trim().to_uppercase();
+            if c.len() == 8 {
+                cur_crc = Some(c);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("Folder = ") {
+            is_folder = v == "+";
+        }
+    }
+    if let Some(p) = cur_path {
+        if !is_folder && !p.is_empty() {
+            entries.push(ArchiveEntryInfo {
+                path: p,
+                size: cur_size,
+                crc32: cur_crc,
+            });
+        }
+    }
+    entries
+}
+
+/// Extract only the first `max_bytes` of a specific file inside an archive into memory using `7z e -so`.
+fn peek_archive_entry_bytes(archive_path: &Path, inner_path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut child = Command::new("7z")
+        .arg("e")
+        .arg("-so")
+        .arg(archive_path)
+        .arg(inner_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut out = Vec::with_capacity(max_bytes);
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut limited = stdout.by_ref().take(max_bytes as u64);
+        let _ = limited.read_to_end(&mut out);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Detect console from binary header bytes (supports up to 128 KB slice).
+fn detect_system_from_bytes(slice: &[u8]) -> (Option<(&'static str, String)>, Vec<DetectionCandidate>) {
+    let mut candidates = Vec::new();
+
+    // iNES header: "NES\x1A"
+    if slice.len() >= 4 && &slice[0..4] == b"NES\x1a" {
+        return (
+            Some(("nes", "En-tête binaire iNES".to_string())),
+            vec![DetectionCandidate {
+                system_id: "nes".into(),
+                system_name: "Nintendo Entertainment System".into(),
+                confidence: 0.99,
+                reason: "Signature iNES détectée".into(),
+            }],
+        );
+    }
+
+    // N64 magic bytes (big/little/byte-swapped)
+    if slice.len() >= 4 {
+        let m = &slice[0..4];
+        if m == [0x80, 0x37, 0x12, 0x40]
+            || m == [0x37, 0x80, 0x40, 0x12]
+            || m == [0x40, 0x12, 0x37, 0x80]
+        {
+            return (
+                Some(("n64", "En-tête binaire N64".to_string())),
+                vec![DetectionCandidate {
+                    system_id: "n64".into(),
+                    system_name: "Nintendo 64".into(),
+                    confidence: 0.99,
+                    reason: "Signature binaire N64 détectée".into(),
+                }],
+            );
+        }
+    }
+
+    // GameCube / Wii ISO magic (and RVZ/WIA Dolphin container!)
+    if slice.len() >= 0x20 {
+        if &slice[0x1C..0x20] == [0xC2, 0x33, 0x9F, 0x3D] {
+            return (
+                Some(("gc", "En-tête ISO GameCube".to_string())),
+                vec![DetectionCandidate {
+                    system_id: "gc".into(),
+                    system_name: "Nintendo GameCube".into(),
+                    confidence: 0.99,
+                    reason: "Magic GameCube (0xC2339F3D)".into(),
+                }],
+            );
+        }
+        if &slice[0x18..0x1C] == [0x5D, 0x1C, 0x9E, 0xA3] {
+            return (
+                Some(("wii", "En-tête ISO Wii".to_string())),
+                vec![DetectionCandidate {
+                    system_id: "wii".into(),
+                    system_name: "Nintendo Wii".into(),
+                    confidence: 0.99,
+                    reason: "Magic Wii (0x5D1C9EA3)".into(),
+                }],
+            );
+        }
+        // Dolphin RVZ/WIA header: "RVZ\x01" or "WIA\x01", disc type at 0x48 (1=GC, 2=Wii)
+        if slice.len() >= 0x50 && (&slice[0..4] == b"RVZ\x01" || &slice[0..4] == b"WIA\x01") {
+            let disc_type = u32::from_be_bytes([slice[0x48], slice[0x49], slice[0x4A], slice[0x4B]]);
+            if disc_type == 1 {
+                return (
+                    Some(("gc", "Conteneur Dolphin RVZ/WIA (GameCube)".to_string())),
+                    vec![DetectionCandidate {
+                        system_id: "gc".into(),
+                        system_name: "Nintendo GameCube".into(),
+                        confidence: 0.99,
+                        reason: "En-tête RVZ GameCube".into(),
+                    }],
+                );
+            } else if disc_type == 2 {
+                return (
+                    Some(("wii", "Conteneur Dolphin RVZ/WIA (Wii)".to_string())),
+                    vec![DetectionCandidate {
+                        system_id: "wii".into(),
+                        system_name: "Nintendo Wii".into(),
+                        confidence: 0.99,
+                        reason: "En-tête RVZ Wii".into(),
+                    }],
+                );
+            }
+        }
+    }
+
+    // Game Boy / Game Boy Color Nintendo Logo at 0x104
+    const GB_LOGO_START: [u8; 8] = [0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B];
+    if slice.len() >= 0x145 && slice[0x104..0x10C] == GB_LOGO_START {
+        let cgb = slice[0x143];
+        if cgb == 0xC0 || cgb == 0x80 {
+            return (
+                Some(("gbc", "En-tête binaire Game Boy Color".to_string())),
+                vec![DetectionCandidate {
+                    system_id: "gbc".into(),
+                    system_name: "Game Boy Color".into(),
+                    confidence: 0.98,
+                    reason: "Logo Nintendo + flag CGB".into(),
+                }],
+            );
+        }
+        return (
+            Some(("gb", "En-tête binaire Game Boy".to_string())),
+            vec![DetectionCandidate {
+                system_id: "gb".into(),
+                system_name: "Game Boy".into(),
+                confidence: 0.98,
+                reason: "Logo Nintendo Game Boy".into(),
+            }],
+        );
+    }
+
+    // GBA Nintendo Logo at 0x04
+    const GBA_LOGO_START: [u8; 8] = [0x24, 0xFF, 0xAE, 0x51, 0x69, 0x9A, 0xA2, 0x21];
+    if slice.len() >= 0xC0 && slice[0x04..0x0C] == GBA_LOGO_START {
+        return (
+            Some(("gba", "En-tête binaire Game Boy Advance".to_string())),
+            vec![DetectionCandidate {
+                system_id: "gba".into(),
+                system_name: "Game Boy Advance".into(),
+                confidence: 0.99,
+                reason: "Logo Nintendo GBA détecté".into(),
+            }],
+        );
+    }
+
+    // Mega Drive / Genesis header at 0x100
+    if slice.len() >= 0x110 {
+        let hdr = &slice[0x100..0x110];
+        if hdr.starts_with(b"SEGA MEGA DRIVE") || hdr.starts_with(b"SEGA GENESIS") {
+            return (
+                Some(("megadrive", "En-tête binaire SEGA Mega Drive".to_string())),
+                vec![DetectionCandidate {
+                    system_id: "megadrive".into(),
+                    system_name: "Sega Mega Drive / Genesis".into(),
+                    confidence: 0.99,
+                    reason: "Signature SEGA MEGA DRIVE / GENESIS".into(),
+                }],
+            );
+        }
+    }
+
+    // Master System / Game Gear ("TMR SEGA" at 0x7FF0)
+    if slice.len() >= 0x7FF8 && &slice[0x7FF0..0x7FF8] == b"TMR SEGA" {
+        candidates.push(DetectionCandidate {
+            system_id: "mastersystem".into(),
+            system_name: "Sega Master System".into(),
+            confidence: 0.85,
+            reason: "Signature TMR SEGA détectée".into(),
+        });
+        candidates.push(DetectionCandidate {
+            system_id: "gamegear".into(),
+            system_name: "Sega Game Gear".into(),
+            confidence: 0.70,
+            reason: "Signature TMR SEGA compatible Game Gear".into(),
+        });
+    }
+
+    // Sega Saturn / Dreamcast / Sega CD
+    if slice.windows(15).any(|w| w == b"SEGA SEGASATURN") {
+        return (
+            Some(("saturn", "Signature SEGA SEGASATURN".to_string())),
+            vec![DetectionCandidate {
+                system_id: "saturn".into(),
+                system_name: "Sega Saturn".into(),
+                confidence: 0.97,
+                reason: "Signature SEGA SEGASATURN détectée".into(),
+            }],
+        );
+    }
+    if slice.windows(15).any(|w| w == b"SEGA SEGAKATANA") {
+        return (
+            Some(("dreamcast", "Signature SEGA SEGAKATANA".to_string())),
+            vec![DetectionCandidate {
+                system_id: "dreamcast".into(),
+                system_name: "Sega Dreamcast".into(),
+                confidence: 0.97,
+                reason: "Signature SEGA SEGAKATANA détectée".into(),
+            }],
+        );
+    }
+    if slice.windows(12).any(|w| w == b"SEGADISCSYST") {
+        return (
+            Some(("segacd", "Signature SEGADISCSYSTEM".to_string())),
+            vec![DetectionCandidate {
+                system_id: "segacd".into(),
+                system_name: "Sega CD / Mega-CD".into(),
+                confidence: 0.97,
+                reason: "Signature Sega CD détectée".into(),
+            }],
+        );
+    }
+
+    // Microsoft Xbox ISO ("MICROSOFT*XBOX*MEDIA" at 0x10000)
+    if slice.windows(20).any(|w| w == b"MICROSOFT*XBOX*MEDIA") {
+        return (
+            Some(("xbox", "Signature ISO Microsoft Xbox".to_string())),
+            vec![DetectionCandidate {
+                system_id: "xbox".into(),
+                system_name: "Microsoft Xbox".into(),
+                confidence: 0.98,
+                reason: "Signature MICROSOFT*XBOX*MEDIA détectée".into(),
+            }],
+        );
+    }
+
+    // Sony PS3 / PSP / PS2 / PS1 ISO hints
+    if slice.windows(12).any(|w| w == b"PS3_DISC.SFB") || slice.windows(8).any(|w| w == b"PS3_GAME") {
+        return (
+            Some(("ps3", "Signature ISO PlayStation 3".to_string())),
+            vec![DetectionCandidate {
+                system_id: "ps3".into(),
+                system_name: "Sony PlayStation 3".into(),
+                confidence: 0.98,
+                reason: "Signature PS3_DISC.SFB / PS3_GAME".into(),
+            }],
+        );
+    }
+    if slice.windows(8).any(|w| w == b"PSP_GAME") || slice.windows(12).any(|w| w == b"UMD_DATA.BIN") {
+        return (
+            Some(("psp", "Signature ISO PSP_GAME".to_string())),
+            vec![DetectionCandidate {
+                system_id: "psp".into(),
+                system_name: "PlayStation Portable".into(),
+                confidence: 0.97,
+                reason: "Signature PSP_GAME / UMD_DATA.BIN détectée".into(),
+            }],
+        );
+    }
+    if slice.windows(11).any(|w| w == b"PLAYSTATION") {
+        let is_ps2 = slice.windows(5).any(|w| w == b"BOOT2")
+            || slice.windows(7).any(|w| w == b"cdrom0:");
+        if is_ps2 {
+            return (
+                Some(("ps2", "Signature ISO PlayStation 2".to_string())),
+                vec![DetectionCandidate {
+                    system_id: "ps2".into(),
+                    system_name: "Sony PlayStation 2".into(),
+                    confidence: 0.96,
+                    reason: "Signature PLAYSTATION + BOOT2/cdrom0".into(),
+                }],
+            );
+        } else {
+            return (
+                Some(("psx", "Signature ISO PlayStation 1".to_string())),
+                vec![
+                    DetectionCandidate {
+                        system_id: "psx".into(),
+                        system_name: "Sony PlayStation".into(),
+                        confidence: 0.92,
+                        reason: "Signature PLAYSTATION dans l'image disque".into(),
+                    },
+                    DetectionCandidate {
+                        system_id: "ps2".into(),
+                        system_name: "Sony PlayStation 2".into(),
+                        confidence: 0.55,
+                        reason: "Image disque PlayStation".into(),
+                    },
+                ],
+            );
+        }
+    }
+
+    (None, candidates)
+}
+
+/// Detect console from product codes / TitleIDs present in the filename.
+fn detect_system_from_product_codes(filename: &str) -> Option<(&'static str, String)> {
+    let up = filename.to_uppercase();
+    if up.contains("0100") && up.as_bytes().windows(16).any(|w| w.starts_with(b"0100") && w.iter().all(|b| b.is_ascii_hexdigit())) {
+        return Some(("switch", "TitleID Nintendo Switch (0100...)".to_string()));
+    }
+    if up.contains("00050000") || up.contains("0005000E") || up.contains("0005000C") {
+        return Some(("wiiu", "TitleID Nintendo Wii U".to_string()));
+    }
+    if up.contains("00040000") || up.contains("0004000E") || up.contains("0004008C") {
+        return Some(("n3ds", "TitleID Nintendo 3DS".to_string()));
+    }
+    if up.contains("BLES") || up.contains("BLUS") || up.contains("BCES") || up.contains("BCUS") || up.contains("NPUB") || up.contains("NPEB") {
+        return Some(("ps3", "Code produit PlayStation 3".to_string()));
+    }
+    if up.contains("PCSE") || up.contains("PCSB") || up.contains("PCSA") || up.contains("PCSG") {
+        return Some(("psvita", "Code produit PlayStation Vita".to_string()));
+    }
+    if up.contains("ULES") || up.contains("ULUS") || up.contains("UCES") || up.contains("UCUS") || up.contains("ULJM") {
+        return Some(("psp", "Code produit PSP".to_string()));
+    }
+    None
+}
+
+/// Detect console locally using extension, product codes, 7z/zip/rar archive inspection, and 128 KB binary header magic bytes.
+/// Returns (Option<(system_id, method)>, Vec<DetectionCandidate>, Option<inner_crc32>)
 pub fn detect_system_local(
     path: &Path,
     original_filename: &str,
-) -> (Option<(&'static str, String)>, Vec<DetectionCandidate>) {
+) -> (Option<(&'static str, String)>, Vec<DetectionCandidate>, Option<String>) {
     let mut candidates: Vec<DetectionCandidate> = Vec::new();
+    let mut inner_crc32: Option<String> = None;
     let ext = Path::new(original_filename)
         .extension()
         .and_then(|e| e.to_str())
@@ -712,215 +1103,125 @@ pub fn detect_system_local(
                 return (
                     Some((sys.id, format!("Extension unique (.{})", ext))),
                     candidates,
+                    None,
                 );
             }
         }
     }
 
-    // 2. If ZIP archive, inspect inner file extensions
-    if ext == "zip" {
-        if let Ok(file) = File::open(path) {
-            if let Ok(mut archive) = zip::ZipArchive::new(file) {
-                let mut inner_matches: Vec<(&'static SystemDef, String)> = Vec::new();
-                for i in 0..archive.len().min(32) {
-                    if let Ok(entry) = archive.by_index(i) {
-                        let name = entry.name().to_string();
-                        if let Some(inner_ext) = Path::new(&name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_lowercase())
-                        {
-                            for sys in ESDE_SYSTEMS {
-                                if sys.unique_extensions.contains(&inner_ext.as_str()) {
-                                    inner_matches.push((sys, name.clone()));
-                                }
-                            }
-                        }
+    // 2. Product code / TitleID in filename
+    if let Some((sys_id, reason)) = detect_system_from_product_codes(original_filename) {
+        if let Some(sys) = find_system(sys_id) {
+            candidates.push(DetectionCandidate {
+                system_id: sys.id.to_string(),
+                system_name: sys.name.to_string(),
+                confidence: 0.96,
+                reason: reason.clone(),
+            });
+            return (Some((sys.id, reason)), candidates, None);
+        }
+    }
+
+    // 3. Archive inspection (.zip, .7z, .rar) using `7z l -slt` (fast, zero full extraction)
+    if matches!(ext.as_str(), "zip" | "7z" | "rar") {
+        let mut entries = inspect_archive_entries(path);
+        // Sort largest file first (main ROM / ISO inside archive)
+        entries.sort_by(|a, b| b.size.cmp(&a.size));
+
+        // Capture uncompressed CRC32 of the largest inner file for Hasheous lookup!
+        if let Some(biggest) = entries.first() {
+            inner_crc32 = biggest.crc32.clone();
+        }
+
+        // 3a. Check unique extension inside archive
+        for entry in entries.iter().take(20) {
+            if let Some(inner_ext) = Path::new(&entry.path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase())
+            {
+                for sys in ESDE_SYSTEMS {
+                    if sys.unique_extensions.contains(&inner_ext.as_str()) {
+                        let reason = format!("Archive ({}) : {}", ext.to_uppercase(), entry.path);
+                        candidates.push(DetectionCandidate {
+                            system_id: sys.id.to_string(),
+                            system_name: sys.name.to_string(),
+                            confidence: 0.96,
+                            reason: reason.clone(),
+                        });
+                        return (Some((sys.id, reason)), candidates, entry.crc32.clone().or(inner_crc32));
                     }
                 }
-                if let Some((sys, inner_name)) = inner_matches.first() {
+            }
+            if let Some((sys_id, reason)) = detect_system_from_product_codes(&entry.path) {
+                if let Some(sys) = find_system(sys_id) {
                     candidates.push(DetectionCandidate {
                         system_id: sys.id.to_string(),
                         system_name: sys.name.to_string(),
                         confidence: 0.95,
-                        reason: format!("Fichier interne dans l'archive ZIP : {}", inner_name),
+                        reason: format!("{} (dans l'archive)", reason),
                     });
+                    return (Some((sys.id, reason)), candidates, entry.crc32.clone().or(inner_crc32));
+                }
+            }
+        }
+
+        // 3b. If archive contains an ambiguous ROM/ISO (.iso, .bin, .img, .rom, .rvz),
+        // peek only its first 128 KB in memory to inspect binary headers!
+        if let Some(biggest) = entries.first() {
+            if let Some(peek) = peek_archive_entry_bytes(path, &biggest.path, 131072) {
+                let (byte_match, byte_cands) = detect_system_from_bytes(&peek);
+                for c in byte_cands {
+                    if !candidates.iter().any(|x| x.system_id == c.system_id) {
+                        candidates.push(c);
+                    }
+                }
+                if let Some((sys_id, method)) = byte_match {
                     return (
-                        Some((sys.id, format!("Contenu ZIP ({})", inner_name))),
+                        Some((sys_id, format!("{} (dans {})", method, biggest.path))),
                         candidates,
+                        biggest.crc32.clone().or(inner_crc32),
                     );
                 }
             }
         }
     }
 
-    // 3. Binary header / magic bytes inspection
+    // 4. Direct binary header inspection on uncompressed file (128 KB)
     if let Ok(mut f) = File::open(path) {
-        let mut buf = vec![0u8; 65536];
+        let mut buf = vec![0u8; 131072];
         if let Ok(n) = f.read(&mut buf) {
-            let slice = &buf[..n];
-
-            // iNES header: "NES\x1A"
-            if slice.len() >= 4 && &slice[0..4] == b"NES\x1a" {
-                return (
-                    Some(("nes", "En-tête binaire iNES".to_string())),
-                    vec![DetectionCandidate {
-                        system_id: "nes".into(),
-                        system_name: "Nintendo Entertainment System".into(),
-                        confidence: 0.99,
-                        reason: "Signature iNES détectée".into(),
-                    }],
-                );
-            }
-
-            // N64 magic bytes (big/little/byte-swapped)
-            if slice.len() >= 4 {
-                let m = &slice[0..4];
-                if m == [0x80, 0x37, 0x12, 0x40]
-                    || m == [0x37, 0x80, 0x40, 0x12]
-                    || m == [0x40, 0x12, 0x37, 0x80]
-                {
-                    return (
-                        Some(("n64", "En-tête binaire N64".to_string())),
-                        vec![DetectionCandidate {
-                            system_id: "n64".into(),
-                            system_name: "Nintendo 64".into(),
-                            confidence: 0.99,
-                            reason: "Signature binaire N64 détectée".into(),
-                        }],
-                    );
+            let (byte_match, byte_cands) = detect_system_from_bytes(&buf[..n]);
+            for c in byte_cands {
+                if !candidates.iter().any(|x| x.system_id == c.system_id) {
+                    candidates.push(c);
                 }
             }
-
-            // GameCube / Wii ISO magic
-            if slice.len() >= 0x20 {
-                if &slice[0x1C..0x20] == [0xC2, 0x33, 0x9F, 0x3D] {
+            if let Some((sys_id, method)) = byte_match {
+                return (Some((sys_id, method)), candidates, inner_crc32);
+            }
+        }
+        // Check ISO9660 PVD deeper for PS2 BOOT2 if needed
+        if f.seek(SeekFrom::Start(0x8000)).is_ok() {
+            let mut pvd = vec![0u8; 4096];
+            if let Ok(m) = f.read(&mut pvd) {
+                if pvd[..m].windows(5).any(|w| w == b"BOOT2") {
                     return (
-                        Some(("gc", "En-tête ISO GameCube".to_string())),
-                        vec![DetectionCandidate {
-                            system_id: "gc".into(),
-                            system_name: "Nintendo GameCube".into(),
-                            confidence: 0.99,
-                            reason: "Magic GameCube (0xC2339F3D)".into(),
-                        }],
-                    );
-                }
-                if &slice[0x18..0x1C] == [0x5D, 0x1C, 0x9E, 0xA3] {
-                    return (
-                        Some(("wii", "En-tête ISO Wii".to_string())),
-                        vec![DetectionCandidate {
-                            system_id: "wii".into(),
-                            system_name: "Nintendo Wii".into(),
-                            confidence: 0.99,
-                            reason: "Magic Wii (0x5D1C9EA3)".into(),
-                        }],
-                    );
-                }
-            }
-
-            // Mega Drive / Genesis header at 0x100
-            if slice.len() >= 0x110 {
-                let hdr = &slice[0x100..0x110];
-                if hdr.starts_with(b"SEGA MEGA DRIVE") || hdr.starts_with(b"SEGA GENESIS") {
-                    return (
-                        Some(("megadrive", "En-tête binaire SEGA Mega Drive".to_string())),
-                        vec![DetectionCandidate {
-                            system_id: "megadrive".into(),
-                            system_name: "Sega Mega Drive / Genesis".into(),
-                            confidence: 0.99,
-                            reason: "Signature SEGA MEGA DRIVE / GENESIS".into(),
-                        }],
-                    );
-                }
-            }
-
-            // Sega Saturn / Dreamcast / Sega CD
-            if slice.windows(15).any(|w| w == b"SEGA SEGASATURN") {
-                return (
-                    Some(("saturn", "Signature SEGA SEGASATURN".to_string())),
-                    vec![DetectionCandidate {
-                        system_id: "saturn".into(),
-                        system_name: "Sega Saturn".into(),
-                        confidence: 0.97,
-                        reason: "Signature SEGA SEGASATURN détectée".into(),
-                    }],
-                );
-            }
-            if slice.windows(15).any(|w| w == b"SEGA SEGAKATANA") {
-                return (
-                    Some(("dreamcast", "Signature SEGA SEGAKATANA".to_string())),
-                    vec![DetectionCandidate {
-                        system_id: "dreamcast".into(),
-                        system_name: "Sega Dreamcast".into(),
-                        confidence: 0.97,
-                        reason: "Signature SEGA SEGAKATANA détectée".into(),
-                    }],
-                );
-            }
-            if slice.windows(12).any(|w| w == b"SEGADISCSYST") {
-                return (
-                    Some(("segacd", "Signature SEGADISCSYSTEM".to_string())),
-                    vec![DetectionCandidate {
-                        system_id: "segacd".into(),
-                        system_name: "Sega CD / Mega-CD".into(),
-                        confidence: 0.97,
-                        reason: "Signature Sega CD détectée".into(),
-                    }],
-                );
-            }
-
-            // PlayStation / PSP / PS2 ISO hints
-            if slice.windows(8).any(|w| w == b"PSP_GAME") {
-                return (
-                    Some(("psp", "Signature ISO PSP_GAME".to_string())),
-                    vec![DetectionCandidate {
-                        system_id: "psp".into(),
-                        system_name: "PlayStation Portable".into(),
-                        confidence: 0.97,
-                        reason: "Signature PSP_GAME détectée".into(),
-                    }],
-                );
-            }
-            if slice.windows(11).any(|w| w == b"PLAYSTATION") {
-                // Could be PS1 or PS2 — check deeper for BOOT2 (PS2)
-                let mut is_ps2 = slice.windows(5).any(|w| w == b"BOOT2");
-                if !is_ps2 && f.seek(SeekFrom::Start(0x8000)).is_ok() {
-                    let mut pvd = vec![0u8; 4096];
-                    if let Ok(m) = f.read(&mut pvd) {
-                        if pvd[..m].windows(5).any(|w| w == b"BOOT2") {
-                            is_ps2 = true;
-                        }
-                    }
-                }
-                if is_ps2 {
-                    return (
-                        Some(("ps2", "Signature ISO PlayStation 2".to_string())),
+                        Some(("ps2", "Signature ISO PlayStation 2 (PVD)".to_string())),
                         vec![DetectionCandidate {
                             system_id: "ps2".into(),
                             system_name: "Sony PlayStation 2".into(),
                             confidence: 0.95,
-                            reason: "Signature PLAYSTATION + BOOT2".into(),
+                            reason: "BOOT2 détecté dans l'ISO".into(),
                         }],
+                        inner_crc32,
                     );
-                } else {
-                    candidates.push(DetectionCandidate {
-                        system_id: "psx".into(),
-                        system_name: "Sony PlayStation".into(),
-                        confidence: 0.85,
-                        reason: "Signature PLAYSTATION dans l'image disque".into(),
-                    });
-                    candidates.push(DetectionCandidate {
-                        system_id: "ps2".into(),
-                        system_name: "Sony PlayStation 2".into(),
-                        confidence: 0.60,
-                        reason: "Image disque PlayStation compatible PS2".into(),
-                    });
                 }
             }
         }
     }
 
-    // 4. Ambiguous extension candidates
+    // 5. Ambiguous extension candidates
     if !ext.is_empty() {
         for sys in ESDE_SYSTEMS {
             if sys.extensions.contains(&ext.as_str())
@@ -936,5 +1237,5 @@ pub fn detect_system_local(
         }
     }
 
-    (None, candidates)
+    (None, candidates, inner_crc32)
 }
