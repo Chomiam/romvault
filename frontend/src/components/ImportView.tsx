@@ -43,6 +43,8 @@ export const ImportView: React.FC<Props> = ({
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadStats, setUploadStats] = useState('');
+  const [currentFileLabel, setCurrentFileLabel] = useState('');
+  const [overallPct, setOverallPct] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | 'active' | 'manual' | 'done'>('all');
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -65,32 +67,68 @@ export const ImportView: React.FC<Props> = ({
     return () => clearInterval(t);
   }, [hasActiveJobs, onJobsChanged]);
 
+  const sortFilesBaseFirst = (files: File[]): File[] => {
+    const rank = (name: string): number => {
+      const lower = name.toLowerCase();
+      const tidMatch = name.match(/(?:^|[^0-9a-fA-F])(0100[0-9a-fA-F]{12})(?:$|[^0-9a-fA-F])/);
+      if (tidMatch) {
+        const suffix = tidMatch[1].slice(13).toUpperCase();
+        if (suffix === '000') return 0; // Base
+        if (suffix === '800') return 1; // Update
+        return 2; // DLC
+      }
+      if (lower.includes('[dlc]') || lower.includes('(dlc)') || lower.includes(' dlc')) return 2;
+      if (lower.includes('[upd]') || lower.includes('[update]') || lower.includes('(update)')) return 1;
+      return 0;
+    };
+    return [...files].sort((a, b) => rank(a.name) - rank(b.name));
+  };
+
   const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    const files = Array.from(fileList);
+    const files = sortFilesBaseFirst(Array.from(fileList));
+    const totalBatchBytes = files.reduce((acc, f) => acc + f.size, 0);
+    let completedBatchBytes = 0;
+
     setError(null);
     setUploading(true);
     setUploadPct(0);
-    setUploadStats(`Envoi de ${files.length} fichier(s)...`);
+    setOverallPct(0);
 
-    try {
-      await api.uploadFilesWithProgress(
-        files,
-        preselectedSystem || null,
-        (loaded, total) => {
+    const errors: string[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      setCurrentFileLabel(`Fichier ${i + 1} / ${files.length} : ${file.name}`);
+      setUploadPct(0);
+      setUploadStats(`0 o / ${formatBytes(file.size)}`);
+
+      try {
+        await api.uploadFileChunked(file, preselectedSystem || null, (loaded, total) => {
           const pct = Math.round((loaded / Math.max(total, 1)) * 100);
           setUploadPct(pct);
           setUploadStats(`${formatBytes(loaded)} / ${formatBytes(total)} (${pct}%)`);
-        }
-      );
-      onJobsChanged();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Erreur lors de l’upload');
-    } finally {
-      setUploading(false);
-      setUploadPct(0);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+          const batchLoaded = completedBatchBytes + loaded;
+          setOverallPct(Math.round((batchLoaded / Math.max(totalBatchBytes, 1)) * 100));
+        });
+        completedBatchBytes += file.size;
+        onJobsChanged();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'Erreur upload';
+        errors.push(`${file.name} : ${msg}`);
+        completedBatchBytes += file.size;
+      }
     }
+
+    if (errors.length > 0) {
+      setError(`Certains fichiers ont échoué : ${errors.join(' • ')}`);
+    }
+
+    setUploading(false);
+    setUploadPct(0);
+    setOverallPct(0);
+    setCurrentFileLabel('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const handleResolveManual = async (job: ImportJob, systemOverride?: string) => {
@@ -212,19 +250,25 @@ export const ImportView: React.FC<Props> = ({
           </p>
 
           {uploading && (
-            <div className="mt-6 max-w-md mx-auto space-y-2" onClick={(e) => e.stopPropagation()}>
-              <div className="flex items-center justify-between text-xs text-violet-200 font-medium">
-                <span className="flex items-center gap-1.5">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Transfert vers le NAS...
-                </span>
-                <span className="font-mono">{uploadStats}</span>
+            <div className="mt-6 max-w-lg mx-auto space-y-3 text-left" onClick={(e) => e.stopPropagation()}>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs text-violet-200 font-medium">
+                  <span className="flex items-center gap-1.5 truncate">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span className="truncate">{currentFileLabel || 'Transfert vers le NAS...'}</span>
+                  </span>
+                  <span className="font-mono shrink-0">{uploadStats}</span>
+                </div>
+                <div className="h-2.5 rounded-full bg-slate-900 overflow-hidden border border-white/10">
+                  <div
+                    className="h-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all duration-150"
+                    style={{ width: `${uploadPct}%` }}
+                  />
+                </div>
               </div>
-              <div className="h-2.5 rounded-full bg-slate-900 overflow-hidden border border-white/10">
-                <div
-                  className="h-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all duration-150"
-                  style={{ width: `${uploadPct}%` }}
-                />
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>Progression globale du lot (blocs 32 Mo)</span>
+                <span className="font-mono text-slate-300">{overallPct}%</span>
               </div>
             </div>
           )}

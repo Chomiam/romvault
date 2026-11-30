@@ -1,4 +1,5 @@
 use axum::{
+    body::Bytes,
     extract::{Multipart, Path as AxumPath, State},
     http::StatusCode,
     response::IntoResponse,
@@ -276,6 +277,191 @@ pub async fn upload_roms(
     }
 
     (StatusCode::ACCEPTED, Json(created_jobs)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct InitChunkUploadRequest {
+    pub filename: String,
+    pub total_size: i64,
+    pub system_id: Option<String>,
+}
+
+pub async fn init_chunk_upload(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<InitChunkUploadRequest>,
+) -> impl IntoResponse {
+    let safe_filename = Path::new(&req.filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rom.bin")
+        .to_string();
+
+    let forced_system = req
+        .system_id
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && find_system(s).is_some())
+        .map(|s| s.to_string());
+
+    let job_id = Uuid::new_v4().to_string();
+    let job_dir = state.config.staging_dir().join(&job_id);
+    if let Err(e) = fs::create_dir_all(&job_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let staged_path = job_dir.join(&safe_filename);
+    if let Err(e) = tokio::fs::File::create(&staged_path).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let staged_str = staged_path.to_string_lossy().to_string();
+    let initial_class = classify_rom_content(
+        forced_system.as_deref().unwrap_or(""),
+        &safe_filename,
+    );
+
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "INSERT INTO import_jobs (
+                id, original_filename, staged_path, file_size, status, progress,
+                stage_detail, detected_system, detected_title, content_kind, title_id, version,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 'uploading', 5, 'Réception du fichier en cours...', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                job_id,
+                safe_filename,
+                staged_str,
+                req.total_size,
+                forced_system,
+                initial_class.clean_base_title,
+                initial_class.kind.as_str(),
+                initial_class.title_id,
+                initial_class.version,
+                now,
+                now
+            ],
+        );
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "job_id": job_id })),
+    )
+        .into_response()
+}
+
+pub async fn append_chunk(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(job) = load_job(&state.db, &job_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Session d'upload introuvable" })),
+        )
+            .into_response();
+    };
+
+    let mut file = match tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&job.staged_path)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Impossible d'ouvrir le fichier temporaire : {}", e) })),
+            )
+                .into_response()
+        }
+    };
+
+    if let Err(e) = file.write_all(&body).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Erreur d'écriture disque : {}", e) })),
+        )
+            .into_response();
+    }
+    let _ = file.flush().await;
+
+    let current_size = file.metadata().await.map(|m| m.len() as i64).unwrap_or(0);
+    Json(serde_json::json!({ "received": current_size })).into_response()
+}
+
+pub async fn complete_chunk_upload(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(job) = load_job(&state.db, &job_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Session d'upload introuvable" })),
+        )
+            .into_response();
+    };
+
+    let actual_size = fs::metadata(&job.staged_path)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
+    if job.file_size > 0 && actual_size != job.file_size {
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "UPDATE import_jobs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                params![
+                    format!(
+                        "Fichier incomplet : {} octets reçus sur {} attendus",
+                        actual_size, job.file_size
+                    ),
+                    Utc::now().to_rfc3339(),
+                    job_id
+                ],
+            );
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Fichier incomplet ({} / {} octets)", actual_size, job.file_size)
+            })),
+        )
+            .into_response();
+    }
+
+    update_job_stage(
+        &state.db,
+        &job_id,
+        "queued",
+        12,
+        "Fichier complet reçu, analyse en cours...",
+    );
+
+    let state_clone = Arc::clone(&state);
+    let jid = job_id.clone();
+    let forced = job.detected_system.clone();
+    tokio::spawn(async move {
+        process_import_job(state_clone, jid, forced, None).await;
+    });
+
+    match load_job(&state.db, &job_id) {
+        Some(updated) => (StatusCode::ACCEPTED, Json(updated)).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[derive(Deserialize)]

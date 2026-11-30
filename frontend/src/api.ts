@@ -133,48 +133,69 @@ export const api = {
   clearFinishedJobs: () =>
     apiFetch<{ ok: boolean }>('/api/import/jobs/clear', { method: 'POST' }),
 
-  uploadFilesWithProgress: (
-    files: File[],
+  uploadFileChunked: async (
+    file: File,
     systemId: string | null,
     onProgress: (loaded: number, total: number) => void
-  ): Promise<ImportJob[]> => {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      const form = new FormData();
-      if (systemId) {
-        form.append('system_id', systemId);
-      }
-      for (const f of files) {
-        form.append('files', f, f.name);
-      }
+  ): Promise<ImportJob> => {
+    const CHUNK_SIZE = 32 * 1024 * 1024; // 32 MiB per chunk (no 4GB browser/proxy limit!)
 
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) {
-          onProgress(ev.loaded, ev.total);
-        }
-      };
+    const initRes = await apiFetch<{ job_id: string }>('/api/import/chunk/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        filename: file.name,
+        total_size: file.size,
+        system_id: systemId || null,
+      }),
+    });
 
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            resolve(JSON.parse(xhr.responseText));
-          } catch {
-            resolve([]);
+    const jobId = initRes.job_id;
+    let offset = 0;
+
+    while (offset < file.size) {
+      const end = Math.min(offset + CHUNK_SIZE, file.size);
+      const blob = file.slice(offset, end);
+
+      let attempt = 0;
+      let sent = false;
+      while (!sent) {
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.upload.onprogress = (ev) => {
+              if (ev.lengthComputable) {
+                onProgress(Math.min(offset + ev.loaded, file.size), file.size);
+              }
+            };
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                resolve();
+              } else {
+                reject(new Error(`Erreur bloc (${xhr.status})`));
+              }
+            };
+            xhr.onerror = () => reject(new Error('Erreur réseau sur le bloc'));
+            xhr.open('PUT', `/api/import/chunk/${jobId}`);
+            xhr.withCredentials = true;
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.send(blob);
+          });
+          sent = true;
+        } catch (err) {
+          attempt += 1;
+          if (attempt >= 3) {
+            throw err;
           }
-        } else {
-          try {
-            const err = JSON.parse(xhr.responseText);
-            reject(new Error(err?.error || `Erreur upload (${xhr.status})`));
-          } catch {
-            reject(new Error(`Erreur upload (${xhr.status})`));
-          }
+          await new Promise((r) => setTimeout(r, 800 * attempt));
         }
-      };
+      }
 
-      xhr.onerror = () => reject(new Error('Erreur réseau lors de l’envoi des fichiers'));
-      xhr.open('POST', '/api/import/upload');
-      xhr.withCredentials = true;
-      xhr.send(form);
+      offset = end;
+      onProgress(offset, file.size);
+    }
+
+    return apiFetch<ImportJob>(`/api/import/chunk/${jobId}/complete`, {
+      method: 'POST',
     });
   },
 

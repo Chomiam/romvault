@@ -85,10 +85,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/games/{id}/check-ra", post(routes::check_game_ra))
         .route("/extras/{id}/download", get(routes::download_extra))
         .route("/extras/{id}", delete(routes::delete_extra))
-        // Importer (allow up to 16 GB ROM uploads)
+        // Importer (chunked streaming upload for arbitrarily large Switch/PS3/ISO files + legacy multipart)
+        .route("/import/chunk/init", post(importer::init_chunk_upload))
+        .route(
+            "/import/chunk/{id}",
+            put(importer::append_chunk).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/import/chunk/{id}/complete", post(importer::complete_chunk_upload))
         .route(
             "/import/upload",
-            post(importer::upload_roms).layer(DefaultBodyLimit::max(16 * 1024 * 1024 * 1024)),
+            post(importer::upload_roms).layer(DefaultBodyLimit::disable()),
         )
         .route("/import/jobs", get(importer::list_import_jobs))
         .route("/import/jobs/clear", post(importer::clear_finished_jobs))
