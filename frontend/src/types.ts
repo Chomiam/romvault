@@ -118,16 +118,36 @@ export interface ImportJob {
 
 export interface AppSettings {
   roms_dir: string;
-  ss_dev_id: string;
-  ss_dev_password: string;
   ss_user: string;
-  ss_password: string;
+  ss_password_set: boolean;
   ss_language: string;
   ss_region: string;
   ra_username: string;
-  ra_api_key: string;
+  ra_api_key_set: boolean;
   auto_scrape_on_import: boolean;
   auto_ra_on_import: boolean;
+}
+
+export interface UpdateSettingsPayload {
+  roms_dir: string;
+  ss_user: string;
+  ss_password?: string;
+  ss_language: string;
+  ss_region: string;
+  ra_username: string;
+  ra_api_key?: string;
+  auto_scrape_on_import: boolean;
+  auto_ra_on_import: boolean;
+}
+
+export interface ScreenScraperTestResult {
+  ok: boolean;
+  message: string;
+  username: string | null;
+  level: string | null;
+  max_threads: string | null;
+  requests_today: string | null;
+  max_requests_per_day: string | null;
 }
 
 export interface FsStatus {

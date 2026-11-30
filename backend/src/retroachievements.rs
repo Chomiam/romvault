@@ -104,9 +104,10 @@ async fn get_console_game_list(
 pub async fn check_game_retroachievements(
     http: &reqwest::Client,
     pool: &DbPool,
+    master_secret: &str,
     game_id: i64,
 ) -> Result<(Option<i64>, i64, i64)> {
-    let settings = crate::db::get_settings(pool)?;
+    let settings = crate::db::get_settings(pool, master_secret)?;
     if !has_ra_creds(&settings) {
         return Err(anyhow!(
             "Clé API RetroAchievements non configurée (rendez-vous dans Configuration)"

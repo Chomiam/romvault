@@ -8,6 +8,8 @@ import type {
   GameDetailResponse,
   ImportJob,
   ScanResult,
+  ScreenScraperTestResult,
+  UpdateSettingsPayload,
   User,
 } from './types';
 
@@ -174,10 +176,18 @@ export const api = {
 
   // Settings & Config
   getSettings: () => apiFetch<AppSettings>('/api/settings'),
-  saveSettings: (s: AppSettings) =>
+  saveSettings: (s: UpdateSettingsPayload) =>
     apiFetch<AppSettings>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(s),
+    }),
+  testScreenScraper: (ss_user: string, ss_password?: string) =>
+    apiFetch<ScreenScraperTestResult>('/api/config/test-screenscraper', {
+      method: 'POST',
+      body: JSON.stringify({
+        ss_user,
+        ss_password: ss_password && ss_password.length > 0 ? ss_password : null,
+      }),
     }),
   getFsStatus: () => apiFetch<FsStatus>('/api/config/fs-status'),
   initEsde: () =>

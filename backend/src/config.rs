@@ -43,6 +43,11 @@ impl AppConfig {
             let bytes: [u8; 32] = rand::thread_rng().gen();
             let generated = hex::encode(bytes);
             let _ = fs::write(&secret_path, &generated);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600));
+            }
             generated
         });
 

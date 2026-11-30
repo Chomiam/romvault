@@ -14,13 +14,13 @@ use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
 use crate::auth::{AdminUser, AuthUser};
-use crate::db::{get_settings, save_settings};
+use crate::db::{get_safe_settings, get_settings, save_screenscraper_creds, save_settings};
 use crate::models::{
-    AppSettings, ConsoleSummary, DashboardStats, Game, GameDetailResponse, RaAchievement,
+    ConsoleSummary, DashboardStats, Game, GameDetailResponse, RaAchievement, UpdateSettingsRequest,
 };
 use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
 use crate::scanner::{check_fs_status, init_esde_directories, scan_library};
-use crate::scraper::scrape_game_and_save;
+use crate::scraper::{scrape_game_and_save, test_screenscraper_connection};
 use crate::systems::{find_system, ESDE_SYSTEMS};
 use crate::AppState;
 
@@ -64,7 +64,7 @@ const GAME_SELECT_COLS: &str = "id, system_id, filename, file_path, file_size, c
     ra_game_id, ra_achievements_count, ra_points, ra_checked, created_at, updated_at";
 
 fn build_consoles_summary(state: &AppState) -> Vec<ConsoleSummary> {
-    let settings = get_settings(&state.db).ok();
+    let settings = get_settings(&state.db, &state.config.jwt_secret).ok();
     let roms_root = settings
         .map(|s| s.roms_dir)
         .unwrap_or_else(|| "/roms".to_string());
@@ -268,7 +268,7 @@ pub async fn get_game_detail(
 
     let consoles = build_consoles_summary(&state);
     let console = consoles.into_iter().find(|c| c.id == game.system_id);
-    let ra_configured = get_settings(&state.db)
+    let ra_configured = get_settings(&state.db, &state.config.jwt_secret)
         .map(|s| has_ra_creds(&s))
         .unwrap_or(false);
 
@@ -355,6 +355,7 @@ pub async fn scrape_game(
     match scrape_game_and_save(
         &state.http,
         &state.db,
+        &state.config.jwt_secret,
         &state.config.media_dir(),
         game_id,
         custom_q.as_deref(),
@@ -375,7 +376,7 @@ pub async fn check_game_ra(
     State(state): State<Arc<AppState>>,
     AxumPath(game_id): AxumPath<i64>,
 ) -> impl IntoResponse {
-    match check_game_retroachievements(&state.http, &state.db, game_id).await {
+    match check_game_retroachievements(&state.http, &state.db, &state.config.jwt_secret, game_id).await {
         Ok((ra_id, count, points)) => Json(serde_json::json!({
             "matched": ra_id.is_some(),
             "ra_game_id": ra_id,
@@ -548,7 +549,7 @@ pub async fn get_settings_handler(
     _admin: AdminUser,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    match get_settings(&state.db) {
+    match get_safe_settings(&state.db, &state.config.jwt_secret) {
         Ok(s) => Json(s).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -561,7 +562,7 @@ pub async fn get_settings_handler(
 pub async fn update_settings_handler(
     _admin: AdminUser,
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AppSettings>,
+    Json(req): Json<UpdateSettingsRequest>,
 ) -> impl IntoResponse {
     if req.roms_dir.trim().is_empty() {
         return (
@@ -571,8 +572,16 @@ pub async fn update_settings_handler(
             .into_response();
     }
 
-    match save_settings(&state.db, &req) {
-        Ok(_) => Json(req).into_response(),
+    if let Err(e) = save_settings(&state.db, &req, &state.config.jwt_secret) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    match get_safe_settings(&state.db, &state.config.jwt_secret) {
+        Ok(safe) => Json(safe).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -581,11 +590,62 @@ pub async fn update_settings_handler(
     }
 }
 
+#[derive(Deserialize)]
+pub struct TestScreenScraperRequest {
+    pub ss_user: String,
+    #[serde(default)]
+    pub ss_password: Option<String>,
+}
+
+pub async fn test_screenscraper_handler(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TestScreenScraperRequest>,
+) -> impl IntoResponse {
+    if req.ss_user.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "message": "Veuillez renseigner votre identifiant ScreenScraper."
+            })),
+        )
+            .into_response();
+    }
+
+    if let Err(e) = save_screenscraper_creds(
+        &state.db,
+        &req.ss_user,
+        req.ss_password.as_deref(),
+        &state.config.jwt_secret,
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "message": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let settings = match get_settings(&state.db, &state.config.jwt_secret) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "message": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let result = test_screenscraper_connection(&state.http, &settings).await;
+    Json(result).into_response()
+}
+
 pub async fn get_fs_status(
     _admin: AdminUser,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let roms_dir = get_settings(&state.db)
+    let roms_dir = get_settings(&state.db, &state.config.jwt_secret)
         .map(|s| s.roms_dir)
         .unwrap_or_else(|_| "/roms".to_string());
     Json(check_fs_status(&roms_dir))
@@ -595,7 +655,7 @@ pub async fn init_esde_handler(
     _admin: AdminUser,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let roms_dir = get_settings(&state.db)
+    let roms_dir = get_settings(&state.db, &state.config.jwt_secret)
         .map(|s| s.roms_dir)
         .unwrap_or_else(|_| "/roms".to_string());
     match init_esde_directories(&roms_dir) {
@@ -616,7 +676,7 @@ pub async fn scan_library_handler(
     _admin: AdminUser,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let roms_dir = get_settings(&state.db)
+    let roms_dir = get_settings(&state.db, &state.config.jwt_secret)
         .map(|s| s.roms_dir)
         .unwrap_or_else(|_| "/roms".to_string());
     let pool = state.db.clone();
@@ -687,12 +747,19 @@ pub async fn batch_scrape_handler(
             let _ = scrape_game_and_save(
                 &state_clone.http,
                 &state_clone.db,
+                &state_clone.config.jwt_secret,
                 &state_clone.config.media_dir(),
                 gid,
                 None,
             )
             .await;
-            let _ = check_game_retroachievements(&state_clone.http, &state_clone.db, gid).await;
+            let _ = check_game_retroachievements(
+                &state_clone.http,
+                &state_clone.db,
+                &state_clone.config.jwt_secret,
+                gid,
+            )
+            .await;
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         }
     });

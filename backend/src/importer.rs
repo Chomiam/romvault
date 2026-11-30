@@ -423,7 +423,7 @@ async fn process_import_job(
 
     // Step 2b: If still unknown, try ScreenScraper hash lookup without systemeid!
     if chosen_system.is_none() {
-        if let Ok(settings) = crate::db::get_settings(&state.db) {
+        if let Ok(settings) = crate::db::get_settings(&state.db, &state.config.jwt_secret) {
             if has_screenscraper_creds(&settings) {
                 update_job_stage(
                     &state.db,
@@ -509,7 +509,7 @@ async fn finalize_import_job(
         return;
     };
 
-    let settings = match crate::db::get_settings(&state.db) {
+    let settings = match crate::db::get_settings(&state.db, &state.config.jwt_secret) {
         Ok(s) => s,
         Err(e) => {
             error!("Settings error: {}", e);
@@ -639,6 +639,7 @@ async fn finalize_import_job(
         match scrape_game_and_save(
             &state.http,
             &state.db,
+            &state.config.jwt_secret,
             &state.config.media_dir(),
             game_id,
             None,
@@ -684,7 +685,7 @@ async fn finalize_import_job(
             92,
             "Vérification des RetroAchievements...",
         );
-        let _ = check_game_retroachievements(&state.http, &state.db, game_id).await;
+        let _ = check_game_retroachievements(&state.http, &state.db, &state.config.jwt_secret, game_id).await;
     }
 
     // Done!

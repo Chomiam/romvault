@@ -6,6 +6,8 @@ import {
   HardDrive,
   KeyRound,
   Loader2,
+  Lock,
+  PlugZap,
   Save,
   Shield,
   Sparkles,
@@ -16,7 +18,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AppSettings, FsStatus, ScanResult, User } from '../types';
+import type {
+  AppSettings,
+  FsStatus,
+  ScanResult,
+  ScreenScraperTestResult,
+  User,
+} from '../types';
 
 interface Props {
   currentUser: User;
@@ -25,6 +33,11 @@ interface Props {
 
 export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [ssPasswordInput, setSsPasswordInput] = useState('');
+  const [raApiKeyInput, setRaApiKeyInput] = useState('');
+  const [testingSs, setTestingSs] = useState(false);
+  const [ssTestResult, setSsTestResult] = useState<ScreenScraperTestResult | null>(null);
+
   const [fsStatus, setFsStatus] = useState<FsStatus | null>(null);
   const [users, setUsers] = useState<User[]>([]);
   const [saving, setSaving] = useState(false);
@@ -71,15 +84,55 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
     setSaving(true);
     setError(null);
     try {
-      const saved = await api.saveSettings(settings);
+      const saved = await api.saveSettings({
+        roms_dir: settings.roms_dir,
+        ss_user: settings.ss_user,
+        ss_password: ssPasswordInput || undefined,
+        ss_language: settings.ss_language,
+        ss_region: settings.ss_region,
+        ra_username: settings.ra_username,
+        ra_api_key: raApiKeyInput || undefined,
+        auto_scrape_on_import: settings.auto_scrape_on_import,
+        auto_ra_on_import: settings.auto_ra_on_import,
+      });
       setSettings(saved);
+      setSsPasswordInput('');
+      setRaApiKeyInput('');
       const fs = await api.getFsStatus();
       setFsStatus(fs);
-      showToast('Configuration sauvegardée !');
+      showToast('Configuration sauvegardée (identifiants chiffrés AES-256) !');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur de sauvegarde');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestScreenScraper = async () => {
+    if (!settings) return;
+    setTestingSs(true);
+    setSsTestResult(null);
+    setError(null);
+    try {
+      const res = await api.testScreenScraper(settings.ss_user, ssPasswordInput || undefined);
+      setSsTestResult(res);
+      if (ssPasswordInput) {
+        setSsPasswordInput('');
+      }
+      const fresh = await api.getSettings();
+      setSettings(fresh);
+    } catch (err) {
+      setSsTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Erreur lors du test de connexion',
+        username: null,
+        level: null,
+        max_threads: null,
+        requests_today: null,
+        max_requests_per_day: null,
+      });
+    } finally {
+      setTestingSs(false);
     }
   };
 
@@ -314,43 +367,47 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* ScreenScraper */}
           <section className="glass-card rounded-3xl p-6 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center">
-                <Sparkles className="w-5 h-5 text-cyan-400" />
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
+                  <Sparkles className="w-5 h-5 text-cyan-400" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-white">ScreenScraper</h2>
+                  <p className="text-xs text-slate-400">
+                    Jaquettes, screenshots, synopsis et détection par empreinte.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h2 className="text-base font-bold text-white">ScreenScraper API v2</h2>
-                <p className="text-xs text-slate-400">Jaquettes, screenshots, synopsis et détection par empreinte.</p>
-              </div>
+              {settings.ss_password_set && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-semibold shrink-0">
+                  <Lock className="w-3 h-3" />
+                  Chiffré
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <Field
+                label="Identifiant ScreenScraper"
+                value={settings.ss_user}
+                onChange={(v) => setSettings({ ...settings, ss_user: v })}
+                placeholder="Votre pseudo ScreenScraper"
+              />
+              <Field
+                label="Mot de passe ScreenScraper"
+                type="password"
+                value={ssPasswordInput}
+                onChange={setSsPasswordInput}
+                placeholder={
+                  settings.ss_password_set
+                    ? '•••••••• (enregistré — laisser vide pour conserver)'
+                    : 'Votre mot de passe ScreenScraper'
+                }
+              />
             </div>
 
             <div className="grid grid-cols-2 gap-3">
-              <Field
-                label="Dev ID"
-                value={settings.ss_dev_id}
-                onChange={(v) => setSettings({ ...settings, ss_dev_id: v })}
-                placeholder="devid"
-              />
-              <Field
-                label="Dev Password"
-                type="password"
-                value={settings.ss_dev_password}
-                onChange={(v) => setSettings({ ...settings, ss_dev_password: v })}
-                placeholder="••••••••"
-              />
-              <Field
-                label="Compte SS (optionnel)"
-                value={settings.ss_user}
-                onChange={(v) => setSettings({ ...settings, ss_user: v })}
-                placeholder="utilisateur"
-              />
-              <Field
-                label="Mot de passe SS"
-                type="password"
-                value={settings.ss_password}
-                onChange={(v) => setSettings({ ...settings, ss_password: v })}
-                placeholder="••••••••"
-              />
               <div>
                 <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
                   Langue
@@ -396,20 +453,72 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
               />
               Scraper automatiquement lors de chaque importation
             </label>
+
+            <button
+              type="button"
+              onClick={handleTestScreenScraper}
+              disabled={testingSs || !settings.ss_user.trim()}
+              className="w-full py-2.5 px-4 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+            >
+              {testingSs ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <PlugZap className="w-4 h-4" />
+              )}
+              {testingSs ? 'Test en cours...' : 'Enregistrer & Tester la connexion'}
+            </button>
+
+            {ssTestResult && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                  ssTestResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  {ssTestResult.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  )}
+                  <span>{ssTestResult.message}</span>
+                </div>
+                {ssTestResult.ok && (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-emerald-300/85 font-mono pl-6">
+                    {ssTestResult.username && <span>Compte : {ssTestResult.username}</span>}
+                    {ssTestResult.max_threads && <span>Threads : {ssTestResult.max_threads}</span>}
+                    {ssTestResult.requests_today && ssTestResult.max_requests_per_day && (
+                      <span>
+                        Quota : {ssTestResult.requests_today}/{ssTestResult.max_requests_per_day}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           {/* RetroAchievements */}
           <section className="glass-card rounded-3xl p-6 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
-                <Trophy className="w-5 h-5 text-amber-400" />
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                  <Trophy className="w-5 h-5 text-amber-400" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-white">RetroAchievements</h2>
+                  <p className="text-xs text-slate-400">
+                    Détection des succès disponibles pour chaque jeu (clé Web API sur retroachievements.org/controlpanel.php).
+                  </p>
+                </div>
               </div>
-              <div>
-                <h2 className="text-base font-bold text-white">RetroAchievements</h2>
-                <p className="text-xs text-slate-400">
-                  Détection des succès disponibles pour chaque jeu (clé Web API sur retroachievements.org/controlpanel.php).
-                </p>
-              </div>
+              {settings.ra_api_key_set && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-semibold shrink-0">
+                  <Lock className="w-3 h-3" />
+                  Chiffrée
+                </span>
+              )}
             </div>
 
             <div className="space-y-3">
@@ -422,9 +531,13 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
               <Field
                 label="Web API Key"
                 type="password"
-                value={settings.ra_api_key}
-                onChange={(v) => setSettings({ ...settings, ra_api_key: v })}
-                placeholder="Clé Web API RetroAchievements"
+                value={raApiKeyInput}
+                onChange={setRaApiKeyInput}
+                placeholder={
+                  settings.ra_api_key_set
+                    ? '•••••••• (enregistrée — laisser vide pour conserver)'
+                    : 'Clé Web API RetroAchievements'
+                }
               />
             </div>
 

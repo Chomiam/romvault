@@ -6,7 +6,7 @@ use std::path::Path;
 use tracing::{info, warn};
 
 use crate::db::DbPool;
-use crate::models::AppSettings;
+use crate::models::{AppSettings, ScreenScraperTestResult};
 use crate::systems::{find_system, find_system_by_screenscraper_id};
 
 #[derive(Debug, Clone)]
@@ -29,7 +29,142 @@ pub struct ScrapedGameInfo {
 }
 
 pub fn has_screenscraper_creds(settings: &AppSettings) -> bool {
-    !settings.ss_dev_id.trim().is_empty() && !settings.ss_dev_password.trim().is_empty()
+    !settings.ss_user.trim().is_empty() && !settings.ss_password.trim().is_empty()
+}
+
+fn base_ss_params(settings: &AppSettings) -> Vec<(&'static str, String)> {
+    let mut params_vec: Vec<(&'static str, String)> = vec![
+        ("softname", "RomVault".to_string()),
+        ("output", "json".to_string()),
+        ("ssid", settings.ss_user.trim().to_string()),
+        ("sspassword", settings.ss_password.clone()),
+    ];
+    if let (Ok(dev_id), Ok(dev_pw)) = (
+        std::env::var("SS_DEV_ID"),
+        std::env::var("SS_DEV_PASSWORD"),
+    ) {
+        if !dev_id.trim().is_empty() && !dev_pw.trim().is_empty() {
+            params_vec.push(("devid", dev_id.trim().to_string()));
+            params_vec.push(("devpassword", dev_pw.trim().to_string()));
+        }
+    }
+    params_vec
+}
+
+pub async fn test_screenscraper_connection(
+    http: &reqwest::Client,
+    settings: &AppSettings,
+) -> ScreenScraperTestResult {
+    if !has_screenscraper_creds(settings) {
+        return ScreenScraperTestResult {
+            ok: false,
+            message: "Veuillez renseigner votre identifiant et votre mot de passe ScreenScraper."
+                .to_string(),
+            username: None,
+            level: None,
+            max_threads: None,
+            requests_today: None,
+            max_requests_per_day: None,
+        };
+    }
+
+    let params_vec = base_ss_params(settings);
+    let resp = match http
+        .get("https://api.screenscraper.fr/api2/ssuserInfos.php")
+        .query(&params_vec)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return ScreenScraperTestResult {
+                ok: false,
+                message: format!("Impossible de joindre ScreenScraper : {}", e),
+                username: None,
+                level: None,
+                max_threads: None,
+                requests_today: None,
+                max_requests_per_day: None,
+            };
+        }
+    };
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+
+    if !status.is_success() {
+        let friendly = match status.as_u16() {
+            401 | 403 => {
+                if body.to_lowercase().contains("dev") {
+                    "Identifiants refusés par ScreenScraper (API dev requise ou identifiants invalides)."
+                        .to_string()
+                } else {
+                    "Identifiant ou mot de passe ScreenScraper invalide.".to_string()
+                }
+            }
+            429 | 430 => "Quota de requêtes ScreenScraper atteint pour aujourd'hui.".to_string(),
+            423 => "Serveurs ScreenScraper temporairement fermés ou surchargés.".to_string(),
+            _ => format!("Erreur ScreenScraper (HTTP {}) : {}", status.as_u16(), body.chars().take(160).collect::<String>()),
+        };
+        return ScreenScraperTestResult {
+            ok: false,
+            message: friendly,
+            username: None,
+            level: None,
+            max_threads: None,
+            requests_today: None,
+            max_requests_per_day: None,
+        };
+    }
+
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        return ScreenScraperTestResult {
+            ok: false,
+            message: "Réponse inattendue de ScreenScraper (identifiants invalides ou serveur saturé).".to_string(),
+            username: None,
+            level: None,
+            max_threads: None,
+            requests_today: None,
+            max_requests_per_day: None,
+        };
+    };
+
+    let Some(ssuser) = json.get("response").and_then(|r| r.get("ssuser")) else {
+        return ScreenScraperTestResult {
+            ok: false,
+            message: "Impossible de valider le compte ScreenScraper.".to_string(),
+            username: None,
+            level: None,
+            max_threads: None,
+            requests_today: None,
+            max_requests_per_day: None,
+        };
+    };
+
+    let get_str = |k: &str| -> Option<String> {
+        ssuser.get(k).and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+    };
+
+    let username = get_str("id").or_else(|| Some(settings.ss_user.clone()));
+    let level = get_str("niveau");
+    let max_threads = get_str("maxthreads");
+    let requests_today = get_str("requeststoday");
+    let max_requests_per_day = get_str("maxrequestsperday");
+
+    ScreenScraperTestResult {
+        ok: true,
+        message: "Connexion ScreenScraper réussie et identifiants chiffrés enregistrés !".to_string(),
+        username,
+        level,
+        max_threads,
+        requests_today,
+        max_requests_per_day,
+    }
 }
 
 fn pick_localized(items: Option<&Vec<Value>>, pref_regions: &[&str], field_key: &str) -> Option<String> {
@@ -168,19 +303,9 @@ pub async fn query_screenscraper_by_rom(
         return Ok(None);
     }
 
-    let mut params_vec: Vec<(&str, String)> = vec![
-        ("devid", settings.ss_dev_id.trim().to_string()),
-        ("devpassword", settings.ss_dev_password.trim().to_string()),
-        ("softname", "RomVault".to_string()),
-        ("output", "json".to_string()),
-        ("romtype", "rom".to_string()),
-        ("romnom", filename.to_string()),
-    ];
-
-    if !settings.ss_user.trim().is_empty() {
-        params_vec.push(("ssid", settings.ss_user.trim().to_string()));
-        params_vec.push(("sspassword", settings.ss_password.trim().to_string()));
-    }
+    let mut params_vec = base_ss_params(settings);
+    params_vec.push(("romtype", "rom".to_string()));
+    params_vec.push(("romnom", filename.to_string()));
     if let Some(sys_id) = system_id {
         if let Some(sys) = find_system(sys_id) {
             if let Some(ss_sys) = sys.screenscraper_id {
@@ -236,18 +361,8 @@ pub async fn query_screenscraper_by_name(
         return Ok(None);
     }
 
-    let mut params_vec: Vec<(&str, String)> = vec![
-        ("devid", settings.ss_dev_id.trim().to_string()),
-        ("devpassword", settings.ss_dev_password.trim().to_string()),
-        ("softname", "RomVault".to_string()),
-        ("output", "json".to_string()),
-        ("recherche", query.to_string()),
-    ];
-
-    if !settings.ss_user.trim().is_empty() {
-        params_vec.push(("ssid", settings.ss_user.trim().to_string()));
-        params_vec.push(("sspassword", settings.ss_password.trim().to_string()));
-    }
+    let mut params_vec = base_ss_params(settings);
+    params_vec.push(("recherche", query.to_string()));
     if let Some(sys_id) = system_id {
         if let Some(sys) = find_system(sys_id) {
             if let Some(ss_sys) = sys.screenscraper_id {
@@ -330,11 +445,12 @@ async fn download_media_to_local(
 pub async fn scrape_game_and_save(
     http: &reqwest::Client,
     pool: &DbPool,
+    master_secret: &str,
     media_dir: &Path,
     game_id: i64,
     custom_query: Option<&str>,
 ) -> Result<bool> {
-    let settings = crate::db::get_settings(pool)?;
+    let settings = crate::db::get_settings(pool, master_secret)?;
     if !has_screenscraper_creds(&settings) {
         return Err(anyhow!(
             "Identifiants ScreenScraper non configurés (rendez-vous dans Configuration)"

@@ -119,8 +119,6 @@ pub struct ImportJob {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub roms_dir: String,
-    pub ss_dev_id: String,
-    pub ss_dev_password: String,
     pub ss_user: String,
     pub ss_password: String,
     pub ss_language: String,
@@ -129,6 +127,46 @@ pub struct AppSettings {
     pub ra_api_key: String,
     pub auto_scrape_on_import: bool,
     pub auto_ra_on_import: bool,
+}
+
+/// Safe view of settings returned to the frontend: never exposes plaintext secrets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafeSettingsResponse {
+    pub roms_dir: String,
+    pub ss_user: String,
+    pub ss_password_set: bool,
+    pub ss_language: String,
+    pub ss_region: String,
+    pub ra_username: String,
+    pub ra_api_key_set: bool,
+    pub auto_scrape_on_import: bool,
+    pub auto_ra_on_import: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateSettingsRequest {
+    pub roms_dir: String,
+    pub ss_user: String,
+    #[serde(default)]
+    pub ss_password: Option<String>,
+    pub ss_language: String,
+    pub ss_region: String,
+    pub ra_username: String,
+    #[serde(default)]
+    pub ra_api_key: Option<String>,
+    pub auto_scrape_on_import: bool,
+    pub auto_ra_on_import: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenScraperTestResult {
+    pub ok: bool,
+    pub message: String,
+    pub username: Option<String>,
+    pub level: Option<String>,
+    pub max_threads: Option<String>,
+    pub requests_today: Option<String>,
+    pub max_requests_per_day: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

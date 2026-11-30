@@ -4,7 +4,8 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
 use std::path::Path;
 
-use crate::models::AppSettings;
+use crate::crypto::{decrypt_secret, encrypt_secret};
+use crate::models::{AppSettings, SafeSettingsResponse, UpdateSettingsRequest};
 
 pub type DbPool = Pool<SqliteConnectionManager>;
 
@@ -112,8 +113,6 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     // Seed default settings if absent
     let defaults = [
         ("roms_dir", default_roms_dir),
-        ("ss_dev_id", ""),
-        ("ss_dev_password", ""),
         ("ss_user", ""),
         ("ss_password", ""),
         ("ss_language", "fr"),
@@ -134,7 +133,7 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     Ok(pool)
 }
 
-pub fn get_settings(pool: &DbPool) -> Result<AppSettings> {
+pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
     let conn = pool.get()?;
     let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
     let rows = stmt.query_map([], |row| {
@@ -147,16 +146,23 @@ pub fn get_settings(pool: &DbPool) -> Result<AppSettings> {
         map.insert(k, v);
     }
 
+    let ss_password = decrypt_secret(
+        map.get("ss_password").map(|s| s.as_str()).unwrap_or(""),
+        master_secret,
+    );
+    let ra_api_key = decrypt_secret(
+        map.get("ra_api_key").map(|s| s.as_str()).unwrap_or(""),
+        master_secret,
+    );
+
     Ok(AppSettings {
         roms_dir: map.get("roms_dir").cloned().unwrap_or_else(|| "/roms".to_string()),
-        ss_dev_id: map.get("ss_dev_id").cloned().unwrap_or_default(),
-        ss_dev_password: map.get("ss_dev_password").cloned().unwrap_or_default(),
         ss_user: map.get("ss_user").cloned().unwrap_or_default(),
-        ss_password: map.get("ss_password").cloned().unwrap_or_default(),
+        ss_password,
         ss_language: map.get("ss_language").cloned().unwrap_or_else(|| "fr".to_string()),
         ss_region: map.get("ss_region").cloned().unwrap_or_else(|| "eu".to_string()),
         ra_username: map.get("ra_username").cloned().unwrap_or_default(),
-        ra_api_key: map.get("ra_api_key").cloned().unwrap_or_default(),
+        ra_api_key,
         auto_scrape_on_import: map
             .get("auto_scrape_on_import")
             .map(|v| v == "true")
@@ -168,25 +174,36 @@ pub fn get_settings(pool: &DbPool) -> Result<AppSettings> {
     })
 }
 
-pub fn save_settings(pool: &DbPool, s: &AppSettings) -> Result<()> {
+pub fn get_safe_settings(pool: &DbPool, master_secret: &str) -> Result<SafeSettingsResponse> {
+    let s = get_settings(pool, master_secret)?;
+    Ok(SafeSettingsResponse {
+        roms_dir: s.roms_dir,
+        ss_user: s.ss_user,
+        ss_password_set: !s.ss_password.is_empty(),
+        ss_language: s.ss_language,
+        ss_region: s.ss_region,
+        ra_username: s.ra_username,
+        ra_api_key_set: !s.ra_api_key.is_empty(),
+        auto_scrape_on_import: s.auto_scrape_on_import,
+        auto_ra_on_import: s.auto_ra_on_import,
+    })
+}
+
+pub fn save_settings(pool: &DbPool, req: &UpdateSettingsRequest, master_secret: &str) -> Result<()> {
     let conn = pool.get()?;
     let pairs = [
-        ("roms_dir", s.roms_dir.as_str()),
-        ("ss_dev_id", s.ss_dev_id.as_str()),
-        ("ss_dev_password", s.ss_dev_password.as_str()),
-        ("ss_user", s.ss_user.as_str()),
-        ("ss_password", s.ss_password.as_str()),
-        ("ss_language", s.ss_language.as_str()),
-        ("ss_region", s.ss_region.as_str()),
-        ("ra_username", s.ra_username.as_str()),
-        ("ra_api_key", s.ra_api_key.as_str()),
+        ("roms_dir", req.roms_dir.trim()),
+        ("ss_user", req.ss_user.trim()),
+        ("ss_language", req.ss_language.as_str()),
+        ("ss_region", req.ss_region.as_str()),
+        ("ra_username", req.ra_username.trim()),
         (
             "auto_scrape_on_import",
-            if s.auto_scrape_on_import { "true" } else { "false" },
+            if req.auto_scrape_on_import { "true" } else { "false" },
         ),
         (
             "auto_ra_on_import",
-            if s.auto_ra_on_import { "true" } else { "false" },
+            if req.auto_ra_on_import { "true" } else { "false" },
         ),
     ];
 
@@ -197,5 +214,49 @@ pub fn save_settings(pool: &DbPool, s: &AppSettings) -> Result<()> {
         )?;
     }
 
+    // Only update encrypted secrets when a non-empty value is supplied
+    if let Some(ref pw) = req.ss_password {
+        if !pw.is_empty() {
+            let enc = encrypt_secret(pw, master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('ss_password', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+
+    if let Some(ref key) = req.ra_api_key {
+        if !key.is_empty() {
+            let enc = encrypt_secret(key.trim(), master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('ra_api_key', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn save_screenscraper_creds(
+    pool: &DbPool,
+    ss_user: &str,
+    ss_password: Option<&str>,
+    master_secret: &str,
+) -> Result<()> {
+    let conn = pool.get()?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('ss_user', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![ss_user.trim()],
+    )?;
+    if let Some(pw) = ss_password {
+        if !pw.is_empty() {
+            let enc = encrypt_secret(pw, master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('ss_password', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
     Ok(())
 }
