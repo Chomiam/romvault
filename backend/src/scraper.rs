@@ -3,11 +3,88 @@ use chrono::Utc;
 use rusqlite::params;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::OnceLock;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
 
 use crate::db::DbPool;
 use crate::models::{AppSettings, ScreenScraperTestResult};
 use crate::systems::{find_system, find_system_by_screenscraper_id};
+
+/// ScreenScraper API v2 ToS compliance:
+/// - Strict 1 concurrent request by default (respects free `maxthreads = 1`)
+/// - Minimum 1200ms spacing between requests
+/// - Global circuit breaker on HTTP 423 / 426 / 429 / 430 / 431
+static SS_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+static SS_LAST_REQ: OnceLock<Mutex<i64>> = OnceLock::new();
+static SS_COOLDOWN_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+fn ss_semaphore() -> &'static Semaphore {
+    SS_SEMAPHORE.get_or_init(|| Semaphore::new(1))
+}
+
+fn ss_last_req() -> &'static Mutex<i64> {
+    SS_LAST_REQ.get_or_init(|| Mutex::new(0))
+}
+
+pub fn ss_cooldown_remaining_secs() -> i64 {
+    let until = SS_COOLDOWN_UNTIL.load(Ordering::Relaxed);
+    let now = Utc::now().timestamp();
+    (until - now).max(0)
+}
+
+fn trigger_ss_cooldown(status_code: u16) -> String {
+    let now = Utc::now().timestamp();
+    let (secs, msg) = match status_code {
+        430 => (3600, "Quota journalier ScreenScraper atteint (HTTP 430) — pause automatique"),
+        423 => (900, "Serveurs ScreenScraper fermés ou surchargés (HTTP 423) — pause 15 min"),
+        429 => (60, "Limite de threads/requêtes ScreenScraper atteinte (HTTP 429) — pause 60s"),
+        426 | 431 => (1800, "Restriction API ScreenScraper (HTTP 426/431) — pause 30 min"),
+        _ => (0, ""),
+    };
+    if secs > 0 {
+        SS_COOLDOWN_UNTIL.store(now + secs, Ordering::Relaxed);
+        warn!("ScreenScraper circuit breaker triggered: {}", msg);
+    }
+    msg.to_string()
+}
+
+async fn acquire_ss_slot() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    let rem = ss_cooldown_remaining_secs();
+    if rem > 0 {
+        return Err(anyhow!(
+            "Pause automatique ScreenScraper active ({}s restantes) pour respecter les conditions d'utilisation.",
+            rem
+        ));
+    }
+    let permit = ss_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| anyhow!("Erreur interne sémaphore ScreenScraper"))?;
+
+    let mut last = ss_last_req().lock().await;
+    let now_ms = Utc::now().timestamp_millis();
+    let elapsed = now_ms - *last;
+    if elapsed < 1200 {
+        tokio::time::sleep(std::time::Duration::from_millis((1200 - elapsed) as u64)).await;
+    }
+    *last = Utc::now().timestamp_millis();
+    Ok(permit)
+}
+
+fn detect_ss_romtype(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "iso" | "chd" | "cue" | "bin" | "img" | "rvz" | "wbfs" | "gcm" | "gcz" | "cso" | "cdi"
+        | "gdi" | "pbp" | "nsp" | "xci" | "nsz" | "xcz" | "wua" | "wux" | "wud" => "iso",
+        _ => "rom",
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ScrapedGameInfo {
@@ -314,8 +391,9 @@ pub async fn query_screenscraper_by_rom(
         return Ok(None);
     }
 
+    let _permit = acquire_ss_slot().await?;
     let mut params_vec = base_ss_params(settings);
-    params_vec.push(("romtype", "rom".to_string()));
+    params_vec.push(("romtype", detect_ss_romtype(filename).to_string()));
     params_vec.push(("romnom", filename.to_string()));
     if let Some(sys_id) = system_id {
         if let Some(sys) = find_system(sys_id) {
@@ -351,7 +429,12 @@ pub async fn query_screenscraper_by_rom(
         .await?;
 
     if !resp.status().is_success() {
+        let code = resp.status().as_u16();
         warn!("ScreenScraper jeuInfos status: {}", resp.status());
+        if matches!(code, 423 | 426 | 429 | 430 | 431) {
+            let msg = trigger_ss_cooldown(code);
+            return Err(anyhow!(msg));
+        }
         return Ok(None);
     }
 
@@ -372,6 +455,7 @@ pub async fn query_screenscraper_by_name(
         return Ok(None);
     }
 
+    let _permit = acquire_ss_slot().await?;
     let mut params_vec = base_ss_params(settings);
     params_vec.push(("recherche", query.to_string()));
     if let Some(sys_id) = system_id {
@@ -390,6 +474,11 @@ pub async fn query_screenscraper_by_name(
         .await?;
 
     if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        if matches!(code, 423 | 426 | 429 | 430 | 431) {
+            let msg = trigger_ss_cooldown(code);
+            return Err(anyhow!(msg));
+        }
         return Ok(None);
     }
 
@@ -1017,21 +1106,60 @@ pub async fn scrape_game_and_save(
         return Ok(false);
     };
 
-    let box_art_local = match info.box_art_remote.as_deref() {
-        Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "box").await,
-        None => None,
+    // Respect ScreenScraper bandwidth: skip re-downloading media that are already cached locally
+    let (has_box, has_ss, has_fanart, has_wheel): (bool, bool, bool, bool) = {
+        let conn = pool.get()?;
+        conn.query_row(
+            "SELECT box_art_url, screenshot_url, fanart_url, wheel_url FROM games WHERE id = ?1",
+            params![game_id],
+            |r| {
+                let check = |u: Option<String>| -> bool {
+                    u.and_then(|s| s.split('?').next().map(|p| p.to_string()))
+                        .and_then(|p| p.strip_prefix("/media/").map(|rel| media_dir.join(rel).exists()))
+                        .unwrap_or(false)
+                };
+                Ok((
+                    check(r.get(0)?),
+                    check(r.get(1)?),
+                    check(r.get(2)?),
+                    check(r.get(3)?),
+                ))
+            },
+        )
+        .unwrap_or((false, false, false, false))
     };
-    let screenshot_local = match info.screenshot_remote.as_deref() {
-        Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "ss").await,
-        None => None,
+
+    let box_art_local = if has_box {
+        None
+    } else {
+        match info.box_art_remote.as_deref() {
+            Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "box").await,
+            None => None,
+        }
     };
-    let fanart_local = match info.fanart_remote.as_deref() {
-        Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "fanart").await,
-        None => None,
+    let screenshot_local = if has_ss {
+        None
+    } else {
+        match info.screenshot_remote.as_deref() {
+            Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "ss").await,
+            None => None,
+        }
     };
-    let wheel_local = match info.wheel_remote.as_deref() {
-        Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "wheel").await,
-        None => None,
+    let fanart_local = if has_fanart {
+        None
+    } else {
+        match info.fanart_remote.as_deref() {
+            Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "fanart").await,
+            None => None,
+        }
+    };
+    let wheel_local = if has_wheel {
+        None
+    } else {
+        match info.wheel_remote.as_deref() {
+            Some(u) => download_media_to_local(http, u, media_dir, &system_id, game_id, "wheel").await,
+            None => None,
+        }
     };
 
     let conn = pool.get()?;

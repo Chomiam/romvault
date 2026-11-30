@@ -1484,7 +1484,11 @@ pub async fn batch_scrape_handler(
     let state_clone = Arc::clone(&state);
     tokio::spawn(async move {
         for gid in game_ids {
-            let _ = scrape_game_and_save(
+            if crate::scraper::ss_cooldown_remaining_secs() > 0 {
+                tracing::warn!("Batch scrape arrêté : pause ScreenScraper active");
+                break;
+            }
+            if let Err(e) = scrape_game_and_save(
                 &state_clone.http,
                 &state_clone.db,
                 &state_clone.config.jwt_secret,
@@ -1492,7 +1496,13 @@ pub async fn batch_scrape_handler(
                 gid,
                 None,
             )
-            .await;
+            .await
+            {
+                tracing::warn!("Batch scrape erreur sur jeu {}: {}", gid, e);
+                if crate::scraper::ss_cooldown_remaining_secs() > 0 {
+                    break;
+                }
+            }
             let _ = check_game_retroachievements(
                 &state_clone.http,
                 &state_clone.db,
@@ -1500,7 +1510,7 @@ pub async fn batch_scrape_handler(
                 gid,
             )
             .await;
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         }
     });
 
