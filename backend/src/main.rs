@@ -83,7 +83,22 @@ async fn main() -> anyhow::Result<()> {
         .route("/games/{id}/download", get(routes::download_game))
         .route("/games/{id}/scrape", post(routes::scrape_game))
         .route("/games/{id}/check-ra", post(routes::check_game_ra))
+        .route(
+            "/games/{id}/media/{kind}",
+            post(routes::upload_game_media)
+                .delete(routes::delete_game_media)
+                .layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route(
+            "/games/{id}/media/{kind}/url",
+            put(routes::set_game_media_from_url),
+        )
+        .route(
+            "/games/{id}/convert-to-extra",
+            post(routes::convert_game_to_extra),
+        )
         .route("/extras/{id}/download", get(routes::download_extra))
+        .route("/extras/{id}/reassign", put(routes::reassign_extra))
         .route("/extras/{id}", delete(routes::delete_extra))
         // Importer (chunked streaming upload for arbitrarily large Switch/PS3/ISO files + legacy multipart)
         .route("/import/chunk/init", post(importer::init_chunk_upload))

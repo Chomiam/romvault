@@ -112,13 +112,52 @@ pub fn strip_extra_markers(title: &str) -> String {
 }
 
 pub fn normalize_for_matching(s: &str) -> String {
-    s.to_lowercase()
+    // Normalize common accents & strip scene/release noise tokens
+    let replaced = s
+        .replace('é', "e")
+        .replace('è', "e")
+        .replace('ê', "e")
+        .replace('à', "a")
+        .replace('â', "a")
+        .replace('î', "i")
+        .replace('ï', "i")
+        .replace('ô', "o")
+        .replace('ù', "u")
+        .replace('û', "u")
+        .replace('ç', "c")
+        .replace('É', "e")
+        .replace('™', " ")
+        .replace('®', " ")
+        .replace('\u{A789}', " "); // modifier letter colon ꞉
+
+    let noise = [
+        "nsp", "xci", "nsz", "xcz", "eur", "usa", "jpn", "jap", "fr", "en", "clc", "v0", "upd",
+        "update", "dlc", "app", "base",
+    ];
+
+    replaced
+        .to_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
+        .filter(|tok| !noise.contains(tok))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Compute the Switch base game TitleID from any Switch TitleID (Base, Update, or DLC).
+/// On Nintendo Switch, Base ends with `000` (even 13th hex digit), Update ends with `800` (same 13th hex digit),
+/// and DLCs increment the 13th hex digit by +1 (odd) with suffix `001`..`FFF`.
+fn switch_base_title_id(tid: &str) -> String {
+    let bytes = tid.as_bytes();
+    if bytes.len() == 16 {
+        if let Some(d12) = (bytes[12] as char).to_digit(16) {
+            let base_nibble = d12 & 0xE; // clear LSB: 7->6, 5->4, 1->0, etc.
+            return format!("{}{:X}000", &tid[0..12], base_nibble);
+        }
+    }
+    format!("{}000", &tid[0..13.min(tid.len())])
 }
 
 /// Classify a ROM file into Base Game, Update, or DLC, extracting TitleID & version when present.
@@ -135,17 +174,16 @@ pub fn classify_rom_content(system_id: &str, filename: &str) -> ContentClassific
     if let Some(ref id) = tid {
         if id.starts_with("0100") && id.len() == 16 {
             let suffix = &id[13..16];
-            if suffix == "000" {
+            let d12 = (id.as_bytes()[12] as char).to_digit(16).unwrap_or(0);
+            if suffix == "000" && (d12 & 1) == 0 {
                 kind = ContentKind::Base;
                 base_title_id = Some(id.clone());
-            } else if suffix == "800" {
+            } else if suffix == "800" && (d12 & 1) == 0 {
                 kind = ContentKind::Update;
-                base_title_id = Some(format!("{}000", &id[0..13]));
+                base_title_id = Some(switch_base_title_id(id));
             } else {
                 kind = ContentKind::Dlc;
-                // Base title ID shares the first 12-13 hex digits; use 13-char prefix + 000
-                // (we also match by 12-char prefix in DB lookup to cover DLCs > 0x7FF)
-                base_title_id = Some(format!("{}000", &id[0..13]));
+                base_title_id = Some(switch_base_title_id(id));
             }
         } else if id.starts_with("0005000E") || id.starts_with("0004000E") {
             // Wii U (0005000E) or 3DS (0004000E) Update
@@ -164,6 +202,7 @@ pub fn classify_rom_content(system_id: &str, filename: &str) -> ContentClassific
     // 2. Filename tag heuristics (works for Switch without TitleID, PS3, PS Vita, Wii U, 3DS, Xbox 360, PSP...)
     if kind == ContentKind::Base {
         let has_dlc_tag = lower.contains("[dlc]")
+            || lower.contains("[dlc ")
             || lower.contains("(dlc)")
             || lower.contains(" dlc ")
             || lower.contains("_dlc_")
@@ -180,6 +219,8 @@ pub fn classify_rom_content(system_id: &str, filename: &str) -> ContentClassific
         let has_update_tag = lower.contains("[upd]")
             || lower.contains("[update]")
             || lower.contains("(update)")
+            || lower.contains(" upd ")
+            || lower.contains("_upd_")
             || lower.contains(" update ")
             || lower.contains("_update_")
             || lower.contains("title update")

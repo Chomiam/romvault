@@ -864,6 +864,13 @@ async fn finalize_import_job(
                 classification.base_title_id.as_deref(),
                 &title,
             ) {
+                // Backfill parent game's title_id if it didn't have one yet (so subsequent DLCs match by TitleID!)
+                if let Some(ref btid) = classification.base_title_id {
+                    let _ = conn.execute(
+                        "UPDATE games SET title_id = COALESCE(title_id, ?1) WHERE id = ?2",
+                        params![btid, pid],
+                    );
+                }
                 (pid, ptitle, false)
             } else {
                 // Base game not imported yet: create parent game entry so the extra is immediately browsable,

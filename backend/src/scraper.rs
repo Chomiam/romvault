@@ -708,13 +708,33 @@ async fn fetch_wikipedia_info(
     }
 
     let search_json: Value = search_resp.json().await.ok()?;
-    let page_title = search_json
+    let results = search_json
         .get("query")
         .and_then(|q| q.get("search"))
-        .and_then(|s| s.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|item| item.get("title"))
-        .and_then(|t| t.as_str())?
+        .and_then(|s| s.as_array())?;
+
+    // Guard against unrelated Wikipedia matches (e.g. Tetris for Pokémon Legends Z-A):
+    // Require at least half of the meaningful words from `title` to appear in the Wikipedia page title.
+    let norm_words: Vec<String> = crate::content_kind::normalize_for_matching(title)
+        .split_whitespace()
+        .filter(|w| w.len() >= 3)
+        .map(|s| s.to_string())
+        .collect();
+
+    let page_title = results
+        .iter()
+        .filter_map(|item| item.get("title").and_then(|t| t.as_str()))
+        .find(|cand| {
+            if norm_words.is_empty() {
+                return true;
+            }
+            let cand_norm = crate::content_kind::normalize_for_matching(cand);
+            let hits = norm_words
+                .iter()
+                .filter(|w| cand_norm.contains(w.as_str()))
+                .count();
+            hits * 2 >= norm_words.len()
+        })?
         .to_string();
 
     let detail_resp = http

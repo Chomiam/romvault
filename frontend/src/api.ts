@@ -112,6 +112,45 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
+  uploadGameMedia: (id: number, kind: 'box' | 'ss' | 'fanart', file: File) => {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    return apiFetch<{ ok: boolean; url: string }>(`/api/games/${id}/media/${kind}`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+  setGameMediaFromUrl: (id: number, kind: 'box' | 'ss' | 'fanart', url: string) =>
+    apiFetch<{ ok: boolean; url: string }>(`/api/games/${id}/media/${kind}/url`, {
+      method: 'PUT',
+      body: JSON.stringify({ url }),
+    }),
+  deleteGameMedia: (id: number, kind: 'box' | 'ss' | 'fanart') =>
+    apiFetch<{ ok: boolean }>(`/api/games/${id}/media/${kind}`, {
+      method: 'DELETE',
+    }),
+  convertGameToExtra: (
+    sourceGameId: number,
+    targetGameId: number,
+    kind: 'update' | 'dlc',
+    label?: string
+  ) =>
+    apiFetch<{ ok: boolean; target_game_id: number }>(
+      `/api/games/${sourceGameId}/convert-to-extra`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          target_game_id: targetGameId,
+          kind,
+          label: label || null,
+        }),
+      }
+    ),
+  reassignExtra: (extraId: number, targetGameId: number) =>
+    apiFetch<{ ok: boolean }>(`/api/extras/${extraId}/reassign`, {
+      method: 'PUT',
+      body: JSON.stringify({ target_game_id: targetGameId }),
+    }),
   deleteGame: (id: number, deleteFile: boolean) =>
     apiFetch<{ ok: boolean }>(`/api/games/${id}?delete_file=${deleteFile}`, {
       method: 'DELETE',
