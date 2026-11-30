@@ -107,8 +107,30 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
             payload_json TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS game_extras (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            version TEXT,
+            title_id TEXT,
+            filename TEXT NOT NULL,
+            file_path TEXT NOT NULL UNIQUE,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            crc32 TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_game_extras_game ON game_extras(game_id);
         ",
     )?;
+
+    // Idempotent column migrations for existing DBs
+    let _ = conn.execute("ALTER TABLE games ADD COLUMN title_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN content_kind TEXT DEFAULT 'base'", []);
+    let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN title_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN version TEXT", []);
 
     // Seed default settings if absent
     let defaults = [

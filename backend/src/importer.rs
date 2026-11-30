@@ -15,6 +15,7 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
+use crate::content_kind::{classify_rom_content, find_matching_base_game, ContentKind};
 use crate::db::DbPool;
 use crate::models::{DetectionCandidate, ImportJob};
 use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
@@ -46,7 +47,8 @@ fn load_job(pool: &DbPool, job_id: &str) -> Option<ImportJob> {
     conn.query_row(
         "SELECT id, original_filename, staged_path, file_size, status, progress, stage_detail,
                 crc32, md5, sha1, detected_system, detection_method, candidates_json,
-                detected_title, game_id, error, created_at, updated_at
+                detected_title, COALESCE(content_kind, 'base'), title_id, version,
+                game_id, error, created_at, updated_at
          FROM import_jobs WHERE id = ?1",
         params![job_id],
         |r| {
@@ -68,10 +70,13 @@ fn load_job(pool: &DbPool, job_id: &str) -> Option<ImportJob> {
                 detection_method: r.get(11)?,
                 candidates,
                 detected_title: r.get(13)?,
-                game_id: r.get(14)?,
-                error: r.get(15)?,
-                created_at: r.get(16)?,
-                updated_at: r.get(17)?,
+                content_kind: r.get(14)?,
+                title_id: r.get(15)?,
+                version: r.get(16)?,
+                game_id: r.get(17)?,
+                error: r.get(18)?,
+                created_at: r.get(19)?,
+                updated_at: r.get(20)?,
             })
         },
     )
@@ -96,7 +101,8 @@ pub async fn list_import_jobs(
     let mut stmt = match conn.prepare(
         "SELECT id, original_filename, staged_path, file_size, status, progress, stage_detail,
                 crc32, md5, sha1, detected_system, detection_method, candidates_json,
-                detected_title, game_id, error, created_at, updated_at
+                detected_title, COALESCE(content_kind, 'base'), title_id, version,
+                game_id, error, created_at, updated_at
          FROM import_jobs ORDER BY created_at DESC LIMIT 100",
     ) {
         Ok(s) => s,
@@ -129,10 +135,13 @@ pub async fn list_import_jobs(
                 detection_method: r.get(11)?,
                 candidates,
                 detected_title: r.get(13)?,
-                game_id: r.get(14)?,
-                error: r.get(15)?,
-                created_at: r.get(16)?,
-                updated_at: r.get(17)?,
+                content_kind: r.get(14)?,
+                title_id: r.get(15)?,
+                version: r.get(16)?,
+                game_id: r.get(17)?,
+                error: r.get(18)?,
+                created_at: r.get(19)?,
+                updated_at: r.get(20)?,
             })
         })
         .map(|iter| iter.filter_map(|x| x.ok()).collect())
@@ -210,7 +219,11 @@ pub async fn upload_roms(
 
         let now = Utc::now().to_rfc3339();
         let staged_str = staged_path.to_string_lossy().to_string();
-        let clean_title = clean_title_from_filename(&safe_filename);
+        let initial_class = classify_rom_content(
+            forced_system.as_deref().unwrap_or(""),
+            &safe_filename,
+        );
+        let clean_title = initial_class.clean_base_title.clone();
 
         {
             let conn = match state.db.get() {
@@ -226,8 +239,9 @@ pub async fn upload_roms(
             let _ = conn.execute(
                 "INSERT INTO import_jobs (
                     id, original_filename, staged_path, file_size, status, progress,
-                    stage_detail, detected_system, detected_title, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, 'queued', 10, 'Fichier reçu, analyse en attente...', ?5, ?6, ?7, ?8)",
+                    stage_detail, detected_system, detected_title, content_kind, title_id, version,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, 'queued', 10, 'Fichier reçu, analyse en attente...', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     job_id,
                     safe_filename,
@@ -235,6 +249,9 @@ pub async fn upload_roms(
                     total_bytes,
                     forced_system,
                     clean_title,
+                    initial_class.kind.as_str(),
+                    initial_class.title_id,
+                    initial_class.version,
                     now,
                     now
                 ],
@@ -245,11 +262,15 @@ pub async fn upload_roms(
             created_jobs.push(job);
         }
 
-        // Spawn async import pipeline
+        // Spawn async import pipeline (slightly delay Updates/DLCs so Base games in the same batch finish first!)
         let state_clone = Arc::clone(&state);
         let jid = job_id.clone();
         let forced = forced_system.clone();
+        let is_extra = initial_class.kind != ContentKind::Base;
         tokio::spawn(async move {
+            if is_extra {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            }
             process_import_job(state_clone, jid, forced, None).await;
         });
     }
@@ -556,16 +577,42 @@ async fn finalize_import_job(
         }
     };
 
-    // Step 3: Move file to ES-DE folder
+    // Classify Base Game vs Update vs DLC with exact detected system_id
+    let classification = classify_rom_content(&system_id, &job.original_filename);
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE import_jobs SET content_kind = ?1, title_id = ?2, version = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                classification.kind.as_str(),
+                classification.title_id,
+                classification.version,
+                Utc::now().to_rfc3339(),
+                job_id
+            ],
+        );
+    }
+
+    // Step 3: Move file to ES-DE folder (Base in /<system>/, Updates in /<system>/_updates/, DLCs in /<system>/_dlc/)
+    let dest_dir = match classification.kind {
+        ContentKind::Base => PathBuf::from(&settings.roms_dir).join(&system_id),
+        ContentKind::Update => PathBuf::from(&settings.roms_dir).join(&system_id).join("_updates"),
+        ContentKind::Dlc => PathBuf::from(&settings.roms_dir).join(&system_id).join("_dlc"),
+    };
+
+    let dest_display = match classification.kind {
+        ContentKind::Base => format!("{}/{}/", settings.roms_dir, system_id),
+        ContentKind::Update => format!("{}/{}/_updates/", settings.roms_dir, system_id),
+        ContentKind::Dlc => format!("{}/{}/_dlc/", settings.roms_dir, system_id),
+    };
+
     update_job_stage(
         &state.db,
         &job_id,
         "moving",
         60,
-        &format!("Déplacement vers {}/{}/...", settings.roms_dir, system_id),
+        &format!("Déplacement vers {}...", dest_display),
     );
 
-    let dest_dir = PathBuf::from(&settings.roms_dir).join(&system_id);
     if let Err(e) = fs::create_dir_all(&dest_dir) {
         if let Ok(conn) = state.db.get() {
             let _ = conn.execute(
@@ -603,20 +650,137 @@ async fn finalize_import_job(
         }
     }
 
-    // Insert or update game in SQLite
     let dest_str = dest_path.to_string_lossy().to_string();
     let title = custom_title
         .filter(|t| !t.trim().is_empty())
-        .or(job.detected_title.clone())
+        .or_else(|| {
+            if classification.kind == ContentKind::Base {
+                job.detected_title.clone()
+            } else {
+                Some(classification.clean_base_title.clone())
+            }
+        })
         .unwrap_or_else(|| clean_title_from_filename(&job.original_filename));
 
     let now = Utc::now().to_rfc3339();
+
+    // Branch A: Update or DLC -> attach to matching base game (or create base game shell)
+    if classification.kind != ContentKind::Base {
+        let (parent_game_id, parent_title, created_shell): (i64, String, bool) = {
+            let conn = match state.db.get() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+
+            if let Some((pid, ptitle)) = find_matching_base_game(
+                &conn,
+                &system_id,
+                classification.base_title_id.as_deref(),
+                &title,
+            ) {
+                (pid, ptitle, false)
+            } else {
+                // Base game not imported yet: create parent game entry so the extra is immediately browsable,
+                // and will seamlessly upgrade when the base ROM is imported later.
+                let placeholder_path = format!("pending://{}/{}", system_id, Uuid::new_v4());
+                if let Err(e) = conn.execute(
+                    "INSERT INTO games (
+                        system_id, filename, file_path, file_size, title, title_id, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
+                    params![
+                        system_id,
+                        format!("{} (Jeu de base non importé)", title),
+                        placeholder_path,
+                        title,
+                        classification.base_title_id,
+                        now,
+                        now
+                    ],
+                ) {
+                    let _ = conn.execute(
+                        "UPDATE import_jobs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![format!("Erreur base de données : {}", e), now, job_id],
+                    );
+                    return;
+                }
+                (conn.last_insert_rowid(), title.clone(), true)
+            }
+        };
+
+        // Insert or update game_extras record
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "INSERT INTO game_extras (
+                    game_id, kind, title, version, title_id, filename, file_path, file_size, crc32, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    game_id = excluded.game_id,
+                    kind = excluded.kind,
+                    title = excluded.title,
+                    version = excluded.version,
+                    title_id = excluded.title_id,
+                    file_size = excluded.file_size,
+                    crc32 = excluded.crc32",
+                params![
+                    parent_game_id,
+                    classification.kind.as_str(),
+                    classification.extra_label,
+                    classification.version,
+                    classification.title_id,
+                    job.original_filename,
+                    dest_str,
+                    job.file_size,
+                    job.crc32,
+                    now
+                ],
+            );
+            let _ = conn.execute(
+                "UPDATE import_jobs SET game_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![parent_game_id, now, job_id],
+            );
+        }
+
+        if created_shell && settings.auto_scrape_on_import {
+            update_job_stage(
+                &state.db,
+                &job_id,
+                "scraping",
+                82,
+                "Récupération de la fiche du jeu parent...",
+            );
+            let _ = scrape_game_and_save(
+                &state.http,
+                &state.db,
+                &state.config.jwt_secret,
+                &state.config.media_dir(),
+                parent_game_id,
+                Some(&parent_title),
+            )
+            .await;
+        }
+
+        let kind_fr = if classification.kind == ContentKind::Update {
+            "Mise à jour"
+        } else {
+            "DLC"
+        };
+        update_job_stage(
+            &state.db,
+            &job_id,
+            "completed",
+            100,
+            &format!("{} rattaché au jeu « {} »", kind_fr, parent_title),
+        );
+        return;
+    }
+
+    // Branch B: Base Game -> insert, update existing path, or upgrade a pending shell created by an earlier Update/DLC!
     let game_id: i64 = {
         let conn = match state.db.get() {
             Ok(c) => c,
             Err(_) => return,
         };
-        let existing: Option<i64> = conn
+        let existing_by_path: Option<i64> = conn
             .query_row(
                 "SELECT id FROM games WHERE file_path = ?1",
                 params![dest_str],
@@ -624,18 +788,30 @@ async fn finalize_import_job(
             )
             .ok();
 
-        if let Some(id) = existing {
-            let _ = conn.execute(
-                "UPDATE games SET system_id = ?1, file_size = ?2, crc32 = ?3, md5 = ?4, sha1 = ?5, title = ?6, updated_at = ?7 WHERE id = ?8",
-                params![system_id, job.file_size, job.crc32, job.md5, job.sha1, title, now, id],
-            );
-            id
+        let existing_shell: Option<i64> = if existing_by_path.is_none() {
+            find_matching_base_game(
+                &conn,
+                &system_id,
+                classification.base_title_id.as_deref(),
+                &title,
+            )
+            .and_then(|(gid, _)| {
+                let fp: String = conn
+                    .query_row("SELECT file_path FROM games WHERE id = ?1", params![gid], |r| r.get(0))
+                    .ok()?;
+                if fp.starts_with("pending://") {
+                    Some(gid)
+                } else {
+                    None
+                }
+            })
         } else {
-            if let Err(e) = conn.execute(
-                "INSERT INTO games (
-                    system_id, filename, file_path, file_size,
-                    crc32, md5, sha1, title, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            None
+        };
+
+        if let Some(id) = existing_by_path.or(existing_shell) {
+            let _ = conn.execute(
+                "UPDATE games SET system_id = ?1, filename = ?2, file_path = ?3, file_size = ?4, crc32 = ?5, md5 = ?6, sha1 = ?7, title = ?8, title_id = COALESCE(?9, title_id), updated_at = ?10 WHERE id = ?11",
                 params![
                     system_id,
                     job.original_filename,
@@ -645,6 +821,28 @@ async fn finalize_import_job(
                     job.md5,
                     job.sha1,
                     title,
+                    classification.base_title_id,
+                    now,
+                    id
+                ],
+            );
+            id
+        } else {
+            if let Err(e) = conn.execute(
+                "INSERT INTO games (
+                    system_id, filename, file_path, file_size,
+                    crc32, md5, sha1, title, title_id, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    system_id,
+                    job.original_filename,
+                    dest_str,
+                    job.file_size,
+                    job.crc32,
+                    job.md5,
+                    job.sha1,
+                    title,
+                    classification.base_title_id,
                     now,
                     now
                 ],

@@ -62,8 +62,26 @@ pub struct Game {
     pub ra_achievements_count: i64,
     pub ra_points: i64,
     pub ra_checked: bool,
+    pub title_id: Option<String>,
+    pub updates_count: i64,
+    pub dlcs_count: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameExtra {
+    pub id: i64,
+    pub game_id: i64,
+    pub kind: String, // "update" or "dlc"
+    pub title: String,
+    pub version: Option<String>,
+    pub title_id: Option<String>,
+    pub filename: String,
+    pub file_path: String,
+    pub file_size: i64,
+    pub crc32: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +101,7 @@ pub struct GameDetailResponse {
     pub game: Game,
     pub console: Option<ConsoleSummary>,
     pub achievements: Vec<RaAchievement>,
+    pub extras: Vec<GameExtra>,
     pub ra_configured: bool,
 }
 
@@ -110,6 +129,9 @@ pub struct ImportJob {
     pub detection_method: Option<String>,
     pub candidates: Vec<DetectionCandidate>,
     pub detected_title: Option<String>,
+    pub content_kind: String, // "base", "update", "dlc"
+    pub title_id: Option<String>,
+    pub version: Option<String>,
     pub game_id: Option<i64>,
     pub error: Option<String>,
     pub created_at: String,

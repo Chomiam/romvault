@@ -77,15 +77,33 @@ export const GameCard: React.FC<Props> = ({ game, consoleInfo, onSelect }) => {
           </div>
         )}
 
+        {/* Updates & DLC Badges */}
+        {(game.updates_count > 0 || game.dlcs_count > 0) && (
+          <div className="absolute bottom-2.5 left-2.5 z-10 flex items-center gap-1.5">
+            {game.updates_count > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/90 text-slate-950 text-[10px] font-bold uppercase shadow">
+                {game.updates_count > 1 ? `${game.updates_count} UPD` : 'UPD'}
+              </span>
+            )}
+            {game.dlcs_count > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/90 text-white text-[10px] font-bold uppercase shadow">
+                {game.dlcs_count} DLC
+              </span>
+            )}
+          </div>
+        )}
+
         {/* Quick download floating button */}
-        <a
-          href={`/api/games/${game.id}/download`}
-          onClick={(e) => e.stopPropagation()}
-          title="Télécharger la ROM"
-          className="absolute bottom-2.5 right-2.5 z-10 w-8 h-8 rounded-lg bg-slate-950/80 border border-white/15 hover:bg-violet-600 hover:border-violet-400 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all backdrop-blur-md"
-        >
-          <Download className="w-4 h-4" />
-        </a>
+        {!game.file_path.startsWith('pending://') && (
+          <a
+            href={`/api/games/${game.id}/download`}
+            onClick={(e) => e.stopPropagation()}
+            title="Télécharger la ROM"
+            className="absolute bottom-2.5 right-2.5 z-10 w-8 h-8 rounded-lg bg-slate-950/80 border border-white/15 hover:bg-violet-600 hover:border-violet-400 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all backdrop-blur-md"
+          >
+            <Download className="w-4 h-4" />
+          </a>
+        )}
       </div>
 
       {/* Info Footer */}

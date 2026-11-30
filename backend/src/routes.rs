@@ -16,7 +16,8 @@ use tokio_util::io::ReaderStream;
 use crate::auth::{AdminUser, AuthUser};
 use crate::db::{get_safe_settings, get_settings, save_screenscraper_creds, save_settings};
 use crate::models::{
-    ConsoleSummary, DashboardStats, Game, GameDetailResponse, RaAchievement, UpdateSettingsRequest,
+    ConsoleSummary, DashboardStats, Game, GameDetailResponse, GameExtra, RaAchievement,
+    UpdateSettingsRequest,
 };
 use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
 use crate::scanner::{check_fs_status, init_esde_directories, scan_library};
@@ -53,15 +54,21 @@ fn row_to_game(r: &rusqlite::Row) -> rusqlite::Result<Game> {
         ra_achievements_count: r.get(24)?,
         ra_points: r.get(25)?,
         ra_checked: r.get::<_, i64>(26)? != 0,
-        created_at: r.get(27)?,
-        updated_at: r.get(28)?,
+        title_id: r.get(27)?,
+        updates_count: r.get(28)?,
+        dlcs_count: r.get(29)?,
+        created_at: r.get(30)?,
+        updated_at: r.get(31)?,
     })
 }
 
 const GAME_SELECT_COLS: &str = "id, system_id, filename, file_path, file_size, crc32, md5, sha1,
     title, description, release_date, developer, publisher, genre, players, rating, region,
     box_art_url, screenshot_url, fanart_url, wheel_url, screenscraper_id, scraped,
-    ra_game_id, ra_achievements_count, ra_points, ra_checked, created_at, updated_at";
+    ra_game_id, ra_achievements_count, ra_points, ra_checked, title_id,
+    (SELECT COUNT(*) FROM game_extras ge WHERE ge.game_id = games.id AND ge.kind = 'update') AS updates_count,
+    (SELECT COUNT(*) FROM game_extras ge WHERE ge.game_id = games.id AND ge.kind = 'dlc') AS dlcs_count,
+    created_at, updated_at";
 
 fn build_consoles_summary(state: &AppState) -> Vec<ConsoleSummary> {
     let settings = get_settings(&state.db, &state.config.jwt_secret).ok();
@@ -266,6 +273,36 @@ pub async fn get_game_detail(
         })
         .unwrap_or_default();
 
+    let mut extra_stmt = conn
+        .prepare(
+            "SELECT id, game_id, kind, title, version, title_id, filename, file_path, file_size, crc32, created_at
+             FROM game_extras WHERE game_id = ?1 ORDER BY kind DESC, version DESC, title COLLATE NOCASE ASC",
+        )
+        .ok();
+
+    let extras: Vec<GameExtra> = extra_stmt
+        .as_mut()
+        .and_then(|s| {
+            s.query_map(params![game_id], |r| {
+                Ok(GameExtra {
+                    id: r.get(0)?,
+                    game_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    title: r.get(3)?,
+                    version: r.get(4)?,
+                    title_id: r.get(5)?,
+                    filename: r.get(6)?,
+                    file_path: r.get(7)?,
+                    file_size: r.get(8)?,
+                    crc32: r.get(9)?,
+                    created_at: r.get(10)?,
+                })
+            })
+            .ok()
+            .map(|iter| iter.filter_map(|x| x.ok()).collect())
+        })
+        .unwrap_or_default();
+
     let consoles = build_consoles_summary(&state);
     let console = consoles.into_iter().find(|c| c.id == game.system_id);
     let ra_configured = get_settings(&state.db, &state.config.jwt_secret)
@@ -276,6 +313,7 @@ pub async fn get_game_detail(
         game,
         console,
         achievements,
+        extras,
         ra_configured,
     })
     .into_response()
@@ -502,6 +540,14 @@ pub async fn delete_game(
                     .into_response();
             }
         }
+        // Also delete any attached Update / DLC files on disk
+        if let Ok(mut stmt) = conn.prepare("SELECT file_path FROM game_extras WHERE game_id = ?1") {
+            if let Ok(rows) = stmt.query_map(params![game_id], |r| r.get::<_, String>(0)) {
+                for ep in rows.flatten() {
+                    let _ = std::fs::remove_file(ep);
+                }
+            }
+        }
     }
 
     // Clean up local cached media files
@@ -513,6 +559,108 @@ pub async fn delete_game(
     }
 
     let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![game_id]);
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+pub async fn download_extra(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    AxumPath(extra_id): AxumPath<i64>,
+) -> impl IntoResponse {
+    let row: Option<(String, String)> = {
+        let conn = match state.db.get() {
+            Ok(c) => c,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        conn.query_row(
+            "SELECT filename, file_path FROM game_extras WHERE id = ?1",
+            params![extra_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
+    };
+
+    let Some((filename, file_path)) = row else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Contenu introuvable" })),
+        )
+            .into_response();
+    };
+
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Fichier introuvable sur le disque" })),
+            )
+                .into_response()
+        }
+    };
+
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let stream = ReaderStream::new(file);
+    let body = Body::from_stream(stream);
+
+    let safe_name = filename.replace('"', "_");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", safe_name)) {
+        headers.insert(header::CONTENT_DISPOSITION, cd);
+    }
+    if size > 0 {
+        if let Ok(cl) = HeaderValue::from_str(&size.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, cl);
+        }
+    }
+
+    (StatusCode::OK, headers, body).into_response()
+}
+
+pub async fn delete_extra(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+    AxumPath(extra_id): AxumPath<i64>,
+) -> impl IntoResponse {
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let fp: Option<String> = conn
+        .query_row(
+            "SELECT file_path FROM game_extras WHERE id = ?1",
+            params![extra_id],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(path) = fp {
+        let p = Path::new(&path);
+        if p.exists() {
+            if let Err(e) = std::fs::remove_file(p) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Impossible de supprimer le fichier sur le disque : {}", e)
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let _ = conn.execute("DELETE FROM game_extras WHERE id = ?1", params![extra_id]);
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 

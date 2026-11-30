@@ -10,9 +10,10 @@ use std::io::Read;
 use std::path::Path;
 use walkdir::WalkDir;
 
+use crate::content_kind::{classify_rom_content, find_matching_base_game, ContentKind};
 use crate::db::DbPool;
 use crate::models::{FsStatus, ScanResult};
-use crate::systems::{clean_title_from_filename, is_valid_rom_for_system, ESDE_SYSTEMS};
+use crate::systems::{is_valid_rom_for_system, ESDE_SYSTEMS};
 
 #[derive(Debug, Clone)]
 pub struct FileHashes {
@@ -171,6 +172,7 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
     let mut added_games = 0usize;
     let mut updated_games = 0usize;
     let mut found_paths: HashSet<String> = HashSet::new();
+    let mut found_extra_paths: HashSet<String> = HashSet::new();
 
     for sys in ESDE_SYSTEMS {
         let sys_dir = root.join(sys.id);
@@ -179,26 +181,46 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
         }
         scanned_systems += 1;
 
+        let mut base_entries = Vec::new();
+        let mut extra_entries = Vec::new();
+
         for entry in WalkDir::new(&sys_dir)
-            .max_depth(2)
+            .max_depth(3)
             .into_iter()
             .filter_map(|e| e.ok())
         {
             if !entry.file_type().is_file() {
                 continue;
             }
-            let path = entry.path();
-            let Some(filename) = path.file_name().and_then(|s| s.to_str()) else {
+            let path = entry.path().to_path_buf();
+            let Some(filename) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
                 continue;
             };
-            if !is_valid_rom_for_system(sys, filename) {
+            if !is_valid_rom_for_system(sys, &filename) {
                 continue;
             }
+            let file_size = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
+            let mut class = classify_rom_content(sys.id, &filename);
+            // Also respect explicit _updates / _dlc subdirectories
+            if let Some(parent_name) = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
+                if parent_name.eq_ignore_ascii_case("_updates") && class.kind == ContentKind::Base {
+                    class.kind = ContentKind::Update;
+                } else if parent_name.eq_ignore_ascii_case("_dlc") && class.kind == ContentKind::Base {
+                    class.kind = ContentKind::Dlc;
+                }
+            }
 
+            if class.kind == ContentKind::Base {
+                base_entries.push((path, filename, file_size, class));
+            } else {
+                extra_entries.push((path, filename, file_size, class));
+            }
+        }
+
+        // 1. Index Base Games first
+        for (path, filename, file_size, class) in base_entries {
             let file_path_str = path.to_string_lossy().to_string();
             found_paths.insert(file_path_str.clone());
-
-            let file_size = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
 
             let conn = pool.get()?;
             let existing: Option<(i64, i64)> = conn
@@ -211,15 +233,16 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
 
             if let Some((game_id, old_size)) = existing {
                 if old_size != file_size {
-                    let hashes = compute_file_hashes(path).ok();
+                    let hashes = compute_file_hashes(&path).ok();
                     let now = Utc::now().to_rfc3339();
                     conn.execute(
-                        "UPDATE games SET file_size = ?1, crc32 = COALESCE(?2, crc32), md5 = COALESCE(?3, md5), sha1 = COALESCE(?4, sha1), updated_at = ?5 WHERE id = ?6",
+                        "UPDATE games SET file_size = ?1, crc32 = COALESCE(?2, crc32), md5 = COALESCE(?3, md5), sha1 = COALESCE(?4, sha1), title_id = COALESCE(?5, title_id), updated_at = ?6 WHERE id = ?7",
                         params![
                             file_size,
                             hashes.as_ref().map(|h| h.crc32.clone()),
                             hashes.as_ref().and_then(|h| if h.md5.is_empty() { None } else { Some(h.md5.clone()) }),
                             hashes.as_ref().and_then(|h| if h.sha1.is_empty() { None } else { Some(h.sha1.clone()) }),
+                            class.base_title_id,
                             now,
                             game_id
                         ],
@@ -227,14 +250,13 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                     updated_games += 1;
                 }
             } else {
-                let hashes = compute_file_hashes(path).ok();
-                let title = clean_title_from_filename(filename);
+                let hashes = compute_file_hashes(&path).ok();
                 let now = Utc::now().to_rfc3339();
                 conn.execute(
                     "INSERT INTO games (
                         system_id, filename, file_path, file_size,
-                        crc32, md5, sha1, title, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        crc32, md5, sha1, title, title_id, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         sys.id,
                         filename,
@@ -243,7 +265,8 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                         hashes.as_ref().map(|h| h.crc32.clone()),
                         hashes.as_ref().and_then(|h| if h.md5.is_empty() { None } else { Some(h.md5.clone()) }),
                         hashes.as_ref().and_then(|h| if h.sha1.is_empty() { None } else { Some(h.sha1.clone()) }),
-                        title,
+                        class.clean_base_title,
+                        class.base_title_id,
                         now,
                         now
                     ],
@@ -251,10 +274,81 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                 added_games += 1;
             }
         }
+
+        // 2. Index Updates & DLCs and attach them to their base game
+        for (path, filename, file_size, class) in extra_entries {
+            let file_path_str = path.to_string_lossy().to_string();
+            found_extra_paths.insert(file_path_str.clone());
+
+            let conn = pool.get()?;
+            let parent_id: i64 = if let Some((pid, _)) = find_matching_base_game(
+                &conn,
+                sys.id,
+                class.base_title_id.as_deref(),
+                &class.clean_base_title,
+            ) {
+                pid
+            } else {
+                let now = Utc::now().to_rfc3339();
+                let placeholder = format!("pending://{}/{}", sys.id, uuid::Uuid::new_v4());
+                conn.execute(
+                    "INSERT INTO games (
+                        system_id, filename, file_path, file_size, title, title_id, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
+                    params![
+                        sys.id,
+                        format!("{} (Jeu de base non importé)", class.clean_base_title),
+                        placeholder,
+                        class.clean_base_title,
+                        class.base_title_id,
+                        now,
+                        now
+                    ],
+                )?;
+                added_games += 1;
+                conn.last_insert_rowid()
+            };
+
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO game_extras (
+                    game_id, kind, title, version, title_id, filename, file_path, file_size, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    game_id = excluded.game_id,
+                    kind = excluded.kind,
+                    title = excluded.title,
+                    version = excluded.version,
+                    title_id = excluded.title_id,
+                    file_size = excluded.file_size",
+                params![
+                    parent_id,
+                    class.kind.as_str(),
+                    class.extra_label,
+                    class.version,
+                    class.title_id,
+                    filename,
+                    file_path_str,
+                    file_size,
+                    now
+                ],
+            )?;
+        }
     }
 
-    // Remove DB entries whose files no longer exist on disk under roms_dir
+    // Remove DB entries whose files no longer exist on disk under roms_dir (keep pending:// shells that still have extras)
     let conn = pool.get()?;
+    let mut extra_stmt = conn.prepare("SELECT id, file_path FROM game_extras")?;
+    let all_extras: Vec<(i64, String)> = extra_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|x| x.ok())
+        .collect();
+    for (eid, efp) in all_extras {
+        if !found_extra_paths.contains(&efp) && !Path::new(&efp).exists() {
+            let _ = conn.execute("DELETE FROM game_extras WHERE id = ?1", params![eid]);
+        }
+    }
+
     let mut stmt = conn.prepare("SELECT id, file_path FROM games")?;
     let all_rows: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -263,6 +357,16 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
 
     let mut removed_games = 0usize;
     for (id, fp) in all_rows {
+        if fp.starts_with("pending://") {
+            let extras_left: i64 = conn
+                .query_row("SELECT COUNT(*) FROM game_extras WHERE game_id = ?1", params![id], |r| r.get(0))
+                .unwrap_or(0);
+            if extras_left == 0 {
+                let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![id]);
+                removed_games += 1;
+            }
+            continue;
+        }
         if !found_paths.contains(&fp) && !Path::new(&fp).exists() {
             let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![id]);
             removed_games += 1;

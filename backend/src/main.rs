@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod content_kind;
 mod crypto;
 mod db;
 mod importer;
@@ -82,6 +83,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/games/{id}/download", get(routes::download_game))
         .route("/games/{id}/scrape", post(routes::scrape_game))
         .route("/games/{id}/check-ra", post(routes::check_game_ra))
+        .route("/extras/{id}/download", get(routes::download_extra))
+        .route("/extras/{id}", delete(routes::delete_extra))
         // Importer (allow up to 16 GB ROM uploads)
         .route(
             "/import/upload",

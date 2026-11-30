@@ -317,6 +317,24 @@ export const ImportView: React.FC<Props> = ({
                         </span>
                       )}
 
+                      {job.content_kind === 'update' && (
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-bold uppercase bg-cyan-500/20 border border-cyan-500/40 text-cyan-300">
+                          Mise à jour {job.version ? `(${job.version})` : ''}
+                        </span>
+                      )}
+
+                      {job.content_kind === 'dlc' && (
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-bold uppercase bg-fuchsia-500/20 border border-fuchsia-500/40 text-fuchsia-300">
+                          DLC
+                        </span>
+                      )}
+
+                      {job.title_id && (
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-900 border border-white/10 text-slate-400">
+                          {job.title_id}
+                        </span>
+                      )}
+
                       {job.detection_method && (
                         <span className="px-2 py-0.5 rounded-md text-[11px] bg-white/8 text-slate-300">
                           {job.detection_method}

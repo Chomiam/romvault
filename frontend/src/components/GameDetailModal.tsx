@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Calendar,
   Download,
   ExternalLink,
@@ -8,6 +9,7 @@ import {
   Gamepad2,
   HardDrive,
   Loader2,
+  Package,
   RefreshCw,
   Search,
   Star,
@@ -40,6 +42,7 @@ export const GameDetailModal: React.FC<Props> = ({
   const [showCustomScrape, setShowCustomScrape] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deletingExtraId, setDeletingExtraId] = useState<number | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -116,6 +119,21 @@ export const GameDetailModal: React.FC<Props> = ({
       setErrorMsg(e instanceof Error ? e.message : 'Erreur de suppression');
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleDeleteExtra = async (extraId: number, label: string) => {
+    if (!window.confirm(`Supprimer définitivement « ${label} » du disque ?`)) return;
+    setDeletingExtraId(extraId);
+    setErrorMsg(null);
+    try {
+      await api.deleteExtra(extraId);
+      await load();
+      onUpdated();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Erreur lors de la suppression');
+    } finally {
+      setDeletingExtraId(null);
     }
   };
 
@@ -211,13 +229,19 @@ export const GameDetailModal: React.FC<Props> = ({
             <div className="p-6 space-y-6">
               {/* Action Bar */}
               <div className="flex flex-wrap items-center gap-3">
-                <a
-                  href={`/api/games/${data.game.id}/download`}
-                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-sm shadow-lg shadow-violet-600/25 flex items-center gap-2 transition"
-                >
-                  <Download className="w-4 h-4" />
-                  Télécharger la ROM ({formatBytes(data.game.file_size)})
-                </a>
+                {!data.game.file_path.startsWith('pending://') ? (
+                  <a
+                    href={`/api/games/${data.game.id}/download`}
+                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-sm shadow-lg shadow-violet-600/25 flex items-center gap-2 transition"
+                  >
+                    <Download className="w-4 h-4" />
+                    Télécharger le jeu ({formatBytes(data.game.file_size)})
+                  </a>
+                ) : (
+                  <span className="px-4 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold">
+                    Jeu de base non encore importé (contenus additionnels disponibles ci-dessous)
+                  </span>
+                )}
 
                 <button
                   onClick={() => handleScrape()}
@@ -345,6 +369,111 @@ export const GameDetailModal: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Available Content: Updates & DLCs */}
+              {data.extras && data.extras.length > 0 && (
+                <div className="rounded-2xl bg-gradient-to-br from-cyan-500/8 via-slate-950/80 to-fuchsia-500/8 border border-white/12 p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center">
+                        <Package className="w-5 h-5 text-cyan-400" />
+                      </div>
+                      <div>
+                        <h3 className="font-bold text-white flex items-center gap-2">
+                          Contenu disponible
+                          <span className="px-2 py-0.5 rounded-full text-xs bg-white/10 text-slate-200 font-semibold">
+                            {data.extras.length} élément{data.extras.length > 1 ? 's' : ''}
+                          </span>
+                        </h3>
+                        <p className="text-xs text-slate-400">
+                          Mises à jour et DLC regroupés pour ce jeu.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {data.extras.map((ex) => {
+                      const isUpdate = ex.kind === 'update';
+                      return (
+                        <div
+                          key={ex.id}
+                          className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/75 border border-white/8 hover:border-white/15 transition"
+                        >
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <div
+                              className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                                isUpdate
+                                  ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                                  : 'bg-fuchsia-500/15 border-fuchsia-500/30 text-fuchsia-300'
+                              }`}
+                            >
+                              {isUpdate ? (
+                                <ArrowUpCircle className="w-4 h-4" />
+                              ) : (
+                                <Package className="w-4 h-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                    isUpdate
+                                      ? 'bg-cyan-500/20 text-cyan-300'
+                                      : 'bg-fuchsia-500/20 text-fuchsia-300'
+                                  }`}
+                                >
+                                  {isUpdate ? 'Update' : 'DLC'}
+                                </span>
+                                <span className="text-sm font-semibold text-white truncate">
+                                  {ex.title}
+                                </span>
+                                {ex.version && (
+                                  <span className="text-[11px] font-mono text-cyan-300">
+                                    {ex.version}
+                                  </span>
+                                )}
+                                {ex.title_id && (
+                                  <span className="text-[10px] font-mono text-slate-500">
+                                    [{ex.title_id}]
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+                                {ex.filename} • {formatBytes(ex.file_size)}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <a
+                              href={`/api/extras/${ex.id}/download`}
+                              className="px-3 py-1.5 rounded-lg bg-white/8 hover:bg-violet-600 text-slate-100 text-xs font-semibold flex items-center gap-1.5 transition"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Télécharger
+                            </a>
+                            {isAdmin && (
+                              <button
+                                onClick={() => handleDeleteExtra(ex.id, ex.title)}
+                                disabled={deletingExtraId === ex.id}
+                                className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/25 text-rose-300 transition cursor-pointer disabled:opacity-50"
+                                title="Supprimer du disque"
+                              >
+                                {deletingExtraId === ex.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* RetroAchievements Section */}
               <div className="rounded-2xl bg-gradient-to-br from-amber-500/8 via-slate-950/80 to-slate-950/80 border border-amber-500/20 p-5">

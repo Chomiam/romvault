@@ -56,8 +56,25 @@ export interface Game {
   ra_achievements_count: number;
   ra_points: number;
   ra_checked: boolean;
+  title_id: string | null;
+  updates_count: number;
+  dlcs_count: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface GameExtra {
+  id: number;
+  game_id: number;
+  kind: 'update' | 'dlc' | string;
+  title: string;
+  version: string | null;
+  title_id: string | null;
+  filename: string;
+  file_path: string;
+  file_size: number;
+  crc32: string | null;
+  created_at: string;
 }
 
 export interface RaAchievement {
@@ -75,6 +92,7 @@ export interface GameDetailResponse {
   game: Game;
   console: ConsoleSummary | null;
   achievements: RaAchievement[];
+  extras: GameExtra[];
   ra_configured: boolean;
 }
 
@@ -110,6 +128,9 @@ export interface ImportJob {
   detection_method: string | null;
   candidates: DetectionCandidate[];
   detected_title: string | null;
+  content_kind: 'base' | 'update' | 'dlc' | string;
+  title_id: string | null;
+  version: string | null;
   game_id: number | null;
   error: string | null;
   created_at: string;

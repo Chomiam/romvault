@@ -116,6 +116,10 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/games/${id}?delete_file=${deleteFile}`, {
       method: 'DELETE',
     }),
+  deleteExtra: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/api/extras/${id}`, {
+      method: 'DELETE',
+    }),
 
   // Importer
   listImportJobs: () => apiFetch<ImportJob[]>('/api/import/jobs'),
