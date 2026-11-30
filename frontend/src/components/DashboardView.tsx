@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../api';
 import type { ConsoleSummary, DashboardStats } from '../types';
+import { ConsoleArtwork } from './ConsoleArtwork';
 import { GameCard } from './GameCard';
 
 interface Props {
@@ -123,27 +124,39 @@ export const DashboardView: React.FC<Props> = ({
             <button
               key={c.id}
               onClick={() => onSelectConsole(c.id)}
-              className="group text-left glass-card rounded-2xl p-4 relative overflow-hidden hover:-translate-y-0.5 hover:border-white/20 transition-all cursor-pointer"
+              className="group text-left glass-card rounded-2xl overflow-hidden relative hover:-translate-y-1 hover:border-white/20 transition-all cursor-pointer"
             >
               <div
-                className="pointer-events-none absolute -top-10 -right-10 w-28 h-28 rounded-full opacity-20 group-hover:opacity-35 blur-2xl transition-opacity"
-                style={{ backgroundColor: c.accent_color }}
-              />
-              <div className="flex items-center justify-between gap-2 mb-3">
+                className="h-24 flex items-center justify-center relative border-b border-white/8"
+                style={{
+                  background: `radial-gradient(ellipse 85% 85% at 50% 45%, ${c.accent_color}30, #0a0e1a 82%)`,
+                }}
+              >
+                <div className="transition-transform duration-300 group-hover:scale-110">
+                  <ConsoleArtwork
+                    systemId={c.id}
+                    accentColor={c.accent_color}
+                    className="w-28 h-18"
+                  />
+                </div>
                 <span
-                  className="px-2.5 py-1 rounded-lg text-xs font-bold uppercase tracking-wider text-white"
-                  style={{ backgroundColor: `${c.accent_color}cc` }}
+                  className="absolute top-2 left-2 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider text-white"
+                  style={{ backgroundColor: `${c.accent_color}dd` }}
                 >
                   {c.short_name}
                 </span>
-                <span className="text-[11px] font-mono text-slate-500">{c.release_year}</span>
-              </div>
-              <div className="font-semibold text-sm text-white truncate">{c.name}</div>
-              <div className="flex items-center justify-between mt-2 text-xs text-slate-400">
-                <span>{c.manufacturer}</span>
-                <span className="font-semibold text-slate-200">
-                  {c.rom_count} {c.rom_count > 1 ? 'ROMs' : 'ROM'}
+                <span className="absolute top-2 right-2 text-[10px] font-mono text-slate-400">
+                  {c.release_year}
                 </span>
+              </div>
+              <div className="p-3.5">
+                <div className="font-semibold text-sm text-white truncate">{c.name}</div>
+                <div className="flex items-center justify-between mt-1.5 text-xs text-slate-400">
+                  <span>{c.manufacturer}</span>
+                  <span className="font-semibold text-slate-200">
+                    {c.rom_count} {c.rom_count > 1 ? 'ROMs' : 'ROM'}
+                  </span>
+                </div>
               </div>
             </button>
           ))}

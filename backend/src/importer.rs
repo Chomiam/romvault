@@ -19,7 +19,10 @@ use crate::db::DbPool;
 use crate::models::{DetectionCandidate, ImportJob};
 use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
 use crate::scanner::compute_file_hashes;
-use crate::scraper::{has_screenscraper_creds, query_screenscraper_by_rom, scrape_game_and_save};
+use crate::scraper::{
+    has_screenscraper_creds, has_screenscraper_dev_creds, lookup_hasheous_by_hash,
+    query_screenscraper_by_rom, scrape_game_and_save,
+};
 use crate::systems::{clean_title_from_filename, detect_system_local, find_system};
 use crate::AppState;
 
@@ -421,10 +424,46 @@ async fn process_import_job(
         }
     }
 
-    // Step 2b: If still unknown, try ScreenScraper hash lookup without systemeid!
+    // Step 2b: If still unknown, try free Hasheous hash lookup first!
+    if chosen_system.is_none() {
+        update_job_stage(
+            &state.db,
+            &job_id,
+            "detecting",
+            43,
+            "Identification par empreinte via Hasheous...",
+        );
+        if let Some(hm) = lookup_hasheous_by_hash(
+            &state.http,
+            if hashes.md5.is_empty() { None } else { Some(&hashes.md5) },
+            if hashes.sha1.is_empty() { None } else { Some(&hashes.sha1) },
+            Some(&hashes.crc32),
+        )
+        .await
+        {
+            detected_title = Some(hm.title);
+            if let Some(h_sys) = hm.system_id {
+                if let Some(sys_def) = find_system(&h_sys) {
+                    candidates.insert(
+                        0,
+                        DetectionCandidate {
+                            system_id: sys_def.id.to_string(),
+                            system_name: sys_def.name.to_string(),
+                            confidence: 0.96,
+                            reason: "Identifié par empreinte sur Hasheous".to_string(),
+                        },
+                    );
+                    chosen_system = Some(sys_def.id.to_string());
+                    detection_method = Some("Hasheous (empreinte)".to_string());
+                }
+            }
+        }
+    }
+
+    // Step 2c: If still unknown, try ScreenScraper hash lookup (when dev+user creds configured)
     if chosen_system.is_none() {
         if let Ok(settings) = crate::db::get_settings(&state.db, &state.config.jwt_secret) {
-            if has_screenscraper_creds(&settings) {
+            if has_screenscraper_creds(&settings) && has_screenscraper_dev_creds(&settings) {
                 update_job_stage(
                     &state.db,
                     &job_id,

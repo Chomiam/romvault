@@ -389,9 +389,9 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
                   <Sparkles className="w-5 h-5 text-cyan-400" />
                 </div>
                 <div>
-                  <h2 className="text-base font-bold text-white">ScreenScraper</h2>
+                  <h2 className="text-base font-bold text-white">Scraper (Gratuit intégré + ScreenScraper)</h2>
                   <p className="text-xs text-slate-400">
-                    Jaquettes, screenshots, synopsis et détection par empreinte.
+                    Scraper gratuit actif par défaut (Hasheous + Libretro Thumbnails + Wikipedia FR). ScreenScraper est optionnel.
                   </p>
                 </div>
               </div>
@@ -401,6 +401,13 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
                   Chiffré
                 </span>
               )}
+            </div>
+
+            <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-200 text-xs flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                <strong>Scraper gratuit actif</strong> : Hasheous (empreintes) + Libretro Thumbnails (jaquettes & captures) + Wikipedia FR (synopsis).
+              </span>
             </div>
 
             <div className="space-y-3">

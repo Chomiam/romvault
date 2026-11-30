@@ -453,44 +453,306 @@ async fn download_media_to_local(
     Some(format!("/media/{}/{}", system_id, fname))
 }
 
-fn libretro_system_name(system_id: &str) -> Option<&'static str> {
+fn libretro_github_repo(system_id: &str) -> Option<&'static str> {
     match system_id {
-        "nes" => Some("Nintendo - Nintendo Entertainment System"),
-        "fds" => Some("Nintendo - Family Computer Disk System"),
-        "snes" => Some("Nintendo - Super Nintendo Entertainment System"),
-        "n64" => Some("Nintendo - Nintendo 64"),
-        "gc" => Some("Nintendo - GameCube"),
-        "wii" => Some("Nintendo - Wii"),
-        "gb" => Some("Nintendo - Game Boy"),
-        "gbc" => Some("Nintendo - Game Boy Color"),
-        "gba" => Some("Nintendo - Game Boy Advance"),
-        "nds" => Some("Nintendo - Nintendo DS"),
-        "n3ds" => Some("Nintendo - Nintendo 3DS"),
-        "virtualboy" => Some("Nintendo - Virtual Boy"),
-        "mastersystem" => Some("Sega - Master System - Mark III"),
-        "megadrive" => Some("Sega - Mega Drive - Genesis"),
-        "segacd" => Some("Sega - Mega-CD - Sega CD"),
-        "sega32x" => Some("Sega - 32X"),
-        "saturn" => Some("Sega - Saturn"),
-        "dreamcast" => Some("Sega - Dreamcast"),
-        "gamegear" => Some("Sega - Game Gear"),
-        "psx" => Some("Sony - PlayStation"),
-        "ps2" => Some("Sony - PlayStation 2"),
-        "psp" => Some("Sony - PlayStation Portable"),
-        "pcengine" => Some("NEC - PC Engine - TurboGrafx 16"),
-        "pcenginecd" => Some("NEC - PC Engine CD - TurboGrafx-CD"),
-        "neogeo" => Some("SNK - Neo Geo"),
-        "ngp" => Some("SNK - Neo Geo Pocket"),
-        "ngpc" => Some("SNK - Neo Geo Pocket Color"),
-        "wonderswan" => Some("Bandai - WonderSwan"),
-        "wonderswancolor" => Some("Bandai - WonderSwan Color"),
-        "atari2600" => Some("Atari - 2600"),
-        "atari7800" => Some("Atari - 7800"),
-        "atarilynx" => Some("Atari - Lynx"),
-        "atarijaguar" => Some("Atari - Jaguar"),
+        "nes" => Some("Nintendo_-_Nintendo_Entertainment_System"),
+        "fds" => Some("Nintendo_-_Family_Computer_Disk_System"),
+        "snes" => Some("Nintendo_-_Super_Nintendo_Entertainment_System"),
+        "n64" => Some("Nintendo_-_Nintendo_64"),
+        "gc" => Some("Nintendo_-_GameCube"),
+        "wii" => Some("Nintendo_-_Wii"),
+        "wiiu" => Some("Nintendo_-_Wii_U"),
+        "switch" => Some("Nintendo_-_Nintendo_Switch"),
+        "gb" => Some("Nintendo_-_Game_Boy"),
+        "gbc" => Some("Nintendo_-_Game_Boy_Color"),
+        "gba" => Some("Nintendo_-_Game_Boy_Advance"),
+        "nds" => Some("Nintendo_-_Nintendo_DS"),
+        "n3ds" => Some("Nintendo_-_Nintendo_3DS"),
+        "virtualboy" => Some("Nintendo_-_Virtual_Boy"),
+        "mastersystem" => Some("Sega_-_Master_System_-_Mark_III"),
+        "megadrive" => Some("Sega_-_Mega_Drive_-_Genesis"),
+        "segacd" => Some("Sega_-_Mega-CD_-_Sega_CD"),
+        "sega32x" => Some("Sega_-_32X"),
+        "saturn" => Some("Sega_-_Saturn"),
+        "dreamcast" => Some("Sega_-_Dreamcast"),
+        "gamegear" => Some("Sega_-_Game_Gear"),
+        "psx" => Some("Sony_-_PlayStation"),
+        "ps2" => Some("Sony_-_PlayStation_2"),
+        "ps3" => Some("Sony_-_PlayStation_3"),
+        "psp" => Some("Sony_-_PlayStation_Portable"),
+        "psvita" => Some("Sony_-_PlayStation_Vita"),
+        "xbox" => Some("Microsoft_-_Xbox"),
+        "xbox360" => Some("Microsoft_-_Xbox_360"),
+        "pcengine" => Some("NEC_-_PC_Engine_-_TurboGrafx_16"),
+        "pcenginecd" => Some("NEC_-_PC_Engine_CD_-_TurboGrafx-CD"),
+        "neogeo" => Some("SNK_-_Neo_Geo"),
+        "ngp" => Some("SNK_-_Neo_Geo_Pocket"),
+        "ngpc" => Some("SNK_-_Neo_Geo_Pocket_Color"),
+        "wonderswan" => Some("Bandai_-_WonderSwan"),
+        "wonderswancolor" => Some("Bandai_-_WonderSwan_Color"),
+        "atari2600" => Some("Atari_-_2600"),
+        "atari7800" => Some("Atari_-_7800"),
+        "atarilynx" => Some("Atari_-_Lynx"),
+        "atarijaguar" => Some("Atari_-_Jaguar"),
         "arcade" | "mame" | "fbneo" => Some("MAME"),
+        "amiga" => Some("Commodore_-_Amiga"),
+        "c64" => Some("Commodore_-_64"),
+        "msx" => Some("Microsoft_-_MSX"),
         _ => None,
     }
+}
+
+fn map_hasheous_platform_to_esde(platform_name: &str) -> Option<&'static str> {
+    let p = platform_name.to_lowercase();
+    if p.contains("super nintendo") || p.contains("snes") || p.contains("super famicom") {
+        Some("snes")
+    } else if p.contains("famicom disk") {
+        Some("fds")
+    } else if p.contains("nintendo entertainment system") || p == "nes" {
+        Some("nes")
+    } else if p.contains("nintendo 64") {
+        Some("n64")
+    } else if p.contains("gamecube") {
+        Some("gc")
+    } else if p.contains("wii u") {
+        Some("wiiu")
+    } else if p.contains("wii") {
+        Some("wii")
+    } else if p.contains("switch") {
+        Some("switch")
+    } else if p.contains("game boy advance") {
+        Some("gba")
+    } else if p.contains("game boy color") {
+        Some("gbc")
+    } else if p.contains("game boy") {
+        Some("gb")
+    } else if p.contains("3ds") {
+        Some("n3ds")
+    } else if p.contains("nintendo ds") {
+        Some("nds")
+    } else if p.contains("virtual boy") {
+        Some("virtualboy")
+    } else if p.contains("master system") {
+        Some("mastersystem")
+    } else if p.contains("mega drive") || p.contains("genesis") {
+        Some("megadrive")
+    } else if p.contains("sega cd") || p.contains("mega-cd") {
+        Some("segacd")
+    } else if p.contains("32x") {
+        Some("sega32x")
+    } else if p.contains("saturn") {
+        Some("saturn")
+    } else if p.contains("dreamcast") {
+        Some("dreamcast")
+    } else if p.contains("game gear") {
+        Some("gamegear")
+    } else if p.contains("playstation 2") || p.contains("ps2") {
+        Some("ps2")
+    } else if p.contains("playstation 3") || p.contains("ps3") {
+        Some("ps3")
+    } else if p.contains("playstation portable") || p.contains("psp") {
+        Some("psp")
+    } else if p.contains("vita") {
+        Some("psvita")
+    } else if p.contains("playstation") {
+        Some("psx")
+    } else if p.contains("xbox 360") {
+        Some("xbox360")
+    } else if p.contains("xbox") {
+        Some("xbox")
+    } else if p.contains("pc engine cd") || p.contains("turbografx-cd") {
+        Some("pcenginecd")
+    } else if p.contains("pc engine") || p.contains("turbografx") {
+        Some("pcengine")
+    } else if p.contains("neo geo pocket color") {
+        Some("ngpc")
+    } else if p.contains("neo geo pocket") {
+        Some("ngp")
+    } else if p.contains("neo geo") {
+        Some("neogeo")
+    } else if p.contains("wonderswan color") {
+        Some("wonderswancolor")
+    } else if p.contains("wonderswan") {
+        Some("wonderswan")
+    } else if p.contains("atari 2600") {
+        Some("atari2600")
+    } else if p.contains("atari 7800") {
+        Some("atari7800")
+    } else if p.contains("lynx") {
+        Some("atarilynx")
+    } else if p.contains("jaguar") {
+        Some("atarijaguar")
+    } else if p.contains("arcade") || p.contains("mame") {
+        Some("arcade")
+    } else if p.contains("amiga") {
+        Some("amiga")
+    } else if p.contains("commodore 64") {
+        Some("c64")
+    } else if p.contains("msx") {
+        Some("msx")
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HasheousMatch {
+    pub title: String,
+    pub system_id: Option<String>,
+    pub ra_game_id: Option<i64>,
+}
+
+/// Free, no-API-key ROM hash lookup via Hasheous (https://hasheous.org)
+pub async fn lookup_hasheous_by_hash(
+    http: &reqwest::Client,
+    md5: Option<&str>,
+    sha1: Option<&str>,
+    crc32: Option<&str>,
+) -> Option<HasheousMatch> {
+    let mut payload = serde_json::Map::new();
+    if let Some(m) = md5 {
+        if !m.trim().is_empty() {
+            payload.insert("mD5".to_string(), Value::String(m.trim().to_lowercase()));
+        }
+    }
+    if let Some(s) = sha1 {
+        if !s.trim().is_empty() {
+            payload.insert("sHA1".to_string(), Value::String(s.trim().to_lowercase()));
+        }
+    }
+    if let Some(c) = crc32 {
+        if !c.trim().is_empty() {
+            payload.insert("cRC".to_string(), Value::String(c.trim().to_lowercase()));
+        }
+    }
+    if payload.is_empty() {
+        return None;
+    }
+
+    let resp = http
+        .post("https://hasheous.org/api/v1/Lookup/ByHash?returnAllSources=true")
+        .json(&Value::Object(payload))
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let json: Value = resp.json().await.ok()?;
+    let title = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+
+    let system_id = json
+        .get("platform")
+        .and_then(|p| p.get("name"))
+        .and_then(|v| v.as_str())
+        .and_then(map_hasheous_platform_to_esde)
+        .map(|s| s.to_string());
+
+    let ra_game_id = json
+        .get("metadata")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                let src = m.get("source").and_then(|s| s.as_str()).unwrap_or("");
+                if src.eq_ignore_ascii_case("RetroAchievements") {
+                    m.get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<i64>().ok())
+                } else {
+                    None
+                }
+            })
+        });
+
+    Some(HasheousMatch {
+        title,
+        system_id,
+        ra_game_id,
+    })
+}
+
+/// Free, no-API-key synopsis + fallback image from Wikipedia (FR preferred, EN fallback)
+async fn fetch_wikipedia_info(
+    http: &reqwest::Client,
+    lang: &str,
+    title: &str,
+    console_short: &str,
+) -> Option<(String, Option<String>)> {
+    let base = format!("https://{}.wikipedia.org/w/api.php", lang);
+    let suffix = if lang == "fr" { "jeu vidéo" } else { "video game" };
+    let search_q = format!("{} {} {}", title, console_short, suffix);
+
+    let search_resp = http
+        .get(&base)
+        .query(&[
+            ("action", "query"),
+            ("list", "search"),
+            ("srsearch", search_q.as_str()),
+            ("format", "json"),
+            ("srlimit", "3"),
+        ])
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+
+    if !search_resp.status().is_success() {
+        return None;
+    }
+
+    let search_json: Value = search_resp.json().await.ok()?;
+    let page_title = search_json
+        .get("query")
+        .and_then(|q| q.get("search"))
+        .and_then(|s| s.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("title"))
+        .and_then(|t| t.as_str())?
+        .to_string();
+
+    let detail_resp = http
+        .get(&base)
+        .query(&[
+            ("action", "query"),
+            ("titles", page_title.as_str()),
+            ("prop", "extracts|pageimages"),
+            ("exintro", "1"),
+            ("explaintext", "1"),
+            ("pithumbsize", "600"),
+            ("format", "json"),
+        ])
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+
+    if !detail_resp.status().is_success() {
+        return None;
+    }
+
+    let detail_json: Value = detail_resp.json().await.ok()?;
+    let pages = detail_json.get("query")?.get("pages")?.as_object()?;
+    let page = pages.values().next()?;
+    let extract = page
+        .get("extract")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 40)?;
+
+    let thumb = page
+        .get("thumbnail")
+        .and_then(|t| t.get("source"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    Some((extract, thumb))
 }
 
 fn sanitize_libretro_name(name: &str) -> String {
@@ -502,6 +764,13 @@ fn sanitize_libretro_name(name: &str) -> String {
         .collect()
 }
 
+fn encode_github_path_segment(s: &str) -> String {
+    // GitHub raw URLs expect spaces as %20, but keep parentheses unencoded for readability/compatibility
+    urlencoding::encode(s)
+        .replace("%28", "(")
+        .replace("%29", ")")
+}
+
 async fn scrape_libretro_fallback(
     http: &reqwest::Client,
     media_dir: &Path,
@@ -510,7 +779,7 @@ async fn scrape_libretro_fallback(
     filename: &str,
     title: &str,
 ) -> (Option<String>, Option<String>) {
-    let Some(lr_sys) = libretro_system_name(system_id) else {
+    let Some(repo) = libretro_github_repo(system_id) else {
         return (None, None);
     };
 
@@ -526,28 +795,29 @@ async fn scrape_libretro_fallback(
         sanitize_libretro_name(&format!("{} (France)", title)),
         sanitize_libretro_name(&format!("{} (USA, Europe)", title)),
         sanitize_libretro_name(&format!("{} (World)", title)),
+        sanitize_libretro_name(&format!("{} (Europe) (En,Fr,De,Es,It)", title)),
+        sanitize_libretro_name(&format!("{} (Japan)", title)),
         sanitize_libretro_name(title),
     ];
     candidates.dedup();
 
-    let encoded_sys = urlencoding::encode(lr_sys);
     let mut box_local = None;
     let mut ss_local = None;
 
     for cand in &candidates {
-        let enc_name = urlencoding::encode(cand);
+        let enc_name = encode_github_path_segment(cand);
         if box_local.is_none() {
             let url = format!(
-                "https://thumbnails.libretro.com/{}/Named_Boxarts/{}.png",
-                encoded_sys, enc_name
+                "https://raw.githubusercontent.com/libretro-thumbnails/{}/master/Named_Boxarts/{}.png",
+                repo, enc_name
             );
             box_local =
                 download_media_to_local(http, &url, media_dir, system_id, game_id, "box").await;
         }
         if ss_local.is_none() {
             let url = format!(
-                "https://thumbnails.libretro.com/{}/Named_Snaps/{}.png",
-                encoded_sys, enc_name
+                "https://raw.githubusercontent.com/libretro-thumbnails/{}/master/Named_Snaps/{}.png",
+                repo, enc_name
             );
             ss_local =
                 download_media_to_local(http, &url, media_dir, system_id, game_id, "ss").await;
@@ -626,33 +896,75 @@ pub async fn scrape_game_and_save(
     };
 
     let Some(info) = info_opt else {
-        // 2. Automatic Libretro Thumbnails fallback (works without any API key!)
-        let search_title = custom_query.unwrap_or(&current_title);
-        let (box_lr, ss_lr) =
-            scrape_libretro_fallback(http, media_dir, &system_id, game_id, &filename, search_title)
-                .await;
+        // 2. Free Multi-Source Scraper (0 API key): Hasheous + Libretro Thumbnails (GitHub) + Wikipedia FR/EN
+        let hasheous = if custom_query.is_none() {
+            lookup_hasheous_by_hash(http, md5.as_deref(), sha1.as_deref(), crc32.as_deref()).await
+        } else {
+            None
+        };
 
-        if box_lr.is_some() || ss_lr.is_some() {
+        let resolved_title = custom_query
+            .map(|s| s.to_string())
+            .or_else(|| hasheous.as_ref().map(|h| h.title.clone()))
+            .unwrap_or_else(|| current_title.clone());
+
+        let (mut box_lr, ss_lr) = scrape_libretro_fallback(
+            http,
+            media_dir,
+            &system_id,
+            game_id,
+            &filename,
+            &resolved_title,
+        )
+        .await;
+
+        let console_short = find_system(&system_id)
+            .map(|s| s.short_name)
+            .unwrap_or(&system_id);
+
+        let wiki = match fetch_wikipedia_info(http, &settings.ss_language, &resolved_title, console_short).await {
+            Some(w) => Some(w),
+            None if settings.ss_language != "en" => {
+                fetch_wikipedia_info(http, "en", &resolved_title, console_short).await
+            }
+            None => None,
+        };
+
+        let description = wiki.as_ref().map(|(desc, _)| desc.clone());
+        if box_lr.is_none() {
+            if let Some((_, Some(ref wiki_img))) = wiki {
+                box_lr = download_media_to_local(http, wiki_img, media_dir, &system_id, game_id, "box").await;
+            }
+        }
+
+        let found_anything = hasheous.is_some() || box_lr.is_some() || ss_lr.is_some() || description.is_some();
+        if found_anything {
             let conn = pool.get()?;
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "UPDATE games SET
-                    box_art_url = COALESCE(?1, box_art_url),
-                    screenshot_url = COALESCE(?2, screenshot_url),
+                    title = COALESCE(?1, title),
+                    description = COALESCE(?2, description),
+                    box_art_url = COALESCE(?3, box_art_url),
+                    screenshot_url = COALESCE(?4, screenshot_url),
+                    ra_game_id = COALESCE(ra_game_id, ?5),
                     scraped = 1,
-                    updated_at = ?3
-                 WHERE id = ?4",
-                params![box_lr, ss_lr, now, game_id],
+                    updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    Some(&resolved_title),
+                    description,
+                    box_lr,
+                    ss_lr,
+                    hasheous.as_ref().and_then(|h| h.ra_game_id),
+                    now,
+                    game_id
+                ],
             )?;
-            info!("Scraped game {} via Libretro Thumbnails fallback", game_id);
+            info!("Scraped game {} via Free Scraper (Hasheous + Libretro + Wikipedia)", game_id);
             return Ok(true);
         }
 
-        if !has_screenscraper_dev_creds(&settings) {
-            return Err(anyhow!(
-                "Aucune jaquette Libretro trouvée et les clés Développeur ScreenScraper ne sont pas configurées (Configuration → ScreenScraper)"
-            ));
-        }
         return Ok(false);
     };
 

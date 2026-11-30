@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { ConsoleSummary, Game } from '../types';
+import { ConsoleArtwork } from './ConsoleArtwork';
 import { GameCard } from './GameCard';
 
 interface Props {
@@ -146,62 +147,92 @@ export const LibraryView: React.FC<Props> = ({
         </div>
 
         {/* Consoles Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
           {filteredConsoles.map((c) => (
             <button
               key={c.id}
               onClick={() => onSelectConsole(c.id)}
-              className="group text-left glass-card rounded-2xl p-5 relative overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:border-white/20 cursor-pointer"
+              className="group text-left glass-card rounded-2xl overflow-hidden relative transition-all duration-300 hover:-translate-y-1.5 hover:border-white/25 hover:shadow-2xl cursor-pointer flex flex-col"
             >
+              {/* Visual Console Artwork Banner */}
               <div
-                className="pointer-events-none absolute -top-12 -right-12 w-36 h-36 rounded-full opacity-20 group-hover:opacity-40 blur-2xl transition-opacity"
-                style={{ backgroundColor: c.accent_color }}
-              />
-              <div
-                className="absolute inset-x-0 bottom-0 h-[2px] opacity-40 group-hover:opacity-100 transition-opacity"
-                style={{ background: `linear-gradient(90deg, ${c.accent_color}, transparent)` }}
-              />
+                className="relative h-32 w-full flex items-center justify-center overflow-hidden border-b border-white/8"
+                style={{
+                  background: `radial-gradient(ellipse 85% 85% at 50% 45%, ${c.accent_color}33, #0a0e1a 82%)`,
+                }}
+              >
+                {/* Subtle grid backdrop */}
+                <div
+                  className="pointer-events-none absolute inset-0 opacity-[0.07]"
+                  style={{
+                    backgroundImage:
+                      'linear-gradient(to right, #fff 1px, transparent 1px), linear-gradient(to bottom, #fff 1px, transparent 1px)',
+                    backgroundSize: '20px 20px',
+                  }}
+                />
 
-              <div className="flex items-center justify-between gap-2 mb-4">
+                {/* Console SVG Illustration */}
+                <div className="relative z-10 transition-transform duration-300 group-hover:scale-110 drop-shadow-[0_10px_20px_rgba(0,0,0,0.6)]">
+                  <ConsoleArtwork
+                    systemId={c.id}
+                    accentColor={c.accent_color}
+                    className="w-36 h-24"
+                  />
+                </div>
+
+                {/* Top-left short badge */}
                 <span
-                  className="px-3 py-1 rounded-lg text-xs font-bold uppercase tracking-wider text-white shadow"
+                  className="absolute top-3 left-3 z-20 px-2.5 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider text-white shadow-md"
                   style={{ backgroundColor: `${c.accent_color}dd` }}
                 >
                   {c.short_name}
                 </span>
-                <div className="flex items-center gap-2">
+
+                {/* Top-right year + folder status */}
+                <div className="absolute top-3 right-3 z-20 flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-950/70 border border-white/10 backdrop-blur-sm">
                   {c.folder_exists && (
                     <span title={`Dossier ES-DE /${c.id} présent`}>
-                      <FolderCheck className="w-4 h-4 text-emerald-400/80" />
+                      <FolderCheck className="w-3.5 h-3.5 text-emerald-400" />
                     </span>
                   )}
-                  <span className="text-xs font-mono text-slate-500">{c.release_year}</span>
+                  <span className="text-[11px] font-mono text-slate-300">{c.release_year}</span>
                 </div>
               </div>
 
-              <h3 className="font-bold text-base text-white group-hover:text-violet-200 transition truncate">
-                {c.name}
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                {c.manufacturer} • <span className="font-mono text-slate-500">/{c.id}</span>
-              </p>
+              {/* Card Body */}
+              <div className="p-4 flex-1 flex flex-col justify-between">
+                <div>
+                  <h3 className="font-bold text-base text-white group-hover:text-violet-200 transition truncate">
+                    {c.name}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {c.manufacturer} • <span className="font-mono text-slate-500">/{c.id}</span>
+                  </p>
+                </div>
 
-              <div className="flex items-center justify-between mt-4 pt-3 border-t border-white/8 text-xs">
-                <span className="font-semibold text-white">
-                  {c.rom_count} {c.rom_count > 1 ? 'jeux' : 'jeu'}
-                </span>
-                <div className="flex items-center gap-2.5 text-slate-400">
-                  {c.ra_count > 0 && (
-                    <span className="flex items-center gap-1 text-amber-400 font-medium">
-                      <Trophy className="w-3.5 h-3.5" />
-                      {c.ra_count}
-                    </span>
-                  )}
-                  <span className="font-mono text-[10px] text-slate-500">
-                    {c.extensions.slice(0, 3).map((e) => `.${e}`).join(' ')}
+                <div className="flex items-center justify-between mt-4 pt-3 border-t border-white/8 text-xs">
+                  <span className="font-bold text-white">
+                    {c.rom_count} {c.rom_count > 1 ? 'jeux' : 'jeu'}
                   </span>
+                  <div className="flex items-center gap-2.5 text-slate-400">
+                    {c.ra_count > 0 && (
+                      <span className="flex items-center gap-1 text-amber-400 font-medium">
+                        <Trophy className="w-3.5 h-3.5" />
+                        {c.ra_count}
+                      </span>
+                    )}
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {c.extensions.slice(0, 3).map((e) => `.${e}`).join(' ')}
+                    </span>
+                  </div>
                 </div>
               </div>
+
+              {/* Bottom accent line */}
+              <div
+                className="h-[2px] w-full opacity-50 group-hover:opacity-100 transition-opacity"
+                style={{ background: `linear-gradient(90deg, ${c.accent_color}, transparent)` }}
+              />
             </button>
           ))}
         </div>
@@ -229,6 +260,15 @@ export const LibraryView: React.FC<Props> = ({
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
+            {activeConsole && (
+              <div className="hidden sm:flex items-center justify-center w-20 h-14 rounded-xl bg-slate-950/60 border border-white/10 shrink-0 p-1.5">
+                <ConsoleArtwork
+                  systemId={activeConsole.id}
+                  accentColor={activeConsole.accent_color}
+                  className="w-full h-full"
+                />
+              </div>
+            )}
             <div>
               <div className="flex items-center gap-2.5">
                 {activeConsole && (
