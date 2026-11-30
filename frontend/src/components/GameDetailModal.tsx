@@ -24,22 +24,26 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
-import type { Game, GameDetailResponse } from '../types';
+import type { Game, GameDetailResponse, User } from '../types';
 import { LanguageChips, RegionBadges } from './RegionFlags';
 
 interface Props {
   gameId: number;
-  isAdmin: boolean;
+  currentUser: User;
   onClose: () => void;
   onUpdated: () => void;
 }
 
 export const GameDetailModal: React.FC<Props> = ({
   gameId,
-  isAdmin,
+  currentUser,
   onClose,
   onUpdated,
 }) => {
+  const isAdmin = currentUser.role === 'admin';
+  const canDownload = isAdmin || currentUser.can_download;
+  const canEdit = isAdmin || currentUser.can_edit_metadata;
+  const canDelete = isAdmin || currentUser.can_delete;
   const [data, setData] = useState<GameDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [scraping, setScraping] = useState(false);
@@ -378,7 +382,7 @@ export const GameDetailModal: React.FC<Props> = ({
             <div className="p-6 space-y-6">
               {/* Action Bar */}
               <div className="flex flex-wrap items-center gap-3">
-                {!data.game.file_path.startsWith('pending://') ? (
+                {canDownload && !data.game.file_path.startsWith('pending://') ? (
                   <a
                     href={`/api/games/${data.game.id}/download`}
                     className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-sm shadow-lg shadow-violet-600/25 flex items-center gap-2 transition"
@@ -386,29 +390,33 @@ export const GameDetailModal: React.FC<Props> = ({
                     <Download className="w-4 h-4" />
                     Télécharger le jeu ({formatBytes(data.game.file_size)})
                   </a>
-                ) : (
+                ) : data.game.file_path.startsWith('pending://') ? (
                   <span className="px-4 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold">
                     Jeu de base non encore importé (contenus additionnels disponibles ci-dessous)
                   </span>
+                ) : null}
+
+                {canEdit && (
+                  <>
+                    <button
+                      onClick={() => handleScrape()}
+                      disabled={scraping}
+                      className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-sm font-medium flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${scraping ? 'animate-spin' : ''}`} />
+                      {scraping ? 'Scraping...' : 'Scraper (ScreenScraper)'}
+                    </button>
+
+                    <button
+                      onClick={() => setShowCustomScrape((v) => !v)}
+                      className="px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-sm flex items-center gap-1.5 transition cursor-pointer"
+                      title="Recherche manuelle ScreenScraper"
+                    >
+                      <Search className="w-4 h-4" />
+                      Recherche manuelle
+                    </button>
+                  </>
                 )}
-
-                <button
-                  onClick={() => handleScrape()}
-                  disabled={scraping}
-                  className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-sm font-medium flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-4 h-4 ${scraping ? 'animate-spin' : ''}`} />
-                  {scraping ? 'Scraping...' : 'Scraper (ScreenScraper)'}
-                </button>
-
-                <button
-                  onClick={() => setShowCustomScrape((v) => !v)}
-                  className="px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-sm flex items-center gap-1.5 transition cursor-pointer"
-                  title="Recherche manuelle ScreenScraper"
-                >
-                  <Search className="w-4 h-4" />
-                  Recherche manuelle
-                </button>
 
                 <button
                   onClick={handleCheckRa}
@@ -419,19 +427,21 @@ export const GameDetailModal: React.FC<Props> = ({
                   {checkingRa ? 'Vérification...' : 'Vérifier RetroAchievements'}
                 </button>
 
-                <button
-                  onClick={() => setShowEditor((v) => !v)}
-                  className={`px-4 py-2.5 rounded-xl border text-sm font-medium flex items-center gap-2 transition cursor-pointer ${
-                    showEditor
-                      ? 'bg-violet-600/25 border-violet-500/45 text-violet-200'
-                      : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
-                  }`}
-                >
-                  <Pencil className="w-4 h-4" />
-                  Modifier
-                </button>
+                {canEdit && (
+                  <button
+                    onClick={() => setShowEditor((v) => !v)}
+                    className={`px-4 py-2.5 rounded-xl border text-sm font-medium flex items-center gap-2 transition cursor-pointer ${
+                      showEditor
+                        ? 'bg-violet-600/25 border-violet-500/45 text-violet-200'
+                        : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                    }`}
+                  >
+                    <Pencil className="w-4 h-4" />
+                    Modifier
+                  </button>
+                )}
 
-                {isAdmin && (
+                {canDelete && (
                   <button
                     onClick={() => setShowDeleteConfirm(true)}
                     className="ml-auto px-4 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-sm font-semibold flex items-center gap-2 transition cursor-pointer"

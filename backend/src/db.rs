@@ -123,15 +123,46 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_game_extras_game ON game_extras(game_id);
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            username TEXT NOT NULL,
+            action TEXT NOT NULL,
+            category TEXT NOT NULL,
+            target_type TEXT,
+            target_id TEXT,
+            target_name TEXT,
+            details TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_category ON audit_logs(category);
         ",
     )?;
 
     // Idempotent column migrations for existing DBs
     let _ = conn.execute("ALTER TABLE games ADD COLUMN title_id TEXT", []);
     let _ = conn.execute("ALTER TABLE games ADD COLUMN languages TEXT", []);
+    let _ = conn.execute("ALTER TABLE games ADD COLUMN uploaded_by TEXT", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN content_kind TEXT DEFAULT 'base'", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN title_id TEXT", []);
     let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN version TEXT", []);
+    let _ = conn.execute("ALTER TABLE import_jobs ADD COLUMN uploaded_by TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN can_download INTEGER NOT NULL DEFAULT 1", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN can_import INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN can_edit_metadata INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN can_delete INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN blocked_until TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN block_reason TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT", []);
+    // Ensure existing admin accounts always have full permissions
+    let _ = conn.execute(
+        "UPDATE users SET can_download = 1, can_import = 1, can_edit_metadata = 1, can_delete = 1 WHERE role = 'admin'",
+        [],
+    );
 
     // Seed default settings if absent
     let defaults = [

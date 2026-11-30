@@ -1,5 +1,7 @@
 import type {
+  AdminOverview,
   AppSettings,
+  AuditLogEntry,
   AuthStatus,
   ConsoleSummary,
   DashboardStats,
@@ -61,12 +63,49 @@ export const api = {
     }),
   logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
-  // Users
+  // Users & Admin Dashboard
   listUsers: () => apiFetch<User[]>('/api/users'),
-  createUser: (username: string, password: string, role: string) =>
+  createUser: (
+    username: string,
+    password: string,
+    role: string,
+    perms?: {
+      can_download?: boolean;
+      can_import?: boolean;
+      can_edit_metadata?: boolean;
+      can_delete?: boolean;
+    }
+  ) =>
     apiFetch<User>('/api/users', {
       method: 'POST',
-      body: JSON.stringify({ username, password, role }),
+      body: JSON.stringify({ username, password, role, ...perms }),
+    }),
+  updateUserPermissions: (
+    id: number,
+    payload: {
+      role?: string;
+      can_download: boolean;
+      can_import: boolean;
+      can_edit_metadata: boolean;
+      can_delete: boolean;
+    }
+  ) =>
+    apiFetch<User>(`/api/admin/users/${id}/permissions`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  blockUser: (
+    id: number,
+    payload: {
+      unblock?: boolean;
+      permanent?: boolean;
+      duration_minutes?: number;
+      reason?: string;
+    }
+  ) =>
+    apiFetch<User>(`/api/admin/users/${id}/block`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }),
   updatePassword: (id: number, password: string) =>
     apiFetch<{ ok: boolean }>(`/api/users/${id}/password`, {
@@ -75,6 +114,20 @@ export const api = {
     }),
   deleteUser: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
+  getAdminOverview: () => apiFetch<AdminOverview>('/api/admin/overview'),
+  getAuditLogs: (params?: {
+    username?: string;
+    category?: string;
+    search?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.username) qs.set('username', params.username);
+    if (params?.category) qs.set('category', params.category);
+    if (params?.search) qs.set('search', params.search);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    return apiFetch<AuditLogEntry[]>(`/api/admin/audit?${qs.toString()}`);
+  },
 
   // Library
   getStats: () => apiFetch<DashboardStats>('/api/stats'),

@@ -1,3 +1,4 @@
+mod audit;
 mod auth;
 mod config;
 mod content_kind;
@@ -63,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let api = Router::new()
-        // Auth & Users
+        // Auth, Users & Admin Dashboard
         .route("/auth/status", get(auth::auth_status))
         .route("/auth/setup", post(auth::setup_admin))
         .route("/auth/login", post(auth::login))
@@ -71,6 +72,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/users", get(auth::list_users).post(auth::create_user))
         .route("/users/{id}/password", put(auth::update_password))
         .route("/users/{id}", delete(auth::delete_user))
+        .route("/admin/overview", get(auth::admin_overview))
+        .route("/admin/audit", get(auth::list_audit_logs))
+        .route("/admin/users/{id}/permissions", put(auth::update_user_permissions))
+        .route("/admin/users/{id}/block", put(auth::block_user))
         // Dashboard & Library
         .route("/stats", get(routes::get_dashboard_stats))
         .route("/consoles", get(routes::list_consoles))

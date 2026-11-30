@@ -15,6 +15,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{error, info};
 use uuid::Uuid;
 
+use crate::audit::log_event;
 use crate::auth::AuthUser;
 use crate::content_kind::{classify_rom_content, find_matching_base_game, ContentKind};
 use crate::db::DbPool;
@@ -152,10 +153,17 @@ pub async fn list_import_jobs(
 }
 
 pub async fn upload_roms(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
+    if !auth.can_import && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Vous n'avez pas la permission d'importer des ROMs" })),
+        )
+            .into_response();
+    }
     let mut forced_system: Option<String> = None;
     let mut created_jobs: Vec<ImportJob> = Vec::new();
 
@@ -287,10 +295,17 @@ pub struct InitChunkUploadRequest {
 }
 
 pub async fn init_chunk_upload(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<InitChunkUploadRequest>,
 ) -> impl IntoResponse {
+    if !auth.can_import && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Vous n'avez pas la permission d'importer des ROMs" })),
+        )
+            .into_response();
+    }
     let safe_filename = Path::new(&req.filename)
         .file_name()
         .and_then(|s| s.to_str())
@@ -335,8 +350,8 @@ pub async fn init_chunk_upload(
             "INSERT INTO import_jobs (
                 id, original_filename, staged_path, file_size, status, progress,
                 stage_detail, detected_system, detected_title, content_kind, title_id, version,
-                created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, 'uploading', 5, 'Réception du fichier en cours...', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                uploaded_by, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 'uploading', 5, 'Réception du fichier en cours...', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 job_id,
                 safe_filename,
@@ -347,6 +362,7 @@ pub async fn init_chunk_upload(
                 initial_class.kind.as_str(),
                 initial_class.title_id,
                 initial_class.version,
+                auth.username,
                 now,
                 now
             ],
@@ -404,10 +420,17 @@ pub async fn append_chunk(
 }
 
 pub async fn complete_chunk_upload(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(job_id): AxumPath<String>,
 ) -> impl IntoResponse {
+    if !auth.can_import && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission d'importation requise" })),
+        )
+            .into_response();
+    }
     let Some(job) = load_job(&state.db, &job_id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -449,6 +472,22 @@ pub async fn complete_chunk_upload(
         "queued",
         12,
         "Fichier complet reçu, analyse en cours...",
+    );
+
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "import_rom",
+        "import",
+        Some("rom"),
+        Some(&job_id),
+        Some(&job.original_filename),
+        Some(&format!(
+            "Type: {} • Taille: {} Mo",
+            job.content_kind,
+            (job.file_size as f64 / (1024.0 * 1024.0)).round()
+        )),
     );
 
     let state_clone = Arc::clone(&state);

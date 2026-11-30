@@ -2,7 +2,59 @@ export interface User {
   id: number;
   username: string;
   role: 'admin' | 'user' | string;
+  can_download: boolean;
+  can_import: boolean;
+  can_edit_metadata: boolean;
+  can_delete: boolean;
+  blocked_until: string | null;
+  block_reason: string | null;
+  last_login_at: string | null;
   created_at: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  user_id: number | null;
+  username: string;
+  action: string;
+  category: string;
+  target_type: string | null;
+  target_id: string | null;
+  target_name: string | null;
+  details: string | null;
+  created_at: string;
+}
+
+export interface DailyActivityPoint {
+  date: string;
+  downloads: number;
+  imports: number;
+  edits: number;
+  total: number;
+}
+
+export interface UserActivityStat {
+  username: string;
+  role: string;
+  actions_count: number;
+  downloads_count: number;
+  imports_count: number;
+  edits_count: number;
+}
+
+export interface AdminOverview {
+  total_users: number;
+  active_users: number;
+  blocked_users: number;
+  admin_users: number;
+  total_events: number;
+  events_24h: number;
+  total_downloads: number;
+  total_imports: number;
+  total_edits: number;
+  total_deletes: number;
+  daily_activity: DailyActivityPoint[];
+  top_users: UserActivityStat[];
 }
 
 export interface AuthStatus {

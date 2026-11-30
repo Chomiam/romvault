@@ -6,9 +6,11 @@ import {
   LogOut,
   Settings,
   Shield,
+  ShieldCheck,
   UploadCloud,
 } from 'lucide-react';
 import { api } from './api';
+import { AdminDashboardView } from './components/AdminDashboardView';
 import { AuthScreen } from './components/AuthScreen';
 import { DashboardView } from './components/DashboardView';
 import { GameDetailModal } from './components/GameDetailModal';
@@ -17,7 +19,7 @@ import { LibraryView } from './components/LibraryView';
 import { SettingsView } from './components/SettingsView';
 import type { ConsoleSummary, DashboardStats, ImportJob, User } from './types';
 
-type Tab = 'dashboard' | 'library' | 'import' | 'settings';
+type Tab = 'dashboard' | 'library' | 'import' | 'admin' | 'settings';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -112,26 +114,41 @@ export default function App() {
   }
 
   const isAdmin = user.role === 'admin';
+  const canImport = isAdmin || user.can_import;
   const manualCount = jobs.filter((j) => j.status === 'needs_manual').length;
   const activeCount = jobs.filter(
     (j) => !['completed', 'failed', 'needs_manual'].includes(j.status)
   ).length;
 
-  const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number; badgeColor?: string; adminOnly?: boolean }[] = [
-    { id: 'dashboard', label: 'Accueil', icon: <Home className="w-4 h-4" /> },
-    { id: 'library', label: 'Consoles & Jeux', icon: <Library className="w-4 h-4" /> },
+  const navItems: {
+    id: Tab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    badgeColor?: string;
+    visible: boolean;
+  }[] = [
+    { id: 'dashboard', label: 'Accueil', icon: <Home className="w-4 h-4" />, visible: true },
+    { id: 'library', label: 'Consoles & Jeux', icon: <Library className="w-4 h-4" />, visible: true },
     {
       id: 'import',
       label: 'Importer',
       icon: <UploadCloud className="w-4 h-4" />,
       badge: manualCount > 0 ? manualCount : activeCount > 0 ? activeCount : undefined,
       badgeColor: manualCount > 0 ? 'bg-amber-500 text-slate-950' : 'bg-violet-500 text-white',
+      visible: canImport,
+    },
+    {
+      id: 'admin',
+      label: 'Administration',
+      icon: <ShieldCheck className="w-4 h-4" />,
+      visible: isAdmin,
     },
     {
       id: 'settings',
       label: 'Configuration',
       icon: <Settings className="w-4 h-4" />,
-      adminOnly: true,
+      visible: isAdmin,
     },
   ];
 
@@ -175,7 +192,7 @@ export default function App() {
         {/* Navigation */}
         <nav className="px-3 pb-3 lg:pb-0 flex lg:flex-col gap-1 overflow-x-auto lg:flex-1">
           {navItems
-            .filter((item) => !item.adminOnly || isAdmin)
+            .filter((item) => item.visible)
             .map((item) => {
               const active = tab === item.id;
               return (
@@ -263,11 +280,18 @@ export default function App() {
           />
         )}
 
-        {tab === 'import' && (
+        {tab === 'import' && canImport && (
           <ImportView
             consoles={consoles}
             jobs={jobs}
             onJobsChanged={refreshJobs}
+            onOpenGame={(id) => setSelectedGameId(id)}
+          />
+        )}
+
+        {tab === 'admin' && isAdmin && (
+          <AdminDashboardView
+            currentUser={user}
             onOpenGame={(id) => setSelectedGameId(id)}
           />
         )}
@@ -281,7 +305,7 @@ export default function App() {
       {selectedGameId !== null && (
         <GameDetailModal
           gameId={selectedGameId}
-          isAdmin={isAdmin}
+          currentUser={user}
           onClose={() => setSelectedGameId(null)}
           onUpdated={refreshData}
         />

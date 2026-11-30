@@ -5,7 +5,63 @@ pub struct User {
     pub id: i64,
     pub username: String,
     pub role: String, // "admin" or "user"
+    pub can_download: bool,
+    pub can_import: bool,
+    pub can_edit_metadata: bool,
+    pub can_delete: bool,
+    pub blocked_until: Option<String>,
+    pub block_reason: Option<String>,
+    pub last_login_at: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub username: String,
+    pub action: String,
+    pub category: String,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub target_name: Option<String>,
+    pub details: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyActivityPoint {
+    pub date: String,
+    pub downloads: i64,
+    pub imports: i64,
+    pub edits: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserActivityStat {
+    pub username: String,
+    pub role: String,
+    pub actions_count: i64,
+    pub downloads_count: i64,
+    pub imports_count: i64,
+    pub edits_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminOverview {
+    pub total_users: i64,
+    pub active_users: i64,
+    pub blocked_users: i64,
+    pub admin_users: i64,
+    pub total_events: i64,
+    pub events_24h: i64,
+    pub total_downloads: i64,
+    pub total_imports: i64,
+    pub total_edits: i64,
+    pub total_deletes: i64,
+    pub daily_activity: Vec<DailyActivityPoint>,
+    pub top_users: Vec<UserActivityStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

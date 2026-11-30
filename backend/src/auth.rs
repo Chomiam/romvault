@@ -3,21 +3,57 @@ use argon2::{
     Argon2,
 };
 use axum::{
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State},
     http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::models::{AuthStatus, User};
+use crate::audit::log_event;
+use crate::models::{
+    AdminOverview, AuditLogEntry, AuthStatus, DailyActivityPoint, User, UserActivityStat,
+};
 use crate::AppState;
 
 const COOKIE_NAME: &str = "romvault_session";
+
+const USER_SELECT_COLS: &str = "id, username, role, can_download, can_import, can_edit_metadata, can_delete, blocked_until, block_reason, last_login_at, created_at";
+
+fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
+    let role: String = r.get(2)?;
+    let is_admin = role == "admin";
+    Ok(User {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        role,
+        can_download: is_admin || r.get::<_, i64>(3).unwrap_or(1) != 0,
+        can_import: is_admin || r.get::<_, i64>(4).unwrap_or(0) != 0,
+        can_edit_metadata: is_admin || r.get::<_, i64>(5).unwrap_or(0) != 0,
+        can_delete: is_admin || r.get::<_, i64>(6).unwrap_or(0) != 0,
+        blocked_until: r.get(7)?,
+        block_reason: r.get(8)?,
+        last_login_at: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+
+pub fn is_user_blocked(blocked_until: Option<&str>) -> bool {
+    let Some(bu) = blocked_until else {
+        return false;
+    };
+    if bu.eq_ignore_ascii_case("permanent") {
+        return true;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(bu) {
+        return dt.with_timezone(&Utc) > Utc::now();
+    }
+    false
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -32,6 +68,16 @@ pub struct AuthUser {
     pub id: i64,
     pub username: String,
     pub role: String,
+    pub can_download: bool,
+    pub can_import: bool,
+    pub can_edit_metadata: bool,
+    pub can_delete: bool,
+}
+
+impl AuthUser {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +102,7 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 }
 
 pub fn create_token(user: &User, secret: &str) -> Result<String, String> {
-    let exp = (Utc::now() + chrono::Duration::days(30)).timestamp() as usize;
+    let exp = (Utc::now() + Duration::days(30)).timestamp() as usize;
     let claims = Claims {
         sub: user.id,
         username: user.username.clone(),
@@ -90,26 +136,50 @@ fn extract_token_from_headers(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn decode_user(headers: &HeaderMap, state: &AppState) -> Option<AuthUser> {
-    let token = extract_token_from_headers(headers)?;
-    let data = decode::<Claims>(
+fn decode_user(headers: &HeaderMap, state: &AppState) -> Result<AuthUser, Option<String>> {
+    let Some(token) = extract_token_from_headers(headers) else {
+        return Err(None);
+    };
+    let Ok(data) = decode::<Claims>(
         &token,
         &DecodingKey::from_secret(state.config.jwt_secret.as_bytes()),
         &Validation::default(),
-    )
-    .ok()?;
+    ) else {
+        return Err(None);
+    };
 
-    // Verify user still exists in DB
-    let conn = state.db.get().ok()?;
-    let user: Option<(i64, String, String)> = conn
-        .query_row(
-            "SELECT id, username, role FROM users WHERE id = ?1",
-            params![data.claims.sub],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok();
+    let Ok(conn) = state.db.get() else {
+        return Err(None);
+    };
+    let sql = format!("SELECT {} FROM users WHERE id = ?1", USER_SELECT_COLS);
+    let Ok(user) = conn.query_row(&sql, params![data.claims.sub], row_to_user) else {
+        return Err(None);
+    };
 
-    user.map(|(id, username, role)| AuthUser { id, username, role })
+    if is_user_blocked(user.blocked_until.as_deref()) {
+        let msg = if user.blocked_until.as_deref() == Some("permanent") {
+            "Ce compte a été bloqué par un administrateur.".to_string()
+        } else {
+            format!(
+                "Ce compte est temporairement suspendu{}",
+                user.block_reason
+                    .as_deref()
+                    .map(|r| format!(" ({})", r))
+                    .unwrap_or_default()
+            )
+        };
+        return Err(Some(msg));
+    }
+
+    Ok(AuthUser {
+        id: user.id,
+        username: user.username,
+        role: user.role,
+        can_download: user.can_download,
+        can_import: user.can_import,
+        can_edit_metadata: user.can_edit_metadata,
+        can_delete: user.can_delete,
+    })
 }
 
 impl FromRequestParts<Arc<AppState>> for AuthUser {
@@ -119,11 +189,15 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        decode_user(&parts.headers, state).ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Authentification requise" })),
-            )
+        decode_user(&parts.headers, state).map_err(|blocked_msg| {
+            if let Some(msg) = blocked_msg {
+                (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": msg })))
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "Authentification requise" })),
+                )
+            }
         })
     }
 }
@@ -181,20 +255,9 @@ pub async fn auth_status(
 
     let needs_setup = count == 0;
     let user = if !needs_setup {
-        decode_user(&headers, &state).and_then(|au| {
-            conn.query_row(
-                "SELECT id, username, role, created_at FROM users WHERE id = ?1",
-                params![au.id],
-                |r| {
-                    Ok(User {
-                        id: r.get(0)?,
-                        username: r.get(1)?,
-                        role: r.get(2)?,
-                        created_at: r.get(3)?,
-                    })
-                },
-            )
-            .ok()
+        decode_user(&headers, &state).ok().and_then(|au| {
+            let sql = format!("SELECT {} FROM users WHERE id = ?1", USER_SELECT_COLS);
+            conn.query_row(&sql, params![au.id], row_to_user).ok()
         })
     } else {
         None
@@ -265,8 +328,9 @@ pub async fn setup_admin(
 
     let now = Utc::now().to_rfc3339();
     if let Err(e) = conn.execute(
-        "INSERT INTO users (username, password_hash, role, created_at) VALUES (?1, ?2, 'admin', ?3)",
-        params![username, pw_hash, now],
+        "INSERT INTO users (username, password_hash, role, can_download, can_import, can_edit_metadata, can_delete, last_login_at, created_at)
+         VALUES (?1, ?2, 'admin', 1, 1, 1, 1, ?3, ?4)",
+        params![username, pw_hash, now, now],
     ) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -278,10 +342,29 @@ pub async fn setup_admin(
     let id = conn.last_insert_rowid();
     let user = User {
         id,
-        username,
+        username: username.clone(),
         role: "admin".to_string(),
+        can_download: true,
+        can_import: true,
+        can_edit_metadata: true,
+        can_delete: true,
+        blocked_until: None,
+        block_reason: None,
+        last_login_at: Some(now.clone()),
         created_at: now,
     };
+
+    log_event(
+        &state.db,
+        Some(id),
+        &username,
+        "setup_admin",
+        "admin",
+        Some("user"),
+        Some(&id.to_string()),
+        Some(&username),
+        Some("Initialisation du premier compte administrateur"),
+    );
 
     let token = match create_token(&user, &state.config.jwt_secret) {
         Ok(t) => t,
@@ -326,13 +409,15 @@ pub async fn login(
         }
     };
 
-    let row: Result<(i64, String, String, String, String), _> = conn.query_row(
-        "SELECT id, username, password_hash, role, created_at FROM users WHERE username = ?1 COLLATE NOCASE",
-        params![req.username.trim()],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    let sql = format!(
+        "SELECT {}, password_hash FROM users WHERE username = ?1 COLLATE NOCASE",
+        USER_SELECT_COLS
     );
+    let row: Result<(User, String), _> = conn.query_row(&sql, params![req.username.trim()], |r| {
+        Ok((row_to_user(r)?, r.get::<_, String>(11)?))
+    });
 
-    let (id, username, pw_hash, role, created_at) = match row {
+    let (mut user, pw_hash) = match row {
         Ok(r) => r,
         Err(_) => {
             return (
@@ -351,12 +436,46 @@ pub async fn login(
             .into_response();
     }
 
-    let user = User {
-        id,
-        username,
-        role,
-        created_at,
-    };
+    if is_user_blocked(user.blocked_until.as_deref()) {
+        let msg = if user.blocked_until.as_deref() == Some("permanent") {
+            format!(
+                "Ce compte est bloqué{}.",
+                user.block_reason
+                    .as_deref()
+                    .map(|r| format!(" : {}", r))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Ce compte est temporairement suspendu jusqu'au {}{}.",
+                user.blocked_until.as_deref().unwrap_or(""),
+                user.block_reason
+                    .as_deref()
+                    .map(|r| format!(" ({})", r))
+                    .unwrap_or_default()
+            )
+        };
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "UPDATE users SET last_login_at = ?1 WHERE id = ?2",
+        params![now, user.id],
+    );
+    user.last_login_at = Some(now);
+
+    log_event(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "login",
+        "auth",
+        Some("user"),
+        Some(&user.id.to_string()),
+        Some(&user.username),
+        Some("Connexion réussie"),
+    );
 
     let token = match create_token(&user, &state.config.jwt_secret) {
         Ok(t) => t,
@@ -401,7 +520,8 @@ pub async fn list_users(
         }
     };
 
-    let mut stmt = match conn.prepare("SELECT id, username, role, created_at FROM users ORDER BY id ASC") {
+    let sql = format!("SELECT {} FROM users ORDER BY id ASC", USER_SELECT_COLS);
+    let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -413,14 +533,7 @@ pub async fn list_users(
     };
 
     let users: Vec<User> = stmt
-        .query_map([], |r| {
-            Ok(User {
-                id: r.get(0)?,
-                username: r.get(1)?,
-                role: r.get(2)?,
-                created_at: r.get(3)?,
-            })
-        })
+        .query_map([], row_to_user)
         .map(|iter| iter.filter_map(|x| x.ok()).collect())
         .unwrap_or_default();
 
@@ -432,10 +545,14 @@ pub struct CreateUserRequest {
     pub username: String,
     pub password: String,
     pub role: Option<String>,
+    pub can_download: Option<bool>,
+    pub can_import: Option<bool>,
+    pub can_edit_metadata: Option<bool>,
+    pub can_delete: Option<bool>,
 }
 
 pub async fn create_user(
-    _admin: AdminUser,
+    AdminUser(admin): AdminUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateUserRequest>,
 ) -> impl IntoResponse {
@@ -452,6 +569,11 @@ pub async fn create_user(
         Some("admin") => "admin",
         _ => "user",
     };
+    let is_adm = role == "admin";
+    let can_download = is_adm || req.can_download.unwrap_or(true);
+    let can_import = is_adm || req.can_import.unwrap_or(false);
+    let can_edit_metadata = is_adm || req.can_edit_metadata.unwrap_or(false);
+    let can_delete = is_adm || req.can_delete.unwrap_or(false);
 
     let pw_hash = match hash_password(&req.password) {
         Ok(h) => h,
@@ -477,8 +599,18 @@ pub async fn create_user(
 
     let now = Utc::now().to_rfc3339();
     if let Err(e) = conn.execute(
-        "INSERT INTO users (username, password_hash, role, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![username, pw_hash, role, now],
+        "INSERT INTO users (username, password_hash, role, can_download, can_import, can_edit_metadata, can_delete, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            username,
+            pw_hash,
+            role,
+            can_download as i64,
+            can_import as i64,
+            can_edit_metadata as i64,
+            can_delete as i64,
+            now
+        ],
     ) {
         return (
             StatusCode::CONFLICT,
@@ -488,16 +620,248 @@ pub async fn create_user(
     }
 
     let id = conn.last_insert_rowid();
+    log_event(
+        &state.db,
+        Some(admin.id),
+        &admin.username,
+        "user_created",
+        "admin",
+        Some("user"),
+        Some(&id.to_string()),
+        Some(&username),
+        Some(&format!(
+            "Rôle: {} (DL:{} / Imp:{} / Edit:{} / Del:{})",
+            role, can_download, can_import, can_edit_metadata, can_delete
+        )),
+    );
+
     (
         StatusCode::CREATED,
         Json(User {
             id,
             username,
             role: role.to_string(),
+            can_download,
+            can_import,
+            can_edit_metadata,
+            can_delete,
+            blocked_until: None,
+            block_reason: None,
+            last_login_at: None,
             created_at: now,
         }),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePermissionsRequest {
+    pub role: Option<String>,
+    pub can_download: bool,
+    pub can_import: bool,
+    pub can_edit_metadata: bool,
+    pub can_delete: bool,
+}
+
+pub async fn update_user_permissions(
+    AdminUser(admin): AdminUser,
+    State(state): State<Arc<AppState>>,
+    Path(target_id): Path<i64>,
+    Json(req): Json<UpdatePermissionsRequest>,
+) -> impl IntoResponse {
+    if admin.id == target_id && req.role.as_deref() == Some("user") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Vous ne pouvez pas retirer vos propres droits administrateur" })),
+        )
+            .into_response();
+    }
+
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let target_name: String = match conn.query_row(
+        "SELECT username FROM users WHERE id = ?1",
+        params![target_id],
+        |r| r.get(0),
+    ) {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Utilisateur introuvable" })),
+            )
+                .into_response()
+        }
+    };
+
+    let new_role = match req.role.as_deref() {
+        Some("admin") => Some("admin"),
+        Some("user") => Some("user"),
+        _ => None,
+    };
+    let is_adm = new_role == Some("admin");
+    let dl = is_adm || req.can_download;
+    let imp = is_adm || req.can_import;
+    let edit = is_adm || req.can_edit_metadata;
+    let del = is_adm || req.can_delete;
+
+    let _ = conn.execute(
+        "UPDATE users SET
+            role = COALESCE(?1, role),
+            can_download = ?2,
+            can_import = ?3,
+            can_edit_metadata = ?4,
+            can_delete = ?5
+         WHERE id = ?6",
+        params![new_role, dl as i64, imp as i64, edit as i64, del as i64, target_id],
+    );
+
+    log_event(
+        &state.db,
+        Some(admin.id),
+        &admin.username,
+        "user_perms_updated",
+        "admin",
+        Some("user"),
+        Some(&target_id.to_string()),
+        Some(&target_name),
+        Some(&format!(
+            "Permissions MAJ → Télécharger: {}, Importer: {}, Éditer: {}, Supprimer: {}",
+            if dl { "OUI" } else { "NON" },
+            if imp { "OUI" } else { "NON" },
+            if edit { "OUI" } else { "NON" },
+            if del { "OUI" } else { "NON" },
+        )),
+    );
+
+    let sql = format!("SELECT {} FROM users WHERE id = ?1", USER_SELECT_COLS);
+    match conn.query_row(&sql, params![target_id], row_to_user) {
+        Ok(u) => Json(u).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BlockUserRequest {
+    pub unblock: Option<bool>,
+    pub permanent: Option<bool>,
+    pub duration_minutes: Option<i64>,
+    pub reason: Option<String>,
+}
+
+pub async fn block_user(
+    AdminUser(admin): AdminUser,
+    State(state): State<Arc<AppState>>,
+    Path(target_id): Path<i64>,
+    Json(req): Json<BlockUserRequest>,
+) -> impl IntoResponse {
+    if admin.id == target_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Vous ne pouvez pas bloquer votre propre compte" })),
+        )
+            .into_response();
+    }
+
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let target_name: String = match conn.query_row(
+        "SELECT username FROM users WHERE id = ?1",
+        params![target_id],
+        |r| r.get(0),
+    ) {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Utilisateur introuvable" })),
+            )
+                .into_response()
+        }
+    };
+
+    if req.unblock == Some(true) {
+        let _ = conn.execute(
+            "UPDATE users SET blocked_until = NULL, block_reason = NULL WHERE id = ?1",
+            params![target_id],
+        );
+        log_event(
+            &state.db,
+            Some(admin.id),
+            &admin.username,
+            "user_unblocked",
+            "admin",
+            Some("user"),
+            Some(&target_id.to_string()),
+            Some(&target_name),
+            Some("Compte débloqué"),
+        );
+    } else {
+        let blocked_until = if req.permanent == Some(true) {
+            "permanent".to_string()
+        } else {
+            let mins = req.duration_minutes.unwrap_or(60).max(1);
+            (Utc::now() + Duration::minutes(mins)).to_rfc3339()
+        };
+        let reason = req
+            .reason
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let _ = conn.execute(
+            "UPDATE users SET blocked_until = ?1, block_reason = ?2 WHERE id = ?3",
+            params![blocked_until, reason, target_id],
+        );
+
+        let desc = if blocked_until == "permanent" {
+            format!(
+                "Blocage permanent{}",
+                reason.as_deref().map(|r| format!(" ({})", r)).unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Suspendu {} min{}",
+                req.duration_minutes.unwrap_or(60),
+                reason.as_deref().map(|r| format!(" ({})", r)).unwrap_or_default()
+            )
+        };
+        log_event(
+            &state.db,
+            Some(admin.id),
+            &admin.username,
+            "user_blocked",
+            "admin",
+            Some("user"),
+            Some(&target_id.to_string()),
+            Some(&target_name),
+            Some(&desc),
+        );
+    }
+
+    let sql = format!("SELECT {} FROM users WHERE id = ?1", USER_SELECT_COLS);
+    match conn.query_row(&sql, params![target_id], row_to_user) {
+        Ok(u) => Json(u).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -548,6 +912,14 @@ pub async fn update_password(
         }
     };
 
+    let target_name: String = conn
+        .query_row(
+            "SELECT username FROM users WHERE id = ?1",
+            params![target_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| format!("#{}", target_id));
+
     let updated = conn
         .execute(
             "UPDATE users SET password_hash = ?1 WHERE id = ?2",
@@ -562,6 +934,18 @@ pub async fn update_password(
         )
             .into_response();
     }
+
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "password_changed",
+        "admin",
+        Some("user"),
+        Some(&target_id.to_string()),
+        Some(&target_name),
+        Some("Mot de passe modifié"),
+    );
 
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -590,6 +974,14 @@ pub async fn delete_user(
         }
     };
 
+    let target_name: String = conn
+        .query_row(
+            "SELECT username FROM users WHERE id = ?1",
+            params![target_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| format!("#{}", target_id));
+
     let deleted = conn
         .execute("DELETE FROM users WHERE id = ?1", params![target_id])
         .unwrap_or(0);
@@ -602,5 +994,239 @@ pub async fn delete_user(
             .into_response();
     }
 
+    log_event(
+        &state.db,
+        Some(admin.id),
+        &admin.username,
+        "user_deleted",
+        "admin",
+        Some("user"),
+        Some(&target_id.to_string()),
+        Some(&target_name),
+        Some("Compte supprimé"),
+    );
+
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+pub async fn admin_overview(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let sql = format!("SELECT {} FROM users", USER_SELECT_COLS);
+    let users: Vec<User> = conn
+        .prepare(&sql)
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], row_to_user)
+                .ok()
+                .map(|it| it.filter_map(|x| x.ok()).collect())
+        })
+        .unwrap_or_default();
+
+    let total_users = users.len() as i64;
+    let blocked_users = users
+        .iter()
+        .filter(|u| is_user_blocked(u.blocked_until.as_deref()))
+        .count() as i64;
+    let active_users = total_users - blocked_users;
+    let admin_users = users.iter().filter(|u| u.role == "admin").count() as i64;
+
+    let since_24h = (Utc::now() - Duration::hours(24)).to_rfc3339();
+    let (total_events, events_24h, total_downloads, total_imports, total_edits, total_deletes): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action IN ('download_rom', 'download_extra') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action = 'import_rom' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action IN ('edit_metadata', 'edit_media', 'scrape_game') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action IN ('delete_rom', 'delete_extra') THEN 1 ELSE 0 END), 0)
+             FROM audit_logs",
+            params![since_24h],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap_or((0, 0, 0, 0, 0, 0));
+
+    // Build 7-day daily activity chart
+    let mut daily_activity: Vec<DailyActivityPoint> = Vec::new();
+    for days_ago in (0..7).rev() {
+        let day = (Utc::now() - Duration::days(days_ago))
+            .format("%Y-%m-%d")
+            .to_string();
+        let prefix = format!("{}%", day);
+        let (dl, imp, ed, tot): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN action IN ('download_rom', 'download_extra') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN action = 'import_rom' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN action IN ('edit_metadata', 'edit_media', 'scrape_game') THEN 1 ELSE 0 END), 0),
+                    COUNT(*)
+                 FROM audit_logs WHERE created_at LIKE ?1",
+                params![prefix],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or((0, 0, 0, 0));
+        daily_activity.push(DailyActivityPoint {
+            date: day,
+            downloads: dl,
+            imports: imp,
+            edits: ed,
+            total: tot,
+        });
+    }
+
+    // Top active users
+    let top_users: Vec<UserActivityStat> = conn
+        .prepare(
+            "SELECT
+                a.username,
+                COALESCE(u.role, 'user'),
+                COUNT(*) AS cnt,
+                COALESCE(SUM(CASE WHEN a.action IN ('download_rom', 'download_extra') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN a.action = 'import_rom' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN a.action IN ('edit_metadata', 'edit_media', 'scrape_game') THEN 1 ELSE 0 END), 0)
+             FROM audit_logs a
+             LEFT JOIN users u ON u.username = a.username COLLATE NOCASE
+             GROUP BY a.username
+             ORDER BY cnt DESC
+             LIMIT 8",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(UserActivityStat {
+                    username: r.get(0)?,
+                    role: r.get(1)?,
+                    actions_count: r.get(2)?,
+                    downloads_count: r.get(3)?,
+                    imports_count: r.get(4)?,
+                    edits_count: r.get(5)?,
+                })
+            })
+            .ok()
+            .map(|it| it.filter_map(|x| x.ok()).collect())
+        })
+        .unwrap_or_default();
+
+    Json(AdminOverview {
+        total_users,
+        active_users,
+        blocked_users,
+        admin_users,
+        total_events,
+        events_24h,
+        total_downloads,
+        total_imports,
+        total_edits,
+        total_deletes,
+        daily_activity,
+        top_users,
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    pub username: Option<String>,
+    pub category: Option<String>,
+    pub search: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_audit_logs(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AuditQuery>,
+) -> impl IntoResponse {
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let mut sql = "SELECT id, user_id, username, action, category, target_type, target_id, target_name, details, created_at FROM audit_logs WHERE 1=1".to_string();
+    let mut binds: Vec<String> = Vec::new();
+
+    if let Some(ref u) = q.username {
+        if !u.trim().is_empty() && u != "all" {
+            binds.push(u.trim().to_string());
+            sql.push_str(&format!(" AND username = ?{} COLLATE NOCASE", binds.len()));
+        }
+    }
+    if let Some(ref cat) = q.category {
+        if !cat.trim().is_empty() && cat != "all" {
+            binds.push(cat.trim().to_string());
+            sql.push_str(&format!(" AND category = ?{}", binds.len()));
+        }
+    }
+    if let Some(ref s) = q.search {
+        let t = s.trim();
+        if !t.is_empty() {
+            binds.push(format!("%{}%", t));
+            let idx = binds.len();
+            sql.push_str(&format!(
+                " AND (username LIKE ?{0} OR target_name LIKE ?{0} OR details LIKE ?{0} OR action LIKE ?{0})",
+                idx
+            ));
+        }
+    }
+
+    let lim = q.limit.unwrap_or(150).clamp(1, 500);
+    sql.push_str(&format!(" ORDER BY id DESC LIMIT {}", lim));
+
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    let entries: Vec<AuditLogEntry> = stmt
+        .query_map(refs.as_slice(), |r| {
+            Ok(AuditLogEntry {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                username: r.get(2)?,
+                action: r.get(3)?,
+                category: r.get(4)?,
+                target_type: r.get(5)?,
+                target_id: r.get(6)?,
+                target_name: r.get(7)?,
+                details: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })
+        .map(|it| it.filter_map(|x| x.ok()).collect())
+        .unwrap_or_default();
+
+    Json(entries).into_response()
 }

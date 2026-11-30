@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
+use crate::audit::log_event;
 use crate::auth::{AdminUser, AuthUser};
 use crate::db::{get_safe_settings, get_settings, save_screenscraper_creds, save_settings};
 use crate::models::{
@@ -321,30 +322,49 @@ pub async fn get_game_detail(
 }
 
 pub async fn download_game(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(game_id): AxumPath<i64>,
 ) -> impl IntoResponse {
-    let row: Option<(String, String)> = {
+    if !auth.can_download && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Vous n'avez pas la permission de télécharger des ROMs" })),
+        )
+            .into_response();
+    }
+    let row: Option<(String, String, String)> = {
         let conn = match state.db.get() {
             Ok(c) => c,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
         conn.query_row(
-            "SELECT filename, file_path FROM games WHERE id = ?1",
+            "SELECT filename, file_path, title FROM games WHERE id = ?1",
             params![game_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok()
     };
 
-    let Some((filename, file_path)) = row else {
+    let Some((filename, file_path, title)) = row else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Jeu introuvable" })),
         )
             .into_response();
     };
+
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "download_rom",
+        "library",
+        Some("game"),
+        Some(&game_id.to_string()),
+        Some(&title),
+        Some(&format!("Téléchargement de {}", filename)),
+    );
 
     let file = match tokio::fs::File::open(&file_path).await {
         Ok(f) => f,
@@ -385,11 +405,18 @@ pub struct ScrapeRequest {
 }
 
 pub async fn scrape_game(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(game_id): AxumPath<i64>,
     body: Option<Json<ScrapeRequest>>,
 ) -> impl IntoResponse {
+    if !auth.can_edit_metadata && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de modification des métadonnées requise" })),
+        )
+            .into_response();
+    }
     let custom_q = body.and_then(|b| b.0.query).filter(|s| !s.trim().is_empty());
     match scrape_game_and_save(
         &state.http,
@@ -401,7 +428,22 @@ pub async fn scrape_game(
     )
     .await
     {
-        Ok(found) => Json(serde_json::json!({ "found": found })).into_response(),
+        Ok(found) => {
+            if found {
+                log_event(
+                    &state.db,
+                    Some(auth.id),
+                    &auth.username,
+                    "scrape_game",
+                    "metadata",
+                    Some("game"),
+                    Some(&game_id.to_string()),
+                    custom_q.as_deref(),
+                    Some("Métadonnées scrapées"),
+                );
+            }
+            Json(serde_json::json!({ "found": found })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -447,11 +489,18 @@ pub struct UpdateGameRequest {
 }
 
 pub async fn update_game(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(game_id): AxumPath<i64>,
     Json(req): Json<UpdateGameRequest>,
 ) -> impl IntoResponse {
+    if !auth.can_edit_metadata && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de modification des métadonnées requise" })),
+        )
+            .into_response();
+    }
     let conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
@@ -483,7 +532,7 @@ pub async fn update_game(
             updated_at = ?12
          WHERE id = ?13",
         params![
-            clean_opt(req.title),
+            clean_opt(req.title.clone()),
             clean_opt(req.description),
             clean_opt(req.release_date),
             clean_opt(req.developer),
@@ -499,6 +548,18 @@ pub async fn update_game(
         ],
     );
 
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "edit_metadata",
+        "metadata",
+        Some("game"),
+        Some(&game_id.to_string()),
+        req.title.as_deref(),
+        Some("Modification manuelle des métadonnées"),
+    );
+
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -512,11 +573,18 @@ fn media_col_for_kind(kind: &str) -> Option<&'static str> {
 }
 
 pub async fn upload_game_media(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath((game_id, kind)): AxumPath<(i64, String)>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
+    if !auth.can_edit_metadata && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de modification requise" })),
+        )
+            .into_response();
+    }
     let Some(col) = media_col_for_kind(&kind) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -587,6 +655,18 @@ pub async fn upload_game_media(
             let sql = format!("UPDATE games SET {} = ?1, updated_at = ?2 WHERE id = ?3", col);
             let _ = conn.execute(&sql, params![media_url, Utc::now().to_rfc3339(), game_id]);
         }
+
+        log_event(
+            &state.db,
+            Some(auth.id),
+            &auth.username,
+            "edit_media",
+            "metadata",
+            Some("game"),
+            Some(&game_id.to_string()),
+            None,
+            Some(&format!("Image '{}' importée manuellement", kind)),
+        );
 
         return Json(serde_json::json!({ "ok": true, "url": media_url })).into_response();
     }
@@ -935,11 +1015,18 @@ pub struct DeleteGameQuery {
 }
 
 pub async fn delete_game(
-    _admin: AdminUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(game_id): AxumPath<i64>,
     Query(q): Query<DeleteGameQuery>,
 ) -> impl IntoResponse {
+    if !auth.can_delete && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de suppression requise" })),
+        )
+            .into_response();
+    }
     let conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
@@ -999,14 +1086,32 @@ pub async fn delete_game(
     }
 
     let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![game_id]);
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "delete_rom",
+        "library",
+        Some("game"),
+        Some(&game_id.to_string()),
+        Some(&file_path),
+        Some("ROM et médias supprimés du disque"),
+    );
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 pub async fn download_extra(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(extra_id): AxumPath<i64>,
 ) -> impl IntoResponse {
+    if !auth.can_download && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de téléchargement requise" })),
+        )
+            .into_response();
+    }
     let row: Option<(String, String)> = {
         let conn = match state.db.get() {
             Ok(c) => c,
@@ -1027,6 +1132,18 @@ pub async fn download_extra(
         )
             .into_response();
     };
+
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "download_extra",
+        "library",
+        Some("extra"),
+        Some(&extra_id.to_string()),
+        Some(&filename),
+        Some("Téléchargement Update/DLC"),
+    );
 
     let file = match tokio::fs::File::open(&file_path).await {
         Ok(f) => f,
