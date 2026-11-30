@@ -311,6 +311,79 @@ export interface ScanResult {
   total_games: number;
 }
 
+export type ScrapeMode = 'missing_only' | 'overwrite_metadata' | 'overwrite_all';
+
+export interface ScrapeCurrentGame {
+  id: number;
+  title: string;
+  system_id: string;
+  filename: string;
+  box_art_url: string | null;
+}
+
+export interface ScrapeItemLog {
+  game_id: number;
+  title: string;
+  system_id: string;
+  status: 'ok' | 'not_found' | 'error' | string;
+  source: string;
+  message: string;
+  box_art_url: string | null;
+  timestamp: string;
+}
+
+export interface ScrapeSourcesStatus {
+  screenscraper_ready: boolean;
+  igdb_ready: boolean;
+  free_ready: boolean;
+  ss_cooldown_secs: number;
+}
+
+export interface ScrapeBatchState {
+  run_id: string | null;
+  status: 'idle' | 'running' | 'paused' | 'completed' | 'cancelled' | string;
+  mode: ScrapeMode | string;
+  system_filter: string | null;
+  total: number;
+  processed: number;
+  succeeded: number;
+  not_found: number;
+  failed: number;
+  current_game: ScrapeCurrentGame | null;
+  started_at: string | null;
+  finished_at: string | null;
+  eta_seconds: number | null;
+  recent_items: ScrapeItemLog[];
+  errors: ScrapeItemLog[];
+  ss_cooldown_secs: number;
+}
+
+export interface ScrapeConsoleCoverage {
+  system_id: string;
+  name: string;
+  short_name: string;
+  accent_color: string;
+  total_games: number;
+  scraped_games: number;
+  missing_box: number;
+  missing_description: number;
+  missing_fanart: number;
+  incomplete_games: number;
+}
+
+export interface ScrapeOverviewResponse {
+  total_games: number;
+  scraped_games: number;
+  with_box_art: number;
+  with_description: number;
+  with_fanart: number;
+  with_screenshot: number;
+  incomplete_games: number;
+  sources: ScrapeSourcesStatus;
+  consoles: ScrapeConsoleCoverage[];
+  batch: ScrapeBatchState;
+}
+
 export interface DashboardStats {
   total_games: number;
   total_consoles_with_games: number;

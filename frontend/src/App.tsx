@@ -7,6 +7,7 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Sparkles,
   UploadCloud,
   UserCircle,
 } from 'lucide-react';
@@ -18,10 +19,18 @@ import { GameDetailModal } from './components/GameDetailModal';
 import { ImportView } from './components/ImportView';
 import { LibraryView } from './components/LibraryView';
 import { ProfileView } from './components/ProfileView';
+import { ScrapeFloatingWidget } from './components/ScrapeFloatingWidget';
+import { ScrapingView } from './components/ScrapingView';
 import { SettingsView } from './components/SettingsView';
-import type { ConsoleSummary, DashboardStats, ImportJob, User } from './types';
+import type {
+  ConsoleSummary,
+  DashboardStats,
+  ImportJob,
+  ScrapeBatchState,
+  User,
+} from './types';
 
-type Tab = 'dashboard' | 'library' | 'import' | 'profile' | 'admin' | 'settings';
+type Tab = 'dashboard' | 'library' | 'import' | 'scraping' | 'profile' | 'admin' | 'settings';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -35,6 +44,7 @@ export default function App() {
   const [consoles, setConsoles] = useState<ConsoleSummary[]>([]);
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [jobs, setJobs] = useState<ImportJob[]>([]);
+  const [scrapeBatch, setScrapeBatch] = useState<ScrapeBatchState | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
   const refreshAuth = useCallback(async () => {
@@ -86,8 +96,48 @@ export default function App() {
   useEffect(() => {
     if (user) {
       refreshData();
+      api
+        .getScrapeStatus()
+        .then(setScrapeBatch)
+        .catch(() => {});
     }
   }, [user, refreshData]);
+
+  // Global live polling for the bottom-right Scrape Floating Dock & Scraping tab
+  const scrapeActive =
+    scrapeBatch?.status === 'running' || scrapeBatch?.status === 'paused';
+  const prevScrapeStatus = React.useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!user || !scrapeActive) return;
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      try {
+        const next = await api.getScrapeStatus();
+        if (!cancelled) {
+          setScrapeBatch(next);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [user, scrapeActive]);
+
+  useEffect(() => {
+    const st = scrapeBatch?.status;
+    if (
+      prevScrapeStatus.current &&
+      (prevScrapeStatus.current === 'running' || prevScrapeStatus.current === 'paused') &&
+      (st === 'completed' || st === 'cancelled')
+    ) {
+      refreshData();
+    }
+    prevScrapeStatus.current = st;
+  }, [scrapeBatch?.status, refreshData]);
 
   const handleLogout = async () => {
     await api.logout();
@@ -117,6 +167,7 @@ export default function App() {
 
   const isAdmin = user.role === 'admin';
   const canImport = isAdmin || user.can_import;
+  const canScrape = isAdmin || user.can_edit_metadata;
   const manualCount = jobs.filter((j) => j.status === 'needs_manual').length;
   const activeCount = jobs.filter(
     (j) => !['completed', 'failed', 'needs_manual'].includes(j.status)
@@ -126,7 +177,7 @@ export default function App() {
     id: Tab;
     label: string;
     icon: React.ReactNode;
-    badge?: number;
+    badge?: number | string;
     badgeColor?: string;
     visible: boolean;
   }[] = [
@@ -139,6 +190,21 @@ export default function App() {
       badge: manualCount > 0 ? manualCount : activeCount > 0 ? activeCount : undefined,
       badgeColor: manualCount > 0 ? 'bg-amber-500 text-slate-950' : 'bg-violet-500 text-white',
       visible: canImport,
+    },
+    {
+      id: 'scraping',
+      label: 'Scraping',
+      icon: <Sparkles className="w-4 h-4" />,
+      badge:
+        scrapeActive && scrapeBatch
+          ? `${scrapeBatch.processed}/${scrapeBatch.total}`
+          : scrapeBatch && scrapeBatch.errors.length > 0 && scrapeBatch.status !== 'idle'
+          ? scrapeBatch.errors.length
+          : undefined,
+      badgeColor: scrapeActive
+        ? 'bg-cyan-500 text-slate-950 animate-pulse'
+        : 'bg-rose-500 text-white',
+      visible: canScrape,
     },
     {
       id: 'profile',
@@ -310,6 +376,15 @@ export default function App() {
           />
         )}
 
+        {tab === 'scraping' && canScrape && (
+          <ScrapingView
+            batchState={scrapeBatch}
+            onBatchStateChange={setScrapeBatch}
+            onOpenGame={(id) => setSelectedGameId(id)}
+            onLibraryChanged={refreshData}
+          />
+        )}
+
         {tab === 'profile' && (
           <ProfileView
             onProfileChanged={(p) =>
@@ -337,6 +412,18 @@ export default function App() {
           <SettingsView currentUser={user} onLibraryChanged={refreshData} />
         )}
       </main>
+
+      {/* Persistent Bottom-Right Collapsible Scraping Progress Dock */}
+      <ScrapeFloatingWidget
+        batch={scrapeBatch}
+        canControl={canScrape}
+        onBatchChange={setScrapeBatch}
+        onOpenScrapingTab={() => {
+          if (canScrape) {
+            setTab('scraping');
+          }
+        }}
+      />
 
       {/* Game Detail Modal */}
       {selectedGameId !== null && (

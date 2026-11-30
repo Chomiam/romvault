@@ -10,6 +10,7 @@ mod region_detect;
 mod retroachievements;
 mod routes;
 mod scanner;
+mod scrape_manager;
 mod scraper;
 mod security;
 mod systems;
@@ -159,7 +160,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/config/scan", post(routes::scan_library_handler))
         .route("/config/batch-scrape", post(routes::batch_scrape_handler))
         .route("/config/test-screenscraper", post(routes::test_screenscraper_handler))
-        .route("/config/test-igdb", post(routes::test_igdb_handler));
+        .route("/config/test-igdb", post(routes::test_igdb_handler))
+        // Scraping Control Center
+        .route("/scraper/overview", get(scrape_manager::get_scrape_overview))
+        .route("/scraper/status", get(scrape_manager::get_scrape_status))
+        .route("/scraper/start", post(scrape_manager::start_batch_scrape))
+        .route("/scraper/pause", post(scrape_manager::toggle_pause_scrape))
+        .route("/scraper/cancel", post(scrape_manager::cancel_batch_scrape))
+        .route("/scraper/retry-errors", post(scrape_manager::retry_errors_scrape))
+        .route("/scraper/dismiss", post(scrape_manager::dismiss_batch_scrape));
 
     let index_html = static_dir.join("index.html");
     let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_html));

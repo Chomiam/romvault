@@ -1393,6 +1393,20 @@ pub async fn search_media_candidates(
     results
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ScrapeOptions<'a> {
+    pub overwrite_metadata: bool,
+    pub overwrite_media: bool,
+    pub custom_query: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScrapeOutcome {
+    pub matched: bool,
+    pub source: String,
+    pub box_art_url: Option<String>,
+}
+
 pub async fn scrape_game_and_save(
     http: &reqwest::Client,
     pool: &DbPool,
@@ -1401,9 +1415,34 @@ pub async fn scrape_game_and_save(
     game_id: i64,
     custom_query: Option<&str>,
 ) -> Result<bool> {
+    let outcome = scrape_game_with_options(
+        http,
+        pool,
+        master_secret,
+        media_dir,
+        game_id,
+        ScrapeOptions {
+            overwrite_metadata: true,
+            overwrite_media: custom_query.is_some(),
+            custom_query,
+        },
+    )
+    .await?;
+    Ok(outcome.matched)
+}
+
+pub async fn scrape_game_with_options(
+    http: &reqwest::Client,
+    pool: &DbPool,
+    master_secret: &str,
+    media_dir: &Path,
+    game_id: i64,
+    opts: ScrapeOptions<'_>,
+) -> Result<ScrapeOutcome> {
+    let custom_query = opts.custom_query;
     let settings = crate::db::get_settings(pool, master_secret)?;
 
-    let (system_id, filename, file_size, crc32, md5, sha1, current_title): (
+    let (system_id, filename, file_size, crc32, md5, sha1, current_title, existing_box): (
         String,
         String,
         i64,
@@ -1411,10 +1450,11 @@ pub async fn scrape_game_and_save(
         Option<String>,
         Option<String>,
         String,
+        Option<String>,
     ) = {
         let conn = pool.get()?;
         conn.query_row(
-            "SELECT system_id, filename, file_size, crc32, md5, sha1, title FROM games WHERE id = ?1",
+            "SELECT system_id, filename, file_size, crc32, md5, sha1, title, box_art_url FROM games WHERE id = ?1",
             params![game_id],
             |r| {
                 Ok((
@@ -1425,14 +1465,17 @@ pub async fn scrape_game_and_save(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )?
     };
 
     // 1. Try ScreenScraper API v2 if dev + user credentials are configured
+    let mut used_ss = false;
+    let mut used_igdb = false;
     let mut info_opt = if has_screenscraper_creds(&settings) && has_screenscraper_dev_creds(&settings) {
-        if let Some(q) = custom_query {
+        let res = if let Some(q) = custom_query {
             query_screenscraper_by_name(http, &settings, Some(&system_id), q).await?
         } else {
             let by_rom = query_screenscraper_by_rom(
@@ -1453,7 +1496,11 @@ pub async fn scrape_game_and_save(
                 query_screenscraper_by_name(http, &settings, Some(&system_id), &current_title)
                     .await?
             }
+        };
+        if res.is_some() {
+            used_ss = true;
         }
+        res
     } else {
         None
     };
@@ -1480,6 +1527,7 @@ pub async fn scrape_game_and_save(
             if let Ok(Some(igdb_info)) =
                 query_igdb_best_match(http, &settings, Some(&system_id), search_title).await
             {
+                used_igdb = true;
                 if let Some(ref mut ss) = info_opt {
                     if ss.description.is_none() { ss.description = igdb_info.description; }
                     if ss.release_date.is_none() { ss.release_date = igdb_info.release_date; }
@@ -1498,7 +1546,7 @@ pub async fn scrape_game_and_save(
     }
 
     let Some(info) = info_opt else {
-        // 2. Free Multi-Source Scraper (0 API key): Hasheous + Libretro Thumbnails (GitHub) + Wikipedia FR/EN
+        // 3. Free Multi-Source Scraper (0 API key): Hasheous + Libretro Thumbnails (GitHub) + Wikipedia FR/EN
         let hasheous = if custom_query.is_none() {
             lookup_hasheous_by_hash(http, md5.as_deref(), sha1.as_deref(), crc32.as_deref()).await
         } else {
@@ -1543,7 +1591,10 @@ pub async fn scrape_game_and_save(
         if found_anything {
             let conn = pool.get()?;
             let now = Utc::now().to_rfc3339();
-            conn.execute(
+            let ts = Utc::now().timestamp();
+            let box_out = box_lr.map(|u| if opts.overwrite_media { format!("{}?v={}", u, ts) } else { u });
+            let ss_out = ss_lr.map(|u| if opts.overwrite_media { format!("{}?v={}", u, ts) } else { u });
+            let sql = if opts.overwrite_metadata {
                 "UPDATE games SET
                     title = COALESCE(?1, title),
                     description = COALESCE(?2, description),
@@ -1554,12 +1605,27 @@ pub async fn scrape_game_and_save(
                     languages = COALESCE(languages, ?7),
                     scraped = 1,
                     updated_at = ?8
-                 WHERE id = ?9",
+                 WHERE id = ?9"
+            } else {
+                "UPDATE games SET
+                    title = COALESCE(NULLIF(title, ''), ?1),
+                    description = COALESCE(NULLIF(description, ''), ?2),
+                    box_art_url = COALESCE(NULLIF(box_art_url, ''), ?3),
+                    screenshot_url = COALESCE(NULLIF(screenshot_url, ''), ?4),
+                    ra_game_id = COALESCE(ra_game_id, ?5),
+                    region = COALESCE(NULLIF(region, ''), ?6),
+                    languages = COALESCE(NULLIF(languages, ''), ?7),
+                    scraped = 1,
+                    updated_at = ?8
+                 WHERE id = ?9"
+            };
+            conn.execute(
+                sql,
                 params![
                     Some(&resolved_title),
                     description,
-                    box_lr,
-                    ss_lr,
+                    box_out,
+                    ss_out,
                     hasheous.as_ref().and_then(|h| h.ra_game_id),
                     hasheous.as_ref().and_then(|h| h.region.clone()),
                     hasheous.as_ref().and_then(|h| h.languages.clone()),
@@ -1568,16 +1634,23 @@ pub async fn scrape_game_and_save(
                 ],
             )?;
             info!("Scraped game {} via Free Scraper (Hasheous + Libretro + Wikipedia)", game_id);
-            return Ok(true);
+            return Ok(ScrapeOutcome {
+                matched: true,
+                source: "Gratuit".to_string(),
+                box_art_url: box_out.or(existing_box),
+            });
         }
 
-        return Ok(false);
+        return Ok(ScrapeOutcome {
+            matched: false,
+            source: "Aucun".to_string(),
+            box_art_url: existing_box,
+        });
     };
 
     // Respect ScreenScraper bandwidth: skip re-downloading media that are already cached locally
-    // unless the user explicitly requested a custom re-scrape query.
-    let force_media_refresh = custom_query.is_some();
-    let (has_box, has_ss, has_fanart, has_wheel): (bool, bool, bool, bool) = if force_media_refresh {
+    // unless `overwrite_media` is requested.
+    let (has_box, has_ss, has_fanart, has_wheel): (bool, bool, bool, bool) = if opts.overwrite_media {
         (false, false, false, false)
     } else {
         let conn = pool.get()?;
@@ -1647,9 +1720,18 @@ pub async fn scrape_game_and_save(
         }
     };
 
+    let ts = Utc::now().timestamp();
+    let bust = |opt: Option<String>| -> Option<String> {
+        opt.map(|u| if opts.overwrite_media { format!("{}?v={}", u, ts) } else { u })
+    };
+    let box_out = bust(box_art_local);
+    let ss_out = bust(screenshot_local);
+    let fanart_out = bust(fanart_local);
+    let wheel_out = bust(wheel_local);
+
     let conn = pool.get()?;
     let now = Utc::now().to_rfc3339();
-    conn.execute(
+    let sql = if opts.overwrite_metadata {
         "UPDATE games SET
             title = COALESCE(?1, title),
             description = COALESCE(?2, description),
@@ -1668,7 +1750,31 @@ pub async fn scrape_game_and_save(
             screenscraper_id = COALESCE(?15, screenscraper_id),
             scraped = 1,
             updated_at = ?16
-         WHERE id = ?17",
+         WHERE id = ?17"
+    } else {
+        "UPDATE games SET
+            title = COALESCE(NULLIF(title, ''), ?1),
+            description = COALESCE(NULLIF(description, ''), ?2),
+            release_date = COALESCE(NULLIF(release_date, ''), ?3),
+            developer = COALESCE(NULLIF(developer, ''), ?4),
+            publisher = COALESCE(NULLIF(publisher, ''), ?5),
+            genre = COALESCE(NULLIF(genre, ''), ?6),
+            players = COALESCE(NULLIF(players, ''), ?7),
+            rating = COALESCE(rating, ?8),
+            region = COALESCE(NULLIF(region, ''), ?9),
+            languages = COALESCE(NULLIF(languages, ''), ?10),
+            box_art_url = COALESCE(NULLIF(box_art_url, ''), ?11),
+            screenshot_url = COALESCE(NULLIF(screenshot_url, ''), ?12),
+            fanart_url = COALESCE(NULLIF(fanart_url, ''), ?13),
+            wheel_url = COALESCE(NULLIF(wheel_url, ''), ?14),
+            screenscraper_id = COALESCE(NULLIF(screenscraper_id, ''), ?15),
+            scraped = 1,
+            updated_at = ?16
+         WHERE id = ?17"
+    };
+
+    conn.execute(
+        sql,
         params![
             info.title,
             info.description,
@@ -1680,18 +1786,30 @@ pub async fn scrape_game_and_save(
             info.rating,
             info.region,
             info.languages,
-            box_art_local,
-            screenshot_local,
-            fanart_local,
-            wheel_local,
+            box_out,
+            ss_out,
+            fanart_out,
+            wheel_out,
             info.screenscraper_id,
             now,
             game_id
         ],
     )?;
 
-    info!("Scraped game {} successfully", game_id);
-    Ok(true)
+    let source = match (used_ss, used_igdb) {
+        (true, true) => "ScreenScraper + IGDB",
+        (true, false) => "ScreenScraper",
+        (false, true) => "IGDB",
+        (false, false) => "Gratuit",
+    }
+    .to_string();
+
+    info!("Scraped game {} successfully via {}", game_id, source);
+    Ok(ScrapeOutcome {
+        matched: true,
+        source,
+        box_art_url: box_out.or(existing_box),
+    })
 }
 
 // ---------------------------------------------------------------------------

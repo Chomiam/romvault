@@ -14,6 +14,9 @@ import type {
   MediaCandidate,
   PasskeyInfo,
   ScanResult,
+  ScrapeBatchState,
+  ScrapeMode,
+  ScrapeOverviewResponse,
   ScreenScraperTestResult,
   TotpSetupResponse,
   TotpVerifyResponse,
@@ -404,4 +407,31 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ system_id: system_id || null, only_unscraped }),
     }),
+
+  // Scraping Control Center
+  getScrapeOverview: () => apiFetch<ScrapeOverviewResponse>('/api/scraper/overview'),
+  getScrapeStatus: () => apiFetch<ScrapeBatchState>('/api/scraper/status'),
+  startScrapeBatch: (payload: {
+    mode: ScrapeMode;
+    system_id?: string | null;
+    game_ids?: number[];
+  }) =>
+    apiFetch<{ ok: boolean; queued: number; message?: string; state?: ScrapeBatchState }>(
+      '/api/scraper/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  pauseScrapeBatch: () =>
+    apiFetch<ScrapeBatchState>('/api/scraper/pause', { method: 'POST' }),
+  cancelScrapeBatch: () =>
+    apiFetch<ScrapeBatchState>('/api/scraper/cancel', { method: 'POST' }),
+  retryScrapeErrors: () =>
+    apiFetch<{ ok: boolean; queued: number; message?: string; state?: ScrapeBatchState }>(
+      '/api/scraper/retry-errors',
+      { method: 'POST' }
+    ),
+  dismissScrapeBatch: () =>
+    apiFetch<ScrapeBatchState>('/api/scraper/dismiss', { method: 'POST' }),
 };
