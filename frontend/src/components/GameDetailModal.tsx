@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Calendar,
   Download,
   ExternalLink,
   FileCode2,
   Gamepad2,
   HardDrive,
+  Loader2,
   RefreshCw,
   Search,
   Star,
@@ -36,6 +38,8 @@ export const GameDetailModal: React.FC<Props> = ({
   const [checkingRa, setCheckingRa] = useState(false);
   const [customQuery, setCustomQuery] = useState('');
   const [showCustomScrape, setShowCustomScrape] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -99,17 +103,19 @@ export const GameDetailModal: React.FC<Props> = ({
     }
   };
 
-  const handleDelete = async (deleteFile: boolean) => {
-    const label = deleteFile
-      ? 'Supprimer ce jeu ET le fichier ROM sur le disque ?'
-      : 'Retirer ce jeu de la base de données (le fichier reste sur le disque) ?';
-    if (!window.confirm(label)) return;
+  const handleConfirmDelete = async () => {
+    setDeleting(true);
+    setErrorMsg(null);
     try {
-      await api.deleteGame(gameId, deleteFile);
+      await api.deleteGame(gameId, true);
+      setShowDeleteConfirm(false);
       onUpdated();
       onClose();
     } catch (e) {
+      setShowDeleteConfirm(false);
       setErrorMsg(e instanceof Error ? e.message : 'Erreur de suppression');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -242,11 +248,11 @@ export const GameDetailModal: React.FC<Props> = ({
 
                 {isAdmin && (
                   <button
-                    onClick={() => handleDelete(false)}
-                    className="ml-auto px-3 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300 text-sm flex items-center gap-1.5 transition cursor-pointer"
-                    title="Retirer de la bibliothèque"
+                    onClick={() => setShowDeleteConfirm(true)}
+                    className="ml-auto px-4 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-sm font-semibold flex items-center gap-2 transition cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4" />
+                    Supprimer
                   </button>
                 )}
               </div>
@@ -420,6 +426,65 @@ export const GameDetailModal: React.FC<Props> = ({
               </div>
             </div>
           </>
+        )}
+
+        {/* Delete Confirmation Popup */}
+        {showDeleteConfirm && data && (
+          <div
+            className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+            onClick={() => !deleting && setShowDeleteConfirm(false)}
+          >
+            <div
+              className="w-full max-w-md glass-card rounded-2xl p-6 border border-rose-500/35 shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-11 h-11 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5 text-rose-400" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-white">Supprimer cette ROM ?</h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Cette action est irréversible. Le fichier sera définitivement supprimé du disque ainsi que sa fiche dans RomVault.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-950/80 border border-white/10 space-y-1">
+                <div className="text-sm font-semibold text-white truncate">{data.game.title}</div>
+                <div className="text-[11px] font-mono text-slate-400 break-all">
+                  {data.game.file_path}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Taille : {formatBytes(data.game.file_size)}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => setShowDeleteConfirm(false)}
+                  className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-sm font-medium transition cursor-pointer disabled:opacity-50"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={handleConfirmDelete}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold flex items-center gap-2 shadow-lg shadow-rose-600/25 transition cursor-pointer disabled:opacity-50"
+                >
+                  {deleting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-4 h-4" />
+                  )}
+                  {deleting ? 'Suppression...' : 'Supprimer définitivement'}
+                </button>
+              </div>
+            </div>
+          </div>
         )}
       </div>
     </div>

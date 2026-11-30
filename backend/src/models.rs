@@ -119,6 +119,8 @@ pub struct ImportJob {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub roms_dir: String,
+    pub ss_dev_id: String,
+    pub ss_dev_password: String,
     pub ss_user: String,
     pub ss_password: String,
     pub ss_language: String,
@@ -133,6 +135,8 @@ pub struct AppSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafeSettingsResponse {
     pub roms_dir: String,
+    pub ss_dev_id: String,
+    pub ss_dev_password_set: bool,
     pub ss_user: String,
     pub ss_password_set: bool,
     pub ss_language: String,
@@ -146,6 +150,10 @@ pub struct SafeSettingsResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateSettingsRequest {
     pub roms_dir: String,
+    #[serde(default)]
+    pub ss_dev_id: Option<String>,
+    #[serde(default)]
+    pub ss_dev_password: Option<String>,
     pub ss_user: String,
     #[serde(default)]
     pub ss_password: Option<String>,

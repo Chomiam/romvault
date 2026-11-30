@@ -32,6 +32,10 @@ pub fn has_screenscraper_creds(settings: &AppSettings) -> bool {
     !settings.ss_user.trim().is_empty() && !settings.ss_password.trim().is_empty()
 }
 
+pub fn has_screenscraper_dev_creds(settings: &AppSettings) -> bool {
+    !settings.ss_dev_id.trim().is_empty() && !settings.ss_dev_password.trim().is_empty()
+}
+
 fn base_ss_params(settings: &AppSettings) -> Vec<(&'static str, String)> {
     let mut params_vec: Vec<(&'static str, String)> = vec![
         ("softname", "RomVault".to_string()),
@@ -39,14 +43,9 @@ fn base_ss_params(settings: &AppSettings) -> Vec<(&'static str, String)> {
         ("ssid", settings.ss_user.trim().to_string()),
         ("sspassword", settings.ss_password.clone()),
     ];
-    if let (Ok(dev_id), Ok(dev_pw)) = (
-        std::env::var("SS_DEV_ID"),
-        std::env::var("SS_DEV_PASSWORD"),
-    ) {
-        if !dev_id.trim().is_empty() && !dev_pw.trim().is_empty() {
-            params_vec.push(("devid", dev_id.trim().to_string()));
-            params_vec.push(("devpassword", dev_pw.trim().to_string()));
-        }
+    if has_screenscraper_dev_creds(settings) {
+        params_vec.push(("devid", settings.ss_dev_id.trim().to_string()));
+        params_vec.push(("devpassword", settings.ss_dev_password.clone()));
     }
     params_vec
 }
@@ -61,6 +60,18 @@ pub async fn test_screenscraper_connection(
             message: "Veuillez renseigner votre identifiant et votre mot de passe ScreenScraper."
                 .to_string(),
             username: None,
+            level: None,
+            max_threads: None,
+            requests_today: None,
+            max_requests_per_day: None,
+        };
+    }
+
+    if !has_screenscraper_dev_creds(settings) {
+        return ScreenScraperTestResult {
+            ok: false,
+            message: "Identifiants utilisateur enregistrés et chiffrés, mais l'API v2 de ScreenScraper exige aussi des clés Développeur (devid / devpassword) sur chaque requête. Renseignez-les dans « Clés API Développeur (requis par ScreenScraper API v2) » ci-dessous (gratuits via le Discord ScreenScraper). En attendant, le scraping automatique de jaquettes via Libretro Thumbnails reste actif !".to_string(),
+            username: Some(settings.ss_user.clone()),
             level: None,
             max_threads: None,
             requests_today: None,
@@ -442,6 +453,113 @@ async fn download_media_to_local(
     Some(format!("/media/{}/{}", system_id, fname))
 }
 
+fn libretro_system_name(system_id: &str) -> Option<&'static str> {
+    match system_id {
+        "nes" => Some("Nintendo - Nintendo Entertainment System"),
+        "fds" => Some("Nintendo - Family Computer Disk System"),
+        "snes" => Some("Nintendo - Super Nintendo Entertainment System"),
+        "n64" => Some("Nintendo - Nintendo 64"),
+        "gc" => Some("Nintendo - GameCube"),
+        "wii" => Some("Nintendo - Wii"),
+        "gb" => Some("Nintendo - Game Boy"),
+        "gbc" => Some("Nintendo - Game Boy Color"),
+        "gba" => Some("Nintendo - Game Boy Advance"),
+        "nds" => Some("Nintendo - Nintendo DS"),
+        "n3ds" => Some("Nintendo - Nintendo 3DS"),
+        "virtualboy" => Some("Nintendo - Virtual Boy"),
+        "mastersystem" => Some("Sega - Master System - Mark III"),
+        "megadrive" => Some("Sega - Mega Drive - Genesis"),
+        "segacd" => Some("Sega - Mega-CD - Sega CD"),
+        "sega32x" => Some("Sega - 32X"),
+        "saturn" => Some("Sega - Saturn"),
+        "dreamcast" => Some("Sega - Dreamcast"),
+        "gamegear" => Some("Sega - Game Gear"),
+        "psx" => Some("Sony - PlayStation"),
+        "ps2" => Some("Sony - PlayStation 2"),
+        "psp" => Some("Sony - PlayStation Portable"),
+        "pcengine" => Some("NEC - PC Engine - TurboGrafx 16"),
+        "pcenginecd" => Some("NEC - PC Engine CD - TurboGrafx-CD"),
+        "neogeo" => Some("SNK - Neo Geo"),
+        "ngp" => Some("SNK - Neo Geo Pocket"),
+        "ngpc" => Some("SNK - Neo Geo Pocket Color"),
+        "wonderswan" => Some("Bandai - WonderSwan"),
+        "wonderswancolor" => Some("Bandai - WonderSwan Color"),
+        "atari2600" => Some("Atari - 2600"),
+        "atari7800" => Some("Atari - 7800"),
+        "atarilynx" => Some("Atari - Lynx"),
+        "atarijaguar" => Some("Atari - Jaguar"),
+        "arcade" | "mame" | "fbneo" => Some("MAME"),
+        _ => None,
+    }
+}
+
+fn sanitize_libretro_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '&' | '*' | '/' | ':' | '`' | '<' | '>' | '?' | '\\' | '|' | '"' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+async fn scrape_libretro_fallback(
+    http: &reqwest::Client,
+    media_dir: &Path,
+    system_id: &str,
+    game_id: i64,
+    filename: &str,
+    title: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(lr_sys) = libretro_system_name(system_id) else {
+        return (None, None);
+    };
+
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(title);
+
+    let mut candidates = vec![
+        sanitize_libretro_name(stem),
+        sanitize_libretro_name(&format!("{} (USA)", title)),
+        sanitize_libretro_name(&format!("{} (Europe)", title)),
+        sanitize_libretro_name(&format!("{} (France)", title)),
+        sanitize_libretro_name(&format!("{} (USA, Europe)", title)),
+        sanitize_libretro_name(&format!("{} (World)", title)),
+        sanitize_libretro_name(title),
+    ];
+    candidates.dedup();
+
+    let encoded_sys = urlencoding::encode(lr_sys);
+    let mut box_local = None;
+    let mut ss_local = None;
+
+    for cand in &candidates {
+        let enc_name = urlencoding::encode(cand);
+        if box_local.is_none() {
+            let url = format!(
+                "https://thumbnails.libretro.com/{}/Named_Boxarts/{}.png",
+                encoded_sys, enc_name
+            );
+            box_local =
+                download_media_to_local(http, &url, media_dir, system_id, game_id, "box").await;
+        }
+        if ss_local.is_none() {
+            let url = format!(
+                "https://thumbnails.libretro.com/{}/Named_Snaps/{}.png",
+                encoded_sys, enc_name
+            );
+            ss_local =
+                download_media_to_local(http, &url, media_dir, system_id, game_id, "ss").await;
+        }
+        if box_local.is_some() && ss_local.is_some() {
+            break;
+        }
+    }
+
+    (box_local, ss_local)
+}
+
 pub async fn scrape_game_and_save(
     http: &reqwest::Client,
     pool: &DbPool,
@@ -451,11 +569,6 @@ pub async fn scrape_game_and_save(
     custom_query: Option<&str>,
 ) -> Result<bool> {
     let settings = crate::db::get_settings(pool, master_secret)?;
-    if !has_screenscraper_creds(&settings) {
-        return Err(anyhow!(
-            "Identifiants ScreenScraper non configurés (rendez-vous dans Configuration)"
-        ));
-    }
 
     let (system_id, filename, file_size, crc32, md5, sha1, current_title): (
         String,
@@ -484,29 +597,62 @@ pub async fn scrape_game_and_save(
         )?
     };
 
-    let info_opt = if let Some(q) = custom_query {
-        query_screenscraper_by_name(http, &settings, Some(&system_id), q).await?
-    } else {
-        let by_rom = query_screenscraper_by_rom(
-            http,
-            &settings,
-            Some(&system_id),
-            &filename,
-            file_size,
-            crc32.as_deref(),
-            md5.as_deref(),
-            sha1.as_deref(),
-        )
-        .await?;
-
-        if by_rom.is_some() {
-            by_rom
+    // 1. Try ScreenScraper API v2 if dev + user credentials are configured
+    let info_opt = if has_screenscraper_creds(&settings) && has_screenscraper_dev_creds(&settings) {
+        if let Some(q) = custom_query {
+            query_screenscraper_by_name(http, &settings, Some(&system_id), q).await?
         } else {
-            query_screenscraper_by_name(http, &settings, Some(&system_id), &current_title).await?
+            let by_rom = query_screenscraper_by_rom(
+                http,
+                &settings,
+                Some(&system_id),
+                &filename,
+                file_size,
+                crc32.as_deref(),
+                md5.as_deref(),
+                sha1.as_deref(),
+            )
+            .await?;
+
+            if by_rom.is_some() {
+                by_rom
+            } else {
+                query_screenscraper_by_name(http, &settings, Some(&system_id), &current_title)
+                    .await?
+            }
         }
+    } else {
+        None
     };
 
     let Some(info) = info_opt else {
+        // 2. Automatic Libretro Thumbnails fallback (works without any API key!)
+        let search_title = custom_query.unwrap_or(&current_title);
+        let (box_lr, ss_lr) =
+            scrape_libretro_fallback(http, media_dir, &system_id, game_id, &filename, search_title)
+                .await;
+
+        if box_lr.is_some() || ss_lr.is_some() {
+            let conn = pool.get()?;
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "UPDATE games SET
+                    box_art_url = COALESCE(?1, box_art_url),
+                    screenshot_url = COALESCE(?2, screenshot_url),
+                    scraped = 1,
+                    updated_at = ?3
+                 WHERE id = ?4",
+                params![box_lr, ss_lr, now, game_id],
+            )?;
+            info!("Scraped game {} via Libretro Thumbnails fallback", game_id);
+            return Ok(true);
+        }
+
+        if !has_screenscraper_dev_creds(&settings) {
+            return Err(anyhow!(
+                "Aucune jaquette Libretro trouvée et les clés Développeur ScreenScraper ne sont pas configurées (Configuration → ScreenScraper)"
+            ));
+        }
         return Ok(false);
     };
 

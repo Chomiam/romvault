@@ -627,8 +627,8 @@ async fn finalize_import_job(
         );
     }
 
-    // Step 4: ScreenScraper
-    if settings.auto_scrape_on_import && has_screenscraper_creds(&settings) {
+    // Step 4: ScreenScraper / Libretro Thumbnails
+    if settings.auto_scrape_on_import {
         update_job_stage(
             &state.db,
             &job_id,

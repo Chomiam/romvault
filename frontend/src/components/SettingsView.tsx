@@ -34,6 +34,8 @@ interface Props {
 export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [ssPasswordInput, setSsPasswordInput] = useState('');
+  const [ssDevPasswordInput, setSsDevPasswordInput] = useState('');
+  const [showDevKeys, setShowDevKeys] = useState(false);
   const [raApiKeyInput, setRaApiKeyInput] = useState('');
   const [testingSs, setTestingSs] = useState(false);
   const [ssTestResult, setSsTestResult] = useState<ScreenScraperTestResult | null>(null);
@@ -86,6 +88,8 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
     try {
       const saved = await api.saveSettings({
         roms_dir: settings.roms_dir,
+        ss_dev_id: settings.ss_dev_id,
+        ss_dev_password: ssDevPasswordInput || undefined,
         ss_user: settings.ss_user,
         ss_password: ssPasswordInput || undefined,
         ss_language: settings.ss_language,
@@ -97,6 +101,7 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
       });
       setSettings(saved);
       setSsPasswordInput('');
+      setSsDevPasswordInput('');
       setRaApiKeyInput('');
       const fs = await api.getFsStatus();
       setFsStatus(fs);
@@ -114,10 +119,21 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
     setSsTestResult(null);
     setError(null);
     try {
-      const res = await api.testScreenScraper(settings.ss_user, ssPasswordInput || undefined);
+      const res = await api.testScreenScraper(
+        settings.ss_user,
+        ssPasswordInput || undefined,
+        settings.ss_dev_id,
+        ssDevPasswordInput || undefined
+      );
       setSsTestResult(res);
       if (ssPasswordInput) {
         setSsPasswordInput('');
+      }
+      if (ssDevPasswordInput) {
+        setSsDevPasswordInput('');
+      }
+      if (!res.ok && !settings.ss_dev_password_set) {
+        setShowDevKeys(true);
       }
       const fresh = await api.getSettings();
       setSettings(fresh);
@@ -453,6 +469,43 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
               />
               Scraper automatiquement lors de chaque importation
             </label>
+
+            {/* Collapsible ScreenScraper Dev Keys (required by ScreenScraper API v2) */}
+            <div className="rounded-xl bg-slate-950/50 border border-white/8 p-3 space-y-3">
+              <button
+                type="button"
+                onClick={() => setShowDevKeys((v) => !v)}
+                className="w-full flex items-center justify-between text-xs text-slate-400 hover:text-slate-200 transition cursor-pointer"
+              >
+                <span className="font-medium">
+                  Clés API Développeur (requis par ScreenScraper API v2)
+                </span>
+                <span className="text-[11px] font-mono">
+                  {settings.ss_dev_password_set ? '✓ Configurées' : showDevKeys ? 'Masquer' : 'Configurer'}
+                </span>
+              </button>
+              {showDevKeys && (
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <Field
+                    label="Dev ID"
+                    value={settings.ss_dev_id}
+                    onChange={(v) => setSettings({ ...settings, ss_dev_id: v })}
+                    placeholder="devid"
+                  />
+                  <Field
+                    label="Dev Password"
+                    type="password"
+                    value={ssDevPasswordInput}
+                    onChange={setSsDevPasswordInput}
+                    placeholder={
+                      settings.ss_dev_password_set
+                        ? '•••••••• (chiffré)'
+                        : 'devpassword'
+                    }
+                  />
+                </div>
+              )}
+            </div>
 
             <button
               type="button"

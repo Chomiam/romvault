@@ -473,13 +473,42 @@ pub async fn delete_game(
         }
     };
 
-    if q.delete_file == Some(true) {
-        if let Ok(fp) = conn.query_row(
-            "SELECT file_path FROM games WHERE id = ?1",
+    let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT file_path, box_art_url, screenshot_url, fanart_url, wheel_url FROM games WHERE id = ?1",
             params![game_id],
-            |r| r.get::<_, String>(0),
-        ) {
-            let _ = std::fs::remove_file(&fp);
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .ok();
+
+    let Some((file_path, box_art, screenshot, fanart, wheel)) = row else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Jeu introuvable" })),
+        )
+            .into_response();
+    };
+
+    if q.delete_file.unwrap_or(true) {
+        let p = Path::new(&file_path);
+        if p.exists() {
+            if let Err(e) = std::fs::remove_file(p) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Impossible de supprimer le fichier ROM sur le disque : {}", e)
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // Clean up local cached media files
+    for media_url in [box_art, screenshot, fanart, wheel].into_iter().flatten() {
+        if let Some(rel) = media_url.strip_prefix("/media/") {
+            let media_path = state.config.media_dir().join(rel);
+            let _ = std::fs::remove_file(media_path);
         }
     }
 
@@ -595,6 +624,10 @@ pub struct TestScreenScraperRequest {
     pub ss_user: String,
     #[serde(default)]
     pub ss_password: Option<String>,
+    #[serde(default)]
+    pub ss_dev_id: Option<String>,
+    #[serde(default)]
+    pub ss_dev_password: Option<String>,
 }
 
 pub async fn test_screenscraper_handler(
@@ -617,6 +650,8 @@ pub async fn test_screenscraper_handler(
         &state.db,
         &req.ss_user,
         req.ss_password.as_deref(),
+        req.ss_dev_id.as_deref(),
+        req.ss_dev_password.as_deref(),
         &state.config.jwt_secret,
     ) {
         return (

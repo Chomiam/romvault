@@ -118,6 +118,8 @@ export interface ImportJob {
 
 export interface AppSettings {
   roms_dir: string;
+  ss_dev_id: string;
+  ss_dev_password_set: boolean;
   ss_user: string;
   ss_password_set: boolean;
   ss_language: string;
@@ -130,6 +132,8 @@ export interface AppSettings {
 
 export interface UpdateSettingsPayload {
   roms_dir: string;
+  ss_dev_id?: string;
+  ss_dev_password?: string;
   ss_user: string;
   ss_password?: string;
   ss_language: string;

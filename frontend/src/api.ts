@@ -181,12 +181,19 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(s),
     }),
-  testScreenScraper: (ss_user: string, ss_password?: string) =>
+  testScreenScraper: (
+    ss_user: string,
+    ss_password?: string,
+    ss_dev_id?: string,
+    ss_dev_password?: string
+  ) =>
     apiFetch<ScreenScraperTestResult>('/api/config/test-screenscraper', {
       method: 'POST',
       body: JSON.stringify({
         ss_user,
         ss_password: ss_password && ss_password.length > 0 ? ss_password : null,
+        ss_dev_id: ss_dev_id !== undefined ? ss_dev_id : null,
+        ss_dev_password: ss_dev_password && ss_dev_password.length > 0 ? ss_dev_password : null,
       }),
     }),
   getFsStatus: () => apiFetch<FsStatus>('/api/config/fs-status'),

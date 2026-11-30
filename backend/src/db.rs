@@ -146,6 +146,22 @@ pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
         map.insert(k, v);
     }
 
+    let ss_dev_id_db = map.get("ss_dev_id").cloned().unwrap_or_default();
+    let ss_dev_pw_db = decrypt_secret(
+        map.get("ss_dev_password").map(|s| s.as_str()).unwrap_or(""),
+        master_secret,
+    );
+    let ss_dev_id = if !ss_dev_id_db.trim().is_empty() {
+        ss_dev_id_db
+    } else {
+        std::env::var("SS_DEV_ID").unwrap_or_default()
+    };
+    let ss_dev_password = if !ss_dev_pw_db.trim().is_empty() {
+        ss_dev_pw_db
+    } else {
+        std::env::var("SS_DEV_PASSWORD").unwrap_or_default()
+    };
+
     let ss_password = decrypt_secret(
         map.get("ss_password").map(|s| s.as_str()).unwrap_or(""),
         master_secret,
@@ -157,6 +173,8 @@ pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
 
     Ok(AppSettings {
         roms_dir: map.get("roms_dir").cloned().unwrap_or_else(|| "/roms".to_string()),
+        ss_dev_id,
+        ss_dev_password,
         ss_user: map.get("ss_user").cloned().unwrap_or_default(),
         ss_password,
         ss_language: map.get("ss_language").cloned().unwrap_or_else(|| "fr".to_string()),
@@ -178,6 +196,8 @@ pub fn get_safe_settings(pool: &DbPool, master_secret: &str) -> Result<SafeSetti
     let s = get_settings(pool, master_secret)?;
     Ok(SafeSettingsResponse {
         roms_dir: s.roms_dir,
+        ss_dev_id: s.ss_dev_id,
+        ss_dev_password_set: !s.ss_dev_password.is_empty(),
         ss_user: s.ss_user,
         ss_password_set: !s.ss_password.is_empty(),
         ss_language: s.ss_language,
@@ -214,6 +234,23 @@ pub fn save_settings(pool: &DbPool, req: &UpdateSettingsRequest, master_secret: 
         )?;
     }
 
+    if let Some(ref dev_id) = req.ss_dev_id {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('ss_dev_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![dev_id.trim()],
+        )?;
+    }
+
+    if let Some(ref dev_pw) = req.ss_dev_password {
+        if !dev_pw.is_empty() {
+            let enc = encrypt_secret(dev_pw, master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('ss_dev_password', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+
     // Only update encrypted secrets when a non-empty value is supplied
     if let Some(ref pw) = req.ss_password {
         if !pw.is_empty() {
@@ -242,6 +279,8 @@ pub fn save_screenscraper_creds(
     pool: &DbPool,
     ss_user: &str,
     ss_password: Option<&str>,
+    ss_dev_id: Option<&str>,
+    ss_dev_password: Option<&str>,
     master_secret: &str,
 ) -> Result<()> {
     let conn = pool.get()?;
@@ -254,6 +293,21 @@ pub fn save_screenscraper_creds(
             let enc = encrypt_secret(pw, master_secret);
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES ('ss_password', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+    if let Some(dev_id) = ss_dev_id {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('ss_dev_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![dev_id.trim()],
+        )?;
+    }
+    if let Some(dev_pw) = ss_dev_password {
+        if !dev_pw.is_empty() {
+            let enc = encrypt_secret(dev_pw, master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('ss_dev_password', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![enc],
             )?;
         }
