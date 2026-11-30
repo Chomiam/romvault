@@ -1,6 +1,7 @@
 import React from 'react';
 import { Download, Gamepad2, Star, Trophy } from 'lucide-react';
 import { formatBytes } from '../api';
+import { getBoxArtProfile } from '../boxArtFormat';
 import type { ConsoleSummary, Game } from '../types';
 import { RegionBadges } from './RegionFlags';
 
@@ -8,11 +9,15 @@ interface Props {
   game: Game;
   consoleInfo?: ConsoleSummary;
   onSelect: (gameId: number) => void;
+  /** Force a uniform 5:7 container in mixed-console grids (Dashboard / All games) */
+  uniformAspect?: boolean;
 }
 
-export const GameCard: React.FC<Props> = ({ game, consoleInfo, onSelect }) => {
+export const GameCard: React.FC<Props> = ({ game, consoleInfo, onSelect, uniformAspect = false }) => {
   const accent = consoleInfo?.accent_color || '#7c3aed';
   const cover = game.box_art_url || game.screenshot_url;
+  const boxProfile = getBoxArtProfile(game.system_id);
+  const aspectClass = uniformAspect ? 'aspect-[5/7]' : boxProfile.aspectClass;
 
   return (
     <div
@@ -28,15 +33,25 @@ export const GameCard: React.FC<Props> = ({ game, consoleInfo, onSelect }) => {
         style={{ background: `linear-gradient(90deg, transparent, ${accent}, transparent)` }}
       />
 
-      {/* Cover Area */}
-      <div className="relative aspect-[3/4] bg-[#0a0e1a] overflow-hidden flex items-center justify-center">
+      {/* Cover Area adapted to the console's physical box format */}
+      <div className={`relative ${aspectClass} bg-[#0a0e1a] overflow-hidden flex items-center justify-center`}>
         {cover ? (
-          <img
-            src={cover}
-            alt={game.title}
-            loading="lazy"
-            className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-          />
+          <>
+            {/* Ambient blurred backdrop prevents ugly black bars on regional ratio variations */}
+            <img
+              src={cover}
+              alt=""
+              aria-hidden="true"
+              loading="lazy"
+              className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-115 blur-xl opacity-35"
+            />
+            <img
+              src={cover}
+              alt={game.title}
+              loading="lazy"
+              className="relative z-[1] w-full h-full object-contain transition-transform duration-500 group-hover:scale-[1.04] drop-shadow-[0_6px_16px_rgba(0,0,0,0.65)]"
+            />
+          </>
         ) : (
           <div
             className="w-full h-full flex flex-col items-center justify-center p-5 text-center relative"

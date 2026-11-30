@@ -184,6 +184,7 @@ export const DashboardView: React.FC<Props> = ({
                 game={g}
                 consoleInfo={consoleMap.get(g.system_id)}
                 onSelect={onSelectGame}
+                uniformAspect
               />
             ))}
           </div>

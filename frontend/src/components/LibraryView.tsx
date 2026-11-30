@@ -9,6 +9,7 @@ import {
   Trophy,
 } from 'lucide-react';
 import { api } from '../api';
+import { getBoxArtProfile } from '../boxArtFormat';
 import type { ConsoleSummary, Game } from '../types';
 import { ConsoleArtwork } from './ConsoleArtwork';
 import { GameCard } from './GameCard';
@@ -242,6 +243,8 @@ export const LibraryView: React.FC<Props> = ({
 
   // View 2: Games inside selected Console (or 'all')
   const accent = activeConsole?.accent_color || '#7c3aed';
+  const boxProfile = getBoxArtProfile(selectedConsoleId);
+  const isMixedAll = selectedConsoleId === 'all';
 
   return (
     <div className="space-y-6">
@@ -291,8 +294,15 @@ export const LibraryView: React.FC<Props> = ({
             </div>
           </div>
 
-          <div className="text-sm font-semibold text-slate-300 shrink-0">
-            {games.length} {games.length > 1 ? 'jeux affichés' : 'jeu affiché'}
+          <div className="flex flex-col items-end gap-1 shrink-0">
+            <div className="text-sm font-semibold text-slate-300">
+              {games.length} {games.length > 1 ? 'jeux affichés' : 'jeu affiché'}
+            </div>
+            {!isMixedAll && (
+              <span className="px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-[11px] text-slate-400">
+                {boxProfile.label}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -344,13 +354,14 @@ export const LibraryView: React.FC<Props> = ({
           <div className="w-8 h-8 border-2 border-violet-500/30 border-t-violet-400 rounded-full animate-spin" />
         </div>
       ) : games.length > 0 ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
+        <div className={`grid ${boxProfile.gridClass}`}>
           {games.map((g) => (
             <GameCard
               key={g.id}
               game={g}
               consoleInfo={consoleMap.get(g.system_id)}
               onSelect={onSelectGame}
+              uniformAspect={isMixedAll}
             />
           ))}
         </div>

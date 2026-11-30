@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
+import { getBoxArtProfile } from '../boxArtFormat';
 import type { Game, GameDetailResponse, MediaCandidate, User } from '../types';
 import { LanguageChips, RegionBadges } from './RegionFlags';
 
@@ -379,14 +380,24 @@ export const GameDetailModal: React.FC<Props> = ({
               <div className="absolute inset-0 bg-gradient-to-t from-[#0d1120] via-[#0d1120]/60 to-transparent" />
 
               <div className="absolute inset-x-0 bottom-0 p-6 flex items-end gap-5">
-                {/* Box Art */}
-                <div className="w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-slate-950 border border-white/15 shadow-2xl shrink-0 flex items-center justify-center">
+                {/* Box Art adapted to console box shape */}
+                <div
+                  className={`relative ${getBoxArtProfile(data.game.system_id).modalBoxClass} rounded-2xl overflow-hidden bg-slate-950 border border-white/15 shadow-2xl shrink-0 flex items-center justify-center`}
+                >
                   {data.game.box_art_url || data.game.screenshot_url ? (
-                    <img
-                      src={data.game.box_art_url || data.game.screenshot_url || ''}
-                      alt={data.game.title}
-                      className="w-full h-full object-cover"
-                    />
+                    <>
+                      <img
+                        src={data.game.box_art_url || data.game.screenshot_url || ''}
+                        alt=""
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-115 blur-lg opacity-35"
+                      />
+                      <img
+                        src={data.game.box_art_url || data.game.screenshot_url || ''}
+                        alt={data.game.title}
+                        className="relative z-[1] w-full h-full object-contain"
+                      />
+                    </>
                   ) : (
                     <Gamepad2 className="w-10 h-10 opacity-50" style={{ color: accent }} />
                   )}
