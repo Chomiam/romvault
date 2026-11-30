@@ -1,0 +1,120 @@
+mod auth;
+mod config;
+mod db;
+mod importer;
+mod models;
+mod retroachievements;
+mod routes;
+mod scanner;
+mod scraper;
+mod systems;
+
+use axum::{
+    extract::DefaultBodyLimit,
+    routing::{delete, get, post, put},
+    Router,
+};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tower_http::{
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
+use tracing::info;
+
+use config::AppConfig;
+use db::DbPool;
+
+pub struct AppState {
+    pub config: AppConfig,
+    pub db: DbPool,
+    pub http: reqwest::Client,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "romvault=info,tower_http=info".into()),
+        )
+        .init();
+
+    let cfg = AppConfig::from_env();
+    let default_roms = cfg.default_roms_dir.to_string_lossy().to_string();
+    let pool = db::init_pool(&cfg.db_path(), &default_roms)?;
+
+    let http = reqwest::Client::builder()
+        .user_agent("RomVault/0.1 (ES-DE Web Library)")
+        .build()?;
+
+    let media_dir = cfg.media_dir();
+    let static_dir = cfg.static_dir.clone();
+    let port = cfg.port;
+
+    let state = Arc::new(AppState {
+        config: cfg,
+        db: pool,
+        http,
+    });
+
+    let api = Router::new()
+        // Auth & Users
+        .route("/auth/status", get(auth::auth_status))
+        .route("/auth/setup", post(auth::setup_admin))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/users", get(auth::list_users).post(auth::create_user))
+        .route("/users/{id}/password", put(auth::update_password))
+        .route("/users/{id}", delete(auth::delete_user))
+        // Dashboard & Library
+        .route("/stats", get(routes::get_dashboard_stats))
+        .route("/consoles", get(routes::list_consoles))
+        .route("/games", get(routes::list_games))
+        .route(
+            "/games/{id}",
+            get(routes::get_game_detail)
+                .put(routes::update_game)
+                .delete(routes::delete_game),
+        )
+        .route("/games/{id}/download", get(routes::download_game))
+        .route("/games/{id}/scrape", post(routes::scrape_game))
+        .route("/games/{id}/check-ra", post(routes::check_game_ra))
+        // Importer (allow up to 16 GB ROM uploads)
+        .route(
+            "/import/upload",
+            post(importer::upload_roms).layer(DefaultBodyLimit::max(16 * 1024 * 1024 * 1024)),
+        )
+        .route("/import/jobs", get(importer::list_import_jobs))
+        .route("/import/jobs/clear", post(importer::clear_finished_jobs))
+        .route("/import/jobs/{id}/resolve", post(importer::resolve_import_job))
+        .route("/import/jobs/{id}", delete(importer::delete_import_job))
+        // Config & ES-DE Scanner
+        .route(
+            "/settings",
+            get(routes::get_settings_handler).put(routes::update_settings_handler),
+        )
+        .route("/config/fs-status", get(routes::get_fs_status))
+        .route("/config/init-esde", post(routes::init_esde_handler))
+        .route("/config/scan", post(routes::scan_library_handler))
+        .route("/config/batch-scrape", post(routes::batch_scrape_handler));
+
+    let index_html = static_dir.join("index.html");
+    let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_html));
+
+    let app = Router::new()
+        .nest("/api", api)
+        .nest_service("/media", ServeDir::new(media_dir))
+        .fallback_service(spa_service)
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    info!("RomVault listening on http://{}", addr);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}

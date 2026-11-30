@@ -1,0 +1,698 @@
+use axum::{
+    extract::{Multipart, Path as AxumPath, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use chrono::Utc;
+use rusqlite::params;
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tracing::{error, info};
+use uuid::Uuid;
+
+use crate::auth::AuthUser;
+use crate::db::DbPool;
+use crate::models::{DetectionCandidate, ImportJob};
+use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
+use crate::scanner::compute_file_hashes;
+use crate::scraper::{has_screenscraper_creds, query_screenscraper_by_rom, scrape_game_and_save};
+use crate::systems::{clean_title_from_filename, detect_system_local, find_system};
+use crate::AppState;
+
+fn update_job_stage(
+    pool: &DbPool,
+    job_id: &str,
+    status: &str,
+    progress: i32,
+    detail: &str,
+) {
+    if let Ok(conn) = pool.get() {
+        let _ = conn.execute(
+            "UPDATE import_jobs SET status = ?1, progress = ?2, stage_detail = ?3, updated_at = ?4 WHERE id = ?5",
+            params![status, progress, detail, Utc::now().to_rfc3339(), job_id],
+        );
+    }
+}
+
+fn load_job(pool: &DbPool, job_id: &str) -> Option<ImportJob> {
+    let conn = pool.get().ok()?;
+    conn.query_row(
+        "SELECT id, original_filename, staged_path, file_size, status, progress, stage_detail,
+                crc32, md5, sha1, detected_system, detection_method, candidates_json,
+                detected_title, game_id, error, created_at, updated_at
+         FROM import_jobs WHERE id = ?1",
+        params![job_id],
+        |r| {
+            let cand_json: String = r.get(12)?;
+            let candidates: Vec<DetectionCandidate> =
+                serde_json::from_str(&cand_json).unwrap_or_default();
+            Ok(ImportJob {
+                id: r.get(0)?,
+                original_filename: r.get(1)?,
+                staged_path: r.get(2)?,
+                file_size: r.get(3)?,
+                status: r.get(4)?,
+                progress: r.get(5)?,
+                stage_detail: r.get(6)?,
+                crc32: r.get(7)?,
+                md5: r.get(8)?,
+                sha1: r.get(9)?,
+                detected_system: r.get(10)?,
+                detection_method: r.get(11)?,
+                candidates,
+                detected_title: r.get(13)?,
+                game_id: r.get(14)?,
+                error: r.get(15)?,
+                created_at: r.get(16)?,
+                updated_at: r.get(17)?,
+            })
+        },
+    )
+    .ok()
+}
+
+pub async fn list_import_jobs(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let mut stmt = match conn.prepare(
+        "SELECT id, original_filename, staged_path, file_size, status, progress, stage_detail,
+                crc32, md5, sha1, detected_system, detection_method, candidates_json,
+                detected_title, game_id, error, created_at, updated_at
+         FROM import_jobs ORDER BY created_at DESC LIMIT 100",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let jobs: Vec<ImportJob> = stmt
+        .query_map([], |r| {
+            let cand_json: String = r.get(12)?;
+            let candidates: Vec<DetectionCandidate> =
+                serde_json::from_str(&cand_json).unwrap_or_default();
+            Ok(ImportJob {
+                id: r.get(0)?,
+                original_filename: r.get(1)?,
+                staged_path: r.get(2)?,
+                file_size: r.get(3)?,
+                status: r.get(4)?,
+                progress: r.get(5)?,
+                stage_detail: r.get(6)?,
+                crc32: r.get(7)?,
+                md5: r.get(8)?,
+                sha1: r.get(9)?,
+                detected_system: r.get(10)?,
+                detection_method: r.get(11)?,
+                candidates,
+                detected_title: r.get(13)?,
+                game_id: r.get(14)?,
+                error: r.get(15)?,
+                created_at: r.get(16)?,
+                updated_at: r.get(17)?,
+            })
+        })
+        .map(|iter| iter.filter_map(|x| x.ok()).collect())
+        .unwrap_or_default();
+
+    Json(jobs).into_response()
+}
+
+pub async fn upload_roms(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let mut forced_system: Option<String> = None;
+    let mut created_jobs: Vec<ImportJob> = Vec::new();
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let field_name = field.name().unwrap_or("").to_string();
+
+        if field_name == "system_id" {
+            if let Ok(text) = field.text().await {
+                let t = text.trim().to_string();
+                if !t.is_empty() && find_system(&t).is_some() {
+                    forced_system = Some(t);
+                }
+            }
+            continue;
+        }
+
+        let Some(raw_filename) = field.file_name().map(|s| s.to_string()) else {
+            continue;
+        };
+
+        // Sanitize filename to prevent path traversal
+        let safe_filename = Path::new(&raw_filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rom.bin")
+            .to_string();
+
+        let job_id = Uuid::new_v4().to_string();
+        let job_dir = state.config.staging_dir().join(&job_id);
+        if let Err(e) = fs::create_dir_all(&job_dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+
+        let staged_path = job_dir.join(&safe_filename);
+        let mut out_file = match tokio::fs::File::create(&staged_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+
+        let mut total_bytes: i64 = 0;
+        while let Ok(Some(chunk)) = field.chunk().await {
+            if let Err(e) = out_file.write_all(&chunk).await {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            total_bytes += chunk.len() as i64;
+        }
+        let _ = out_file.flush().await;
+
+        let now = Utc::now().to_rfc3339();
+        let staged_str = staged_path.to_string_lossy().to_string();
+        let clean_title = clean_title_from_filename(&safe_filename);
+
+        {
+            let conn = match state.db.get() {
+                Ok(c) => c,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                        .into_response()
+                }
+            };
+            let _ = conn.execute(
+                "INSERT INTO import_jobs (
+                    id, original_filename, staged_path, file_size, status, progress,
+                    stage_detail, detected_system, detected_title, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, 'queued', 10, 'Fichier reçu, analyse en attente...', ?5, ?6, ?7, ?8)",
+                params![
+                    job_id,
+                    safe_filename,
+                    staged_str,
+                    total_bytes,
+                    forced_system,
+                    clean_title,
+                    now,
+                    now
+                ],
+            );
+        }
+
+        if let Some(job) = load_job(&state.db, &job_id) {
+            created_jobs.push(job);
+        }
+
+        // Spawn async import pipeline
+        let state_clone = Arc::clone(&state);
+        let jid = job_id.clone();
+        let forced = forced_system.clone();
+        tokio::spawn(async move {
+            process_import_job(state_clone, jid, forced, None).await;
+        });
+    }
+
+    (StatusCode::ACCEPTED, Json(created_jobs)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ResolveJobRequest {
+    pub system_id: String,
+    pub custom_title: Option<String>,
+}
+
+pub async fn resolve_import_job(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+    Json(req): Json<ResolveJobRequest>,
+) -> impl IntoResponse {
+    if find_system(&req.system_id).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Console ES-DE inconnue" })),
+        )
+            .into_response();
+    }
+
+    let Some(job) = load_job(&state.db, &job_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Tâche d'importation introuvable" })),
+        )
+            .into_response();
+    };
+
+    if !Path::new(&job.staged_path).exists() {
+        return (
+            StatusCode::GONE,
+            Json(serde_json::json!({ "error": "Le fichier temporaire n'existe plus" })),
+        )
+            .into_response();
+    }
+
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE import_jobs SET status = 'moving', progress = 55, stage_detail = 'Console sélectionnée manuellement, reprise...', detected_system = ?1, detection_method = 'Sélection manuelle', detected_title = COALESCE(?2, detected_title), error = NULL, updated_at = ?3 WHERE id = ?4",
+            params![req.system_id, req.custom_title, Utc::now().to_rfc3339(), job_id],
+        );
+    }
+
+    let state_clone = Arc::clone(&state);
+    let jid = job_id.clone();
+    let sys = req.system_id.clone();
+    let custom_title = req.custom_title.clone();
+    tokio::spawn(async move {
+        finalize_import_job(state_clone, jid, sys, custom_title).await;
+    });
+
+    match load_job(&state.db, &job_id) {
+        Some(updated) => Json(updated).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+pub async fn delete_import_job(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Some(job) = load_job(&state.db, &job_id) {
+        let staged = PathBuf::from(&job.staged_path);
+        if let Some(parent) = staged.parent() {
+            if parent.starts_with(state.config.staging_dir()) {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+    }
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute("DELETE FROM import_jobs WHERE id = ?1", params![job_id]);
+    }
+    Json(serde_json::json!({ "ok": true }))
+}
+
+pub async fn clear_finished_jobs(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "DELETE FROM import_jobs WHERE status IN ('completed', 'failed')",
+            [],
+        );
+    }
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn process_import_job(
+    state: Arc<AppState>,
+    job_id: String,
+    forced_system: Option<String>,
+    custom_title: Option<String>,
+) {
+    let Some(job) = load_job(&state.db, &job_id) else {
+        return;
+    };
+    let staged_path = PathBuf::from(&job.staged_path);
+
+    // Step 1: Hashing
+    update_job_stage(
+        &state.db,
+        &job_id,
+        "hashing",
+        20,
+        "Calcul des empreintes CRC32 / MD5 / SHA1...",
+    );
+
+    let staged_for_hash = staged_path.clone();
+    let hashes = match tokio::task::spawn_blocking(move || compute_file_hashes(&staged_for_hash)).await {
+        Ok(Ok(h)) => h,
+        _ => {
+            if let Ok(conn) = state.db.get() {
+                let _ = conn.execute(
+                    "UPDATE import_jobs SET status = 'failed', error = 'Impossible de lire/hacher le fichier', updated_at = ?1 WHERE id = ?2",
+                    params![Utc::now().to_rfc3339(), job_id],
+                );
+            }
+            return;
+        }
+    };
+
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE import_jobs SET crc32 = ?1, md5 = ?2, sha1 = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                hashes.crc32,
+                if hashes.md5.is_empty() { None } else { Some(&hashes.md5) },
+                if hashes.sha1.is_empty() { None } else { Some(&hashes.sha1) },
+                Utc::now().to_rfc3339(),
+                job_id
+            ],
+        );
+    }
+
+    // Step 2: Console detection
+    update_job_stage(
+        &state.db,
+        &job_id,
+        "detecting",
+        38,
+        "Détection de la console (extension, en-têtes binaires, ScreenScraper)...",
+    );
+
+    let mut chosen_system: Option<String> = forced_system.clone();
+    let mut detection_method: Option<String> = forced_system
+        .as_ref()
+        .map(|_| "Pré-sélection utilisateur".to_string());
+    let mut candidates: Vec<DetectionCandidate> = Vec::new();
+    let mut detected_title: Option<String> = None;
+
+    if chosen_system.is_none() {
+        let p_clone = staged_path.clone();
+        let fname_clone = job.original_filename.clone();
+        let (local_match, local_cands) =
+            tokio::task::spawn_blocking(move || detect_system_local(&p_clone, &fname_clone))
+                .await
+                .unwrap_or((None, vec![]));
+
+        candidates = local_cands;
+        if let Some((sys_id, method)) = local_match {
+            chosen_system = Some(sys_id.to_string());
+            detection_method = Some(method);
+        }
+    }
+
+    // Step 2b: If still unknown, try ScreenScraper hash lookup without systemeid!
+    if chosen_system.is_none() {
+        if let Ok(settings) = crate::db::get_settings(&state.db) {
+            if has_screenscraper_creds(&settings) {
+                update_job_stage(
+                    &state.db,
+                    &job_id,
+                    "detecting",
+                    46,
+                    "Interrogation de ScreenScraper par empreinte pour identifier la console...",
+                );
+                if let Ok(Some(ss_info)) = query_screenscraper_by_rom(
+                    &state.http,
+                    &settings,
+                    None,
+                    &job.original_filename,
+                    job.file_size,
+                    Some(&hashes.crc32),
+                    if hashes.md5.is_empty() { None } else { Some(&hashes.md5) },
+                    if hashes.sha1.is_empty() { None } else { Some(&hashes.sha1) },
+                )
+                .await
+                {
+                    if let Some(t) = ss_info.title {
+                        detected_title = Some(t);
+                    }
+                    if let Some(ss_sys) = ss_info.detected_system_id {
+                        if let Some(sys_def) = find_system(&ss_sys) {
+                            candidates.insert(
+                                0,
+                                DetectionCandidate {
+                                    system_id: sys_def.id.to_string(),
+                                    system_name: sys_def.name.to_string(),
+                                    confidence: 0.96,
+                                    reason: "Identifié par empreinte sur ScreenScraper".to_string(),
+                                },
+                            );
+                            chosen_system = Some(sys_def.id.to_string());
+                            detection_method = Some("ScreenScraper (empreinte)".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Save detection info
+    if let Ok(conn) = state.db.get() {
+        let cand_json = serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_string());
+        let _ = conn.execute(
+            "UPDATE import_jobs SET detected_system = ?1, detection_method = ?2, candidates_json = ?3, detected_title = COALESCE(?4, detected_title), updated_at = ?5 WHERE id = ?6",
+            params![
+                chosen_system,
+                detection_method,
+                cand_json,
+                detected_title,
+                Utc::now().to_rfc3339(),
+                job_id
+            ],
+        );
+    }
+
+    // If still unknown -> Pause for Manual Fallback!
+    let Some(system_id) = chosen_system else {
+        update_job_stage(
+            &state.db,
+            &job_id,
+            "needs_manual",
+            50,
+            "Console non détectée automatiquement — sélection manuelle requise",
+        );
+        info!("Import job {} requires manual console selection", job_id);
+        return;
+    };
+
+    finalize_import_job(state, job_id, system_id, custom_title).await;
+}
+
+async fn finalize_import_job(
+    state: Arc<AppState>,
+    job_id: String,
+    system_id: String,
+    custom_title: Option<String>,
+) {
+    let Some(job) = load_job(&state.db, &job_id) else {
+        return;
+    };
+
+    let settings = match crate::db::get_settings(&state.db) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Settings error: {}", e);
+            return;
+        }
+    };
+
+    // Step 3: Move file to ES-DE folder
+    update_job_stage(
+        &state.db,
+        &job_id,
+        "moving",
+        60,
+        &format!("Déplacement vers {}/{}/...", settings.roms_dir, system_id),
+    );
+
+    let dest_dir = PathBuf::from(&settings.roms_dir).join(&system_id);
+    if let Err(e) = fs::create_dir_all(&dest_dir) {
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "UPDATE import_jobs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                params![format!("Impossible de créer le dossier ES-DE : {}", e), Utc::now().to_rfc3339(), job_id],
+            );
+        }
+        return;
+    }
+
+    let dest_path = dest_dir.join(&job.original_filename);
+    let staged_path = PathBuf::from(&job.staged_path);
+
+    // Try rename first (fast same-fs), fallback to copy + remove (cross-device between /data and /roms!)
+    let move_res = fs::rename(&staged_path, &dest_path).or_else(|_| {
+        fs::copy(&staged_path, &dest_path)?;
+        let _ = fs::remove_file(&staged_path);
+        Ok::<(), std::io::Error>(())
+    });
+
+    if let Err(e) = move_res {
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "UPDATE import_jobs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                params![format!("Erreur de déplacement du fichier : {}", e), Utc::now().to_rfc3339(), job_id],
+            );
+        }
+        return;
+    }
+
+    // Clean staging parent dir
+    if let Some(parent) = staged_path.parent() {
+        if parent.starts_with(state.config.staging_dir()) {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    // Insert or update game in SQLite
+    let dest_str = dest_path.to_string_lossy().to_string();
+    let title = custom_title
+        .filter(|t| !t.trim().is_empty())
+        .or(job.detected_title.clone())
+        .unwrap_or_else(|| clean_title_from_filename(&job.original_filename));
+
+    let now = Utc::now().to_rfc3339();
+    let game_id: i64 = {
+        let conn = match state.db.get() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM games WHERE file_path = ?1",
+                params![dest_str],
+                |r| r.get(0),
+            )
+            .ok();
+
+        if let Some(id) = existing {
+            let _ = conn.execute(
+                "UPDATE games SET system_id = ?1, file_size = ?2, crc32 = ?3, md5 = ?4, sha1 = ?5, title = ?6, updated_at = ?7 WHERE id = ?8",
+                params![system_id, job.file_size, job.crc32, job.md5, job.sha1, title, now, id],
+            );
+            id
+        } else {
+            if let Err(e) = conn.execute(
+                "INSERT INTO games (
+                    system_id, filename, file_path, file_size,
+                    crc32, md5, sha1, title, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    system_id,
+                    job.original_filename,
+                    dest_str,
+                    job.file_size,
+                    job.crc32,
+                    job.md5,
+                    job.sha1,
+                    title,
+                    now,
+                    now
+                ],
+            ) {
+                let _ = conn.execute(
+                    "UPDATE import_jobs SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![format!("Erreur base de données : {}", e), now, job_id],
+                );
+                return;
+            }
+            conn.last_insert_rowid()
+        }
+    };
+
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE import_jobs SET game_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![game_id, Utc::now().to_rfc3339(), job_id],
+        );
+    }
+
+    // Step 4: ScreenScraper
+    if settings.auto_scrape_on_import && has_screenscraper_creds(&settings) {
+        update_job_stage(
+            &state.db,
+            &job_id,
+            "scraping",
+            76,
+            "Scraping des métadonnées et jaquettes via ScreenScraper...",
+        );
+        match scrape_game_and_save(
+            &state.http,
+            &state.db,
+            &state.config.media_dir(),
+            game_id,
+            None,
+        )
+        .await
+        {
+            Ok(true) => {
+                update_job_stage(
+                    &state.db,
+                    &job_id,
+                    "scraping",
+                    85,
+                    "Métadonnées et jaquettes téléchargées !",
+                );
+            }
+            Ok(false) => {
+                update_job_stage(
+                    &state.db,
+                    &job_id,
+                    "scraping",
+                    85,
+                    "Aucun résultat trouvé sur ScreenScraper (métadonnées locales conservées)",
+                );
+            }
+            Err(e) => {
+                update_job_stage(
+                    &state.db,
+                    &job_id,
+                    "scraping",
+                    85,
+                    &format!("ScreenScraper ignoré : {}", e),
+                );
+            }
+        }
+    }
+
+    // Step 5: RetroAchievements
+    if settings.auto_ra_on_import && has_ra_creds(&settings) {
+        update_job_stage(
+            &state.db,
+            &job_id,
+            "checking_ra",
+            92,
+            "Vérification des RetroAchievements...",
+        );
+        let _ = check_game_retroachievements(&state.http, &state.db, game_id).await;
+    }
+
+    // Done!
+    update_job_stage(
+        &state.db,
+        &job_id,
+        "completed",
+        100,
+        &format!("Importé avec succès dans {}/", system_id),
+    );
+}

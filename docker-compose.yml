@@ -1,0 +1,21 @@
+services:
+  romvault:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: romvault:latest
+    container_name: romvault
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "${PORT:-4567}:4567"
+    environment:
+      - PORT=4567
+      - DATA_DIR=/data
+      - ROMS_DIR=/roms
+      - TZ=Europe/Paris
+    volumes:
+      # Dossier des données persistantes Docker (base SQLite, jaquettes, staging, secret JWT)
+      - ${DATA_DIR:-/mnt/nvme/docker/romvault/data}:/data
+      # Dossier des ROMs (arborescence ES-DE)
+      - ${ROMS_DIR:-/mnt/storage/emulation/roms}:/roms

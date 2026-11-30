@@ -1,0 +1,158 @@
+export interface User {
+  id: number;
+  username: string;
+  role: 'admin' | 'user' | string;
+  created_at: string;
+}
+
+export interface AuthStatus {
+  needs_setup: boolean;
+  authenticated: boolean;
+  user: User | null;
+}
+
+export interface ConsoleSummary {
+  id: string;
+  name: string;
+  short_name: string;
+  manufacturer: string;
+  release_year: number;
+  category: 'console' | 'handheld' | 'arcade' | 'computer' | string;
+  accent_color: string;
+  extensions: string[];
+  screenscraper_id: number | null;
+  ra_console_id: number | null;
+  rom_count: number;
+  scraped_count: number;
+  ra_count: number;
+  folder_exists: boolean;
+}
+
+export interface Game {
+  id: number;
+  system_id: string;
+  filename: string;
+  file_path: string;
+  file_size: number;
+  crc32: string | null;
+  md5: string | null;
+  sha1: string | null;
+  title: string;
+  description: string | null;
+  release_date: string | null;
+  developer: string | null;
+  publisher: string | null;
+  genre: string | null;
+  players: string | null;
+  rating: number | null;
+  region: string | null;
+  box_art_url: string | null;
+  screenshot_url: string | null;
+  fanart_url: string | null;
+  wheel_url: string | null;
+  screenscraper_id: string | null;
+  scraped: boolean;
+  ra_game_id: number | null;
+  ra_achievements_count: number;
+  ra_points: number;
+  ra_checked: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RaAchievement {
+  id: number;
+  game_id: number;
+  ra_id: number;
+  title: string;
+  description: string;
+  points: number;
+  badge_url: string | null;
+  display_order: number;
+}
+
+export interface GameDetailResponse {
+  game: Game;
+  console: ConsoleSummary | null;
+  achievements: RaAchievement[];
+  ra_configured: boolean;
+}
+
+export interface DetectionCandidate {
+  system_id: string;
+  system_name: string;
+  confidence: number;
+  reason: string;
+}
+
+export interface ImportJob {
+  id: string;
+  original_filename: string;
+  staged_path: string;
+  file_size: number;
+  status:
+    | 'queued'
+    | 'hashing'
+    | 'detecting'
+    | 'needs_manual'
+    | 'moving'
+    | 'scraping'
+    | 'checking_ra'
+    | 'completed'
+    | 'failed'
+    | string;
+  progress: number;
+  stage_detail: string;
+  crc32: string | null;
+  md5: string | null;
+  sha1: string | null;
+  detected_system: string | null;
+  detection_method: string | null;
+  candidates: DetectionCandidate[];
+  detected_title: string | null;
+  game_id: number | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AppSettings {
+  roms_dir: string;
+  ss_dev_id: string;
+  ss_dev_password: string;
+  ss_user: string;
+  ss_password: string;
+  ss_language: string;
+  ss_region: string;
+  ra_username: string;
+  ra_api_key: string;
+  auto_scrape_on_import: boolean;
+  auto_ra_on_import: boolean;
+}
+
+export interface FsStatus {
+  roms_dir: string;
+  exists: boolean;
+  writable: boolean;
+  existing_esde_folders: number;
+  total_esde_folders: number;
+  detected_files_count: number;
+}
+
+export interface ScanResult {
+  scanned_systems: number;
+  added_games: number;
+  updated_games: number;
+  removed_games: number;
+  total_games: number;
+}
+
+export interface DashboardStats {
+  total_games: number;
+  total_consoles_with_games: number;
+  total_scraped: number;
+  total_with_ra: number;
+  total_size_bytes: number;
+  recent_games: Game[];
+  top_consoles: ConsoleSummary[];
+}

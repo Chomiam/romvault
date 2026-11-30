@@ -1,0 +1,443 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Calendar,
+  Download,
+  ExternalLink,
+  FileCode2,
+  Gamepad2,
+  HardDrive,
+  RefreshCw,
+  Search,
+  Star,
+  Trash2,
+  Trophy,
+  Users,
+  X,
+} from 'lucide-react';
+import { api, formatBytes } from '../api';
+import type { GameDetailResponse } from '../types';
+
+interface Props {
+  gameId: number;
+  isAdmin: boolean;
+  onClose: () => void;
+  onUpdated: () => void;
+}
+
+export const GameDetailModal: React.FC<Props> = ({
+  gameId,
+  isAdmin,
+  onClose,
+  onUpdated,
+}) => {
+  const [data, setData] = useState<GameDetailResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [scraping, setScraping] = useState(false);
+  const [checkingRa, setCheckingRa] = useState(false);
+  const [customQuery, setCustomQuery] = useState('');
+  const [showCustomScrape, setShowCustomScrape] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const res = await api.getGameDetail(gameId);
+      setData(res);
+      setCustomQuery(res.game.title);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Erreur de chargement');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, [gameId]);
+
+  const handleScrape = async (query?: string) => {
+    setScraping(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await api.scrapeGame(gameId, query);
+      if (res.found) {
+        setStatusMsg('Métadonnées et jaquettes mises à jour depuis ScreenScraper !');
+        await load();
+        onUpdated();
+      } else {
+        setErrorMsg('Aucun jeu correspondant trouvé sur ScreenScraper. Essayez une recherche manuelle.');
+        setShowCustomScrape(true);
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Erreur ScreenScraper');
+    } finally {
+      setScraping(false);
+    }
+  };
+
+  const handleCheckRa = async () => {
+    setCheckingRa(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await api.checkGameRa(gameId);
+      if (res.matched) {
+        setStatusMsg(
+          `RetroAchievements trouvé : ${res.achievements_count} succès (${res.points} pts) !`
+        );
+      } else {
+        setStatusMsg('Aucun set RetroAchievements trouvé pour cette ROM.');
+      }
+      await load();
+      onUpdated();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Erreur RetroAchievements');
+    } finally {
+      setCheckingRa(false);
+    }
+  };
+
+  const handleDelete = async (deleteFile: boolean) => {
+    const label = deleteFile
+      ? 'Supprimer ce jeu ET le fichier ROM sur le disque ?'
+      : 'Retirer ce jeu de la base de données (le fichier reste sur le disque) ?';
+    if (!window.confirm(label)) return;
+    try {
+      await api.deleteGame(gameId, deleteFile);
+      onUpdated();
+      onClose();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Erreur de suppression');
+    }
+  };
+
+  const accent = data?.console?.accent_color || '#7c3aed';
+  const backdrop = data?.game.fanart_url || data?.game.screenshot_url || data?.game.box_art_url;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-4xl max-h-[90vh] overflow-y-auto glass-card rounded-3xl shadow-2xl relative border border-white/15"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          onClick={onClose}
+          className="absolute top-4 right-4 z-30 w-9 h-9 rounded-full bg-black/60 hover:bg-black/85 border border-white/15 text-slate-200 flex items-center justify-center transition cursor-pointer"
+        >
+          <X className="w-5 h-5" />
+        </button>
+
+        {loading || !data ? (
+          <div className="p-16 flex flex-col items-center justify-center gap-3 text-slate-400">
+            <div className="w-8 h-8 border-2 border-violet-500/30 border-t-violet-400 rounded-full animate-spin" />
+            <span>Chargement de la fiche...</span>
+          </div>
+        ) : (
+          <>
+            {/* Cinematic Hero Header */}
+            <div className="relative h-56 sm:h-64 overflow-hidden">
+              {backdrop ? (
+                <img
+                  src={backdrop}
+                  alt=""
+                  className="w-full h-full object-cover scale-105 blur-[3px] opacity-45"
+                />
+              ) : (
+                <div
+                  className="w-full h-full"
+                  style={{
+                    background: `radial-gradient(ellipse at top, ${accent}40, #0a0e1a 80%)`,
+                  }}
+                />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-[#0d1120] via-[#0d1120]/60 to-transparent" />
+
+              <div className="absolute inset-x-0 bottom-0 p-6 flex items-end gap-5">
+                {/* Box Art */}
+                <div className="w-28 sm:w-36 aspect-[3/4] rounded-2xl overflow-hidden bg-slate-950 border border-white/15 shadow-2xl shrink-0 flex items-center justify-center">
+                  {data.game.box_art_url || data.game.screenshot_url ? (
+                    <img
+                      src={data.game.box_art_url || data.game.screenshot_url || ''}
+                      alt={data.game.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Gamepad2 className="w-10 h-10 opacity-50" style={{ color: accent }} />
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1 pb-1">
+                  <div className="flex flex-wrap items-center gap-2 mb-2">
+                    <span
+                      className="px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider text-white"
+                      style={{ backgroundColor: accent }}
+                    >
+                      {data.console?.name || data.game.system_id}
+                    </span>
+                    {data.game.genre && (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs bg-white/10 text-slate-200">
+                        {data.game.genre}
+                      </span>
+                    )}
+                    {data.game.rating != null && data.game.rating > 0 && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs bg-amber-500/20 text-amber-300 font-semibold">
+                        <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
+                        {data.game.rating.toFixed(1)} / 5
+                      </span>
+                    )}
+                  </div>
+                  <h2 className="text-2xl sm:text-3xl font-bold text-white leading-tight truncate">
+                    {data.game.title}
+                  </h2>
+                  <p className="text-xs font-mono text-slate-400 mt-1 truncate">
+                    {data.game.filename}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Body */}
+            <div className="p-6 space-y-6">
+              {/* Action Bar */}
+              <div className="flex flex-wrap items-center gap-3">
+                <a
+                  href={`/api/games/${data.game.id}/download`}
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-sm shadow-lg shadow-violet-600/25 flex items-center gap-2 transition"
+                >
+                  <Download className="w-4 h-4" />
+                  Télécharger la ROM ({formatBytes(data.game.file_size)})
+                </a>
+
+                <button
+                  onClick={() => handleScrape()}
+                  disabled={scraping}
+                  className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-sm font-medium flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-4 h-4 ${scraping ? 'animate-spin' : ''}`} />
+                  {scraping ? 'Scraping...' : 'Scraper (ScreenScraper)'}
+                </button>
+
+                <button
+                  onClick={() => setShowCustomScrape((v) => !v)}
+                  className="px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-sm flex items-center gap-1.5 transition cursor-pointer"
+                  title="Recherche manuelle ScreenScraper"
+                >
+                  <Search className="w-4 h-4" />
+                  Recherche manuelle
+                </button>
+
+                <button
+                  onClick={handleCheckRa}
+                  disabled={checkingRa}
+                  className="px-4 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-sm font-medium flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  <Trophy className={`w-4 h-4 ${checkingRa ? 'animate-pulse' : ''}`} />
+                  {checkingRa ? 'Vérification...' : 'Vérifier RetroAchievements'}
+                </button>
+
+                {isAdmin && (
+                  <button
+                    onClick={() => handleDelete(false)}
+                    className="ml-auto px-3 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300 text-sm flex items-center gap-1.5 transition cursor-pointer"
+                    title="Retirer de la bibliothèque"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {showCustomScrape && (
+                <div className="flex gap-2 p-3 rounded-xl bg-slate-950/70 border border-white/10">
+                  <input
+                    type="text"
+                    value={customQuery}
+                    onChange={(e) => setCustomQuery(e.target.value)}
+                    placeholder="Nom du jeu à rechercher sur ScreenScraper..."
+                    className="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-white/10 text-sm text-white focus:outline-none focus:border-violet-500"
+                  />
+                  <button
+                    onClick={() => handleScrape(customQuery)}
+                    disabled={scraping || !customQuery.trim()}
+                    className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-sm font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    Rechercher
+                  </button>
+                </div>
+              )}
+
+              {statusMsg && (
+                <div className="px-4 py-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm">
+                  {statusMsg}
+                </div>
+              )}
+              {errorMsg && (
+                <div className="px-4 py-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm">
+                  {errorMsg}
+                </div>
+              )}
+
+              {/* Synopsis & Metadata Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                <div className="md:col-span-2 space-y-4">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                      Synopsis
+                    </h3>
+                    <p className="text-sm text-slate-300 leading-relaxed whitespace-pre-line">
+                      {data.game.description ||
+                        'Aucune description disponible. Lancez un scraping ScreenScraper pour enrichir cette fiche.'}
+                    </p>
+                  </div>
+
+                  {data.game.screenshot_url && (
+                    <div>
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                        Capture d’écran
+                      </h3>
+                      <img
+                        src={data.game.screenshot_url}
+                        alt="Screenshot"
+                        className="rounded-2xl border border-white/10 max-h-60 object-contain bg-black"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Technical & Game Info */}
+                <div className="space-y-3 p-4 rounded-2xl bg-slate-950/60 border border-white/8 text-sm h-fit">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                    Informations
+                  </h3>
+                  <InfoRow icon={<Calendar className="w-3.5 h-3.5" />} label="Sortie" value={data.game.release_date || '—'} />
+                  <InfoRow icon={<Gamepad2 className="w-3.5 h-3.5" />} label="Développeur" value={data.game.developer || '—'} />
+                  <InfoRow icon={<Gamepad2 className="w-3.5 h-3.5" />} label="Éditeur" value={data.game.publisher || '—'} />
+                  <InfoRow icon={<Users className="w-3.5 h-3.5" />} label="Joueurs" value={data.game.players || '—'} />
+                  <InfoRow icon={<HardDrive className="w-3.5 h-3.5" />} label="Taille" value={formatBytes(data.game.file_size)} />
+
+                  <div className="pt-2 border-t border-white/10 space-y-1.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                      <FileCode2 className="w-3.5 h-3.5" /> Empreintes ROM
+                    </div>
+                    {data.game.crc32 && (
+                      <div className="text-[11px] font-mono text-slate-400 truncate">
+                        CRC32: <span className="text-slate-200">{data.game.crc32}</span>
+                      </div>
+                    )}
+                    {data.game.md5 && (
+                      <div className="text-[11px] font-mono text-slate-400 truncate">
+                        MD5: <span className="text-slate-200">{data.game.md5}</span>
+                      </div>
+                    )}
+                    <div className="text-[11px] font-mono text-slate-500 break-all pt-1">
+                      {data.game.file_path}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* RetroAchievements Section */}
+              <div className="rounded-2xl bg-gradient-to-br from-amber-500/8 via-slate-950/80 to-slate-950/80 border border-amber-500/20 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
+                      <Trophy className="w-5 h-5 text-amber-400" />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-white flex items-center gap-2">
+                        RetroAchievements
+                        {data.game.ra_achievements_count > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-xs bg-amber-500 text-slate-950 font-bold">
+                            {data.game.ra_achievements_count} succès • {data.game.ra_points} pts
+                          </span>
+                        )}
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        {data.game.ra_achievements_count > 0
+                          ? 'Ce jeu dispose de succès communautaires RetroAchievements.'
+                          : data.game.ra_checked
+                          ? 'Aucun set RetroAchievements détecté pour cette ROM.'
+                          : data.ra_configured
+                          ? 'Cliquez sur « Vérifier RetroAchievements » pour rechercher les succès.'
+                          : 'Configurez votre clé API RetroAchievements dans Configuration pour activer la détection.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {data.game.ra_game_id && (
+                    <a
+                      href={`https://retroachievements.org/game/${data.game.ra_game_id}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-semibold flex items-center gap-1.5 transition"
+                    >
+                      Voir sur RetroAchievements
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
+
+                {data.achievements.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                    {data.achievements.map((ach) => (
+                      <div
+                        key={ach.id}
+                        className="flex items-center gap-3 p-2.5 rounded-xl bg-slate-950/75 border border-white/8"
+                      >
+                        {ach.badge_url ? (
+                          <img
+                            src={ach.badge_url}
+                            alt={ach.title}
+                            loading="lazy"
+                            className="w-11 h-11 rounded-lg border border-amber-500/30 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-11 h-11 rounded-lg bg-amber-500/10 flex items-center justify-center shrink-0">
+                            <Trophy className="w-5 h-5 text-amber-400" />
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-white truncate">
+                              {ach.title}
+                            </span>
+                            <span className="text-[10px] font-bold text-amber-400 shrink-0">
+                              {ach.points} pts
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">
+                            {ach.description}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const InfoRow: React.FC<{ icon: React.ReactNode; label: string; value: string }> = ({
+  icon,
+  label,
+  value,
+}) => (
+  <div className="flex items-center justify-between gap-2">
+    <span className="text-slate-400 flex items-center gap-1.5 text-xs">
+      {icon}
+      {label}
+    </span>
+    <span className="text-slate-200 font-medium text-xs text-right truncate max-w-[60%]">
+      {value}
+    </span>
+  </div>
+);

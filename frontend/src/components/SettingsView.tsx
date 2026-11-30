@@ -1,0 +1,578 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  FolderPlus,
+  FolderSync,
+  HardDrive,
+  KeyRound,
+  Loader2,
+  Save,
+  Shield,
+  Sparkles,
+  Trash2,
+  Trophy,
+  UserPlus,
+  Users,
+  XCircle,
+} from 'lucide-react';
+import { api } from '../api';
+import type { AppSettings, FsStatus, ScanResult, User } from '../types';
+
+interface Props {
+  currentUser: User;
+  onLibraryChanged: () => void;
+}
+
+export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged }) => {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [fsStatus, setFsStatus] = useState<FsStatus | null>(null);
+  const [users, setUsers] = useState<User[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [initializing, setInitializing] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [batchScraping, setBatchScraping] = useState(false);
+  const [scanResult, setScanResult] = useState<ScanResult | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // New user form
+  const [newUsername, setNewUsername] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newRole, setNewRole] = useState<'user' | 'admin'>('user');
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setError(null);
+    setTimeout(() => setToast(null), 5000);
+  };
+
+  const loadAll = async () => {
+    try {
+      const [s, fs, u] = await Promise.all([
+        api.getSettings(),
+        api.getFsStatus(),
+        api.listUsers(),
+      ]);
+      setSettings(s);
+      setFsStatus(fs);
+      setUsers(u);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Erreur de chargement');
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settings) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const saved = await api.saveSettings(settings);
+      setSettings(saved);
+      const fs = await api.getFsStatus();
+      setFsStatus(fs);
+      showToast('Configuration sauvegardée !');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur de sauvegarde');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleInitEsde = async () => {
+    setInitializing(true);
+    setError(null);
+    try {
+      const res = await api.initEsde();
+      setFsStatus(res.fs_status);
+      onLibraryChanged();
+      showToast(
+        res.created_folders > 0
+          ? `Arborescence ES-DE initialisée (${res.created_folders} dossiers créés) !`
+          : 'Tous les dossiers ES-DE existent déjà.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur création dossiers');
+    } finally {
+      setInitializing(false);
+    }
+  };
+
+  const handleScan = async () => {
+    setScanning(true);
+    setError(null);
+    try {
+      const res = await api.scanLibrary();
+      setScanResult(res);
+      const fs = await api.getFsStatus();
+      setFsStatus(fs);
+      onLibraryChanged();
+      showToast(
+        `Scan terminé : +${res.added_games} ajoutées, ${res.updated_games} MAJ, ${res.removed_games} supprimées (${res.total_games} total).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur lors du scan');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleBatchScrape = async () => {
+    setBatchScraping(true);
+    setError(null);
+    try {
+      const res = await api.batchScrape(undefined, true);
+      showToast(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur batch scraping');
+    } finally {
+      setBatchScraping(false);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api.createUser(newUsername, newPassword, newRole);
+      setNewUsername('');
+      setNewPassword('');
+      setNewRole('user');
+      setUsers(await api.listUsers());
+      showToast('Utilisateur créé !');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur création utilisateur');
+    }
+  };
+
+  const handleDeleteUser = async (id: number, uname: string) => {
+    if (!window.confirm(`Supprimer l’utilisateur "${uname}" ?`)) return;
+    try {
+      await api.deleteUser(id);
+      setUsers(await api.listUsers());
+      showToast(`Utilisateur ${uname} supprimé.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur suppression');
+    }
+  };
+
+  if (!settings) {
+    return (
+      <div className="py-16 flex justify-center">
+        <Loader2 className="w-8 h-8 text-violet-400 animate-spin" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6 max-w-5xl">
+      <div>
+        <h1 className="text-2xl sm:text-3xl font-bold text-white">Configuration & Comptes</h1>
+        <p className="text-sm text-slate-400 mt-1">
+          Définissez le dossier ROMs ES-DE, vos clés ScreenScraper / RetroAchievements et gérez les comptes du réseau local.
+        </p>
+      </div>
+
+      {toast && (
+        <div className="px-4 py-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-sm flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          {toast}
+        </div>
+      )}
+      {error && (
+        <div className="px-4 py-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-sm flex items-center gap-2">
+          <XCircle className="w-4 h-4 shrink-0" />
+          {error}
+        </div>
+      )}
+
+      <form onSubmit={handleSave} className="space-y-6">
+        {/* ES-DE Storage Section */}
+        <section className="glass-card rounded-3xl p-6 space-y-5">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-500/30 flex items-center justify-center">
+              <HardDrive className="w-5 h-5 text-violet-400" />
+            </div>
+            <div>
+              <h2 className="text-lg font-bold text-white">Stockage & Arborescence ES-DE</h2>
+              <p className="text-xs text-slate-400">
+                Chemin dans le conteneur Docker (monté sur votre NAS dans docker-compose.yml).
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+            <div className="md:col-span-2">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                Emplacement des ROMs
+              </label>
+              <input
+                type="text"
+                value={settings.roms_dir}
+                onChange={(e) => setSettings({ ...settings, roms_dir: e.target.value })}
+                className="w-full px-4 py-2.5 rounded-xl bg-slate-950/80 border border-white/10 text-white font-mono text-sm focus:outline-none focus:border-violet-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+            >
+              {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              Enregistrer
+            </button>
+          </div>
+
+          {/* FS Status bar */}
+          {fsStatus && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-2xl bg-slate-950/60 border border-white/8 text-xs">
+              <div>
+                <div className="text-slate-500">Dossier</div>
+                <div className={`font-semibold mt-0.5 ${fsStatus.exists ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {fsStatus.exists ? 'Existant' : 'Introuvable'}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Écriture</div>
+                <div className={`font-semibold mt-0.5 ${fsStatus.writable ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {fsStatus.writable ? 'Autorisée' : 'Lecture seule'}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Dossiers ES-DE</div>
+                <div className="font-semibold text-white mt-0.5">
+                  {fsStatus.existing_esde_folders} / {fsStatus.total_esde_folders}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">ROMs détectées sur disque</div>
+                <div className="font-semibold text-cyan-300 mt-0.5">
+                  {fsStatus.detected_files_count} fichiers
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ES-DE Actions */}
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="button"
+              onClick={handleInitEsde}
+              disabled={initializing}
+              className="px-4 py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-sm font-semibold flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+            >
+              {initializing ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FolderPlus className="w-4 h-4" />
+              )}
+              Créer l’arborescence ES-DE
+            </button>
+
+            <button
+              type="button"
+              onClick={handleScan}
+              disabled={scanning}
+              className="px-4 py-2.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 text-sm font-semibold flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+            >
+              {scanning ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FolderSync className="w-4 h-4" />
+              )}
+              Détecter / Scanner les ROMs existantes
+            </button>
+
+            <button
+              type="button"
+              onClick={handleBatchScrape}
+              disabled={batchScraping}
+              className="px-4 py-2.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/30 text-violet-300 text-sm font-semibold flex items-center gap-2 transition cursor-pointer disabled:opacity-50"
+            >
+              {batchScraping ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}
+              Scraper les jeux non scrapés
+            </button>
+          </div>
+
+          {scanResult && (
+            <div className="text-xs text-slate-300 bg-slate-950/60 border border-white/10 rounded-xl p-3 font-mono">
+              Systèmes scannés : {scanResult.scanned_systems} • Ajoutés : {scanResult.added_games} • Mis à jour : {scanResult.updated_games} • Supprimés : {scanResult.removed_games} • Total DB : {scanResult.total_games}
+            </div>
+          )}
+        </section>
+
+        {/* ScreenScraper & RetroAchievements */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* ScreenScraper */}
+          <section className="glass-card rounded-3xl p-6 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center">
+                <Sparkles className="w-5 h-5 text-cyan-400" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-white">ScreenScraper API v2</h2>
+                <p className="text-xs text-slate-400">Jaquettes, screenshots, synopsis et détection par empreinte.</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <Field
+                label="Dev ID"
+                value={settings.ss_dev_id}
+                onChange={(v) => setSettings({ ...settings, ss_dev_id: v })}
+                placeholder="devid"
+              />
+              <Field
+                label="Dev Password"
+                type="password"
+                value={settings.ss_dev_password}
+                onChange={(v) => setSettings({ ...settings, ss_dev_password: v })}
+                placeholder="••••••••"
+              />
+              <Field
+                label="Compte SS (optionnel)"
+                value={settings.ss_user}
+                onChange={(v) => setSettings({ ...settings, ss_user: v })}
+                placeholder="utilisateur"
+              />
+              <Field
+                label="Mot de passe SS"
+                type="password"
+                value={settings.ss_password}
+                onChange={(v) => setSettings({ ...settings, ss_password: v })}
+                placeholder="••••••••"
+              />
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                  Langue
+                </label>
+                <select
+                  value={settings.ss_language}
+                  onChange={(e) => setSettings({ ...settings, ss_language: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white"
+                >
+                  <option value="fr">Français (fr)</option>
+                  <option value="en">English (en)</option>
+                  <option value="es">Español (es)</option>
+                  <option value="de">Deutsch (de)</option>
+                  <option value="ja">日本語 (ja)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                  Région prioritaire
+                </label>
+                <select
+                  value={settings.ss_region}
+                  onChange={(e) => setSettings({ ...settings, ss_region: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white"
+                >
+                  <option value="eu">Europe (eu)</option>
+                  <option value="fr">France (fr)</option>
+                  <option value="us">USA (us)</option>
+                  <option value="jp">Japon (jp)</option>
+                  <option value="wor">Monde (wor)</option>
+                </select>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={settings.auto_scrape_on_import}
+                onChange={(e) =>
+                  setSettings({ ...settings, auto_scrape_on_import: e.target.checked })
+                }
+                className="accent-violet-500"
+              />
+              Scraper automatiquement lors de chaque importation
+            </label>
+          </section>
+
+          {/* RetroAchievements */}
+          <section className="glass-card rounded-3xl p-6 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
+                <Trophy className="w-5 h-5 text-amber-400" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-white">RetroAchievements</h2>
+                <p className="text-xs text-slate-400">
+                  Détection des succès disponibles pour chaque jeu (clé Web API sur retroachievements.org/controlpanel.php).
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <Field
+                label="Nom d’utilisateur RA"
+                value={settings.ra_username}
+                onChange={(v) => setSettings({ ...settings, ra_username: v })}
+                placeholder="Votre pseudo RetroAchievements"
+              />
+              <Field
+                label="Web API Key"
+                type="password"
+                value={settings.ra_api_key}
+                onChange={(v) => setSettings({ ...settings, ra_api_key: v })}
+                placeholder="Clé Web API RetroAchievements"
+              />
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={settings.auto_ra_on_import}
+                onChange={(e) =>
+                  setSettings({ ...settings, auto_ra_on_import: e.target.checked })
+                }
+                className="accent-amber-500"
+              />
+              Vérifier automatiquement les RetroAchievements lors de l’importation
+            </label>
+
+            <div className="pt-2">
+              <button
+                type="submit"
+                disabled={saving}
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+              >
+                <KeyRound className="w-4 h-4" />
+                Enregistrer tous les paramètres
+              </button>
+            </div>
+          </section>
+        </div>
+      </form>
+
+      {/* Account Management */}
+      <section className="glass-card rounded-3xl p-6 space-y-5">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center">
+            <Users className="w-5 h-5 text-indigo-400" />
+          </div>
+          <div>
+            <h2 className="text-lg font-bold text-white">Gestion des comptes</h2>
+            <p className="text-xs text-slate-400">
+              Ajoutez des utilisateurs pour votre réseau local (les admins peuvent configurer le NAS et supprimer des ROMs).
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <input
+            type="text"
+            required
+            minLength={3}
+            value={newUsername}
+            onChange={(e) => setNewUsername(e.target.value)}
+            placeholder="Nouveau nom d'utilisateur"
+            className="px-3.5 py-2.5 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white placeholder-slate-500"
+          />
+          <input
+            type="password"
+            required
+            minLength={6}
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder="Mot de passe (min 6 car.)"
+            className="px-3.5 py-2.5 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white placeholder-slate-500"
+          />
+          <select
+            value={newRole}
+            onChange={(e) => setNewRole(e.target.value as 'user' | 'admin')}
+            className="px-3.5 py-2.5 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white"
+          >
+            <option value="user">Utilisateur standard</option>
+            <option value="admin">Administrateur</option>
+          </select>
+          <button
+            type="submit"
+            className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+          >
+            <UserPlus className="w-4 h-4" />
+            Ajouter
+          </button>
+        </form>
+
+        <div className="divide-y divide-white/8 rounded-2xl bg-slate-950/50 border border-white/8 overflow-hidden">
+          {users.map((u) => (
+            <div key={u.id} className="flex items-center justify-between px-4 py-3 text-sm">
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 rounded-lg bg-white/8 flex items-center justify-center font-bold text-violet-300 uppercase">
+                  {u.username[0]}
+                </div>
+                <div>
+                  <div className="font-semibold text-white flex items-center gap-2">
+                    {u.username}
+                    {u.id === currentUser.id && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-300">
+                        Vous
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Créé le {new Date(u.created_at).toLocaleDateString('fr-FR')}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-xs font-semibold flex items-center gap-1 ${
+                    u.role === 'admin'
+                      ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {u.role === 'admin' && <Shield className="w-3 h-3" />}
+                  {u.role === 'admin' ? 'Admin' : 'Utilisateur'}
+                </span>
+
+                {u.id !== currentUser.id && (
+                  <button
+                    onClick={() => handleDeleteUser(u.id, u.username)}
+                    className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition cursor-pointer"
+                    title="Supprimer ce compte"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+};
+
+const Field: React.FC<{
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+  type?: string;
+}> = ({ label, value, onChange, placeholder, type = 'text' }) => (
+  <div>
+    <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+      {label}
+    </label>
+    <input
+      type={type}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      className="w-full px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-violet-500"
+    />
+  </div>
+);
