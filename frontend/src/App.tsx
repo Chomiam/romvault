@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Cpu,
   Gamepad2,
   HardDrive,
   Home,
@@ -15,11 +16,13 @@ import {
 import { api } from './api';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { AuthScreen } from './components/AuthScreen';
+import { BiosView } from './components/BiosView';
 import { CompressionFloatingWidget } from './components/CompressionFloatingWidget';
 import { DashboardView } from './components/DashboardView';
 import { GameDetailModal } from './components/GameDetailModal';
 import { ImportView } from './components/ImportView';
 import { LibraryView } from './components/LibraryView';
+import { ProfileAvatar } from './components/ProfileAvatar';
 import { ProfileView } from './components/ProfileView';
 import { ScrapeFloatingWidget } from './components/ScrapeFloatingWidget';
 import { ScrapingView } from './components/ScrapingView';
@@ -41,6 +44,7 @@ type Tab =
   | 'import'
   | 'scraping'
   | 'storage'
+  | 'bios'
   | 'profile'
   | 'admin'
   | 'settings';
@@ -276,6 +280,12 @@ export default function App() {
       visible: true,
     },
     {
+      id: 'bios',
+      label: 'BIOS',
+      icon: <Cpu className="w-4 h-4" />,
+      visible: true,
+    },
+    {
       id: 'profile',
       label: 'Mon Profil',
       icon: <UserCircle className="w-4 h-4" />,
@@ -322,14 +332,30 @@ export default function App() {
             </div>
           </button>
 
-          {/* Mobile logout */}
-          <button
-            onClick={handleLogout}
-            className="lg:hidden p-2 rounded-lg bg-white/5 text-slate-400 hover:text-white"
-            title="Déconnexion"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+          {/* Mobile profile & logout */}
+          <div className="lg:hidden flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              className="rounded-lg cursor-pointer"
+              title="Mon Profil"
+            >
+              <ProfileAvatar
+                avatarUrl={user.avatar_url}
+                displayName={user.display_name}
+                username={user.username}
+                accentColor={user.accent_color}
+                size="sm"
+              />
+            </button>
+            <button
+              onClick={handleLogout}
+              className="p-2 rounded-lg bg-white/5 text-slate-400 hover:text-white"
+              title="Déconnexion"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Navigation */}
@@ -384,9 +410,13 @@ export default function App() {
               className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
               title="Ouvrir mon profil et sécurité"
             >
-              <div className="w-8 h-8 rounded-lg bg-violet-500/20 border border-violet-500/30 flex items-center justify-center text-violet-300 font-bold text-xs uppercase shrink-0">
-                {(user.display_name || user.username)[0]}
-              </div>
+              <ProfileAvatar
+                avatarUrl={user.avatar_url}
+                displayName={user.display_name}
+                username={user.username}
+                accentColor={user.accent_color}
+                size="sm"
+              />
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-white truncate">
                   {user.display_name || user.username}
@@ -464,14 +494,25 @@ export default function App() {
           />
         )}
 
+        {tab === 'bios' && (
+          <BiosView
+            isAdmin={isAdmin}
+            canImport={canImport}
+            canDownload={isAdmin || user.can_download}
+          />
+        )}
+
         {tab === 'profile' && (
           <ProfileView
+            consoles={consoles}
             onProfileChanged={(p) =>
               setUser((prev) =>
                 prev
                   ? {
                       ...prev,
                       display_name: p.display_name,
+                      avatar_url: p.avatar_url,
+                      accent_color: p.accent_color,
                       totp_enabled: p.totp_enabled,
                     }
                   : prev

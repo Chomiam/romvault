@@ -5,6 +5,8 @@ pub struct User {
     pub id: i64,
     pub username: String,
     pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub accent_color: Option<String>,
     pub role: String, // "admin" or "user"
     pub can_download: bool,
     pub can_import: bool,
@@ -17,12 +19,63 @@ pub struct User {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserProfileBadge {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub icon: String,
+    pub tier: String, // "bronze" | "silver" | "gold" | "platinum"
+    pub unlocked: bool,
+    pub progress_current: i64,
+    pub progress_target: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfileStats {
+    pub downloads_count: i64,
+    pub imports_count: i64,
+    pub edits_count: i64,
+    pub bios_uploads_count: i64,
+    pub total_actions: i64,
+    pub xp: i64,
+    pub rank_title: String,
+    pub rank_level: i32,
+    pub next_rank_xp: i64,
+    pub badges: Vec<UserProfileBadge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProfileRaSummary {
+    pub library_ra_games: i64,
+    pub library_ra_achievements: i64,
+    pub library_ra_points: i64,
+    pub ra_username: Option<String>,
+    pub ra_linked: bool,
+    pub total_points: i64,
+    pub total_softcore_points: i64,
+    pub rank: Option<i64>,
+    pub total_ranked: Option<i64>,
+    pub awarded_achievements: i64,
+    pub mastered_games: i64,
+    pub rich_presence_msg: Option<String>,
+    pub motto: Option<String>,
+    pub avatar_url_ra: Option<String>,
+    pub last_synced_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     pub id: i64,
     pub username: String,
     pub display_name: Option<String>,
     pub email: Option<String>,
+    pub avatar_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub bio: Option<String>,
+    pub favorite_console: Option<String>,
+    pub accent_color: Option<String>,
+    pub ra_username: Option<String>,
     pub role: String,
     pub can_download: bool,
     pub can_import: bool,
@@ -34,6 +87,8 @@ pub struct UserProfile {
     pub created_at: String,
     pub last_login_at: Option<String>,
     pub recent_activity: Vec<AuditLogEntry>,
+    pub stats: UserProfileStats,
+    pub ra_summary: ProfileRaSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

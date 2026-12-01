@@ -5,6 +5,9 @@ import type {
   AppSettings,
   AuditLogEntry,
   AuthStatus,
+  BiosOverviewResponse,
+  BiosScanResult,
+  BiosUploadResponse,
   CandidatesResponse,
   CompressionBatchState,
   CompressionToolsStatus,
@@ -19,6 +22,7 @@ import type {
   LoginResponse,
   MediaCandidate,
   PasskeyInfo,
+  ProfileRaSummary,
   ScanResult,
   ScrapeBatchState,
   ScrapeMode,
@@ -30,6 +34,7 @@ import type {
   StorageOverviewResponse,
   TotpSetupResponse,
   TotpVerifyResponse,
+  UpdateProfilePayload,
   UpdateSettingsPayload,
   User,
   UserProfile,
@@ -141,11 +146,33 @@ export const api = {
 
   // User Profile, TOTP & Passkeys
   getProfile: () => apiFetch<UserProfile>('/api/profile'),
-  updateProfile: (payload: { display_name: string | null; email: string | null }) =>
+  updateProfile: (payload: UpdateProfilePayload) =>
     apiFetch<UserProfile>('/api/profile', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  uploadProfileAvatar: (file: File) => {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    return apiFetch<UserProfile>('/api/profile/avatar', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  deleteProfileAvatar: () =>
+    apiFetch<UserProfile>('/api/profile/avatar', { method: 'DELETE' }),
+  uploadProfileBanner: (file: File) => {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    return apiFetch<UserProfile>('/api/profile/banner', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  deleteProfileBanner: () =>
+    apiFetch<UserProfile>('/api/profile/banner', { method: 'DELETE' }),
+  refreshProfileRa: () =>
+    apiFetch<ProfileRaSummary>('/api/profile/ra-refresh', { method: 'POST' }),
   changeOwnPassword: (current_password: string, new_password: string) =>
     apiFetch<{ ok: boolean }>('/api/profile/password', {
       method: 'PUT',
@@ -638,4 +665,28 @@ export const api = {
     ),
   dismissCompressionBatch: () =>
     apiFetch<CompressionBatchState>('/api/compression/dismiss', { method: 'POST' }),
+
+  // BIOS, Firmwares & Encryption Keys
+  getBiosOverview: () => apiFetch<BiosOverviewResponse>('/api/bios/overview'),
+  uploadBiosFiles: (
+    files: File[],
+    target?: { system_id: string; slot_id: string }
+  ): Promise<BiosUploadResponse> => {
+    const form = new FormData();
+    if (target) {
+      form.append('system_id', target.system_id);
+      form.append('slot_id', target.slot_id);
+    }
+    for (const file of files) {
+      form.append('file', file, file.name);
+    }
+    return apiFetch<BiosUploadResponse>('/api/bios/upload', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  deleteBiosFile: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/api/bios/files/${id}`, { method: 'DELETE' }),
+  scanBiosDir: () => apiFetch<BiosScanResult>('/api/bios/scan', { method: 'POST' }),
+  biosDownloadUrl: (id: number) => `/api/bios/files/${id}/download`,
 };

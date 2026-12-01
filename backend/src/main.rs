@@ -1,5 +1,6 @@
 mod audit;
 mod auth;
+mod bios;
 mod compressor;
 mod config;
 mod content_kind;
@@ -170,6 +171,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/auth/logout", post(auth::logout))
         // User Profile, TOTP & Passkeys
         .route("/profile", get(security::get_profile).put(security::update_profile))
+        .route(
+            "/profile/avatar",
+            post(security::upload_profile_avatar)
+                .delete(security::delete_profile_avatar)
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/profile/banner",
+            post(security::upload_profile_banner)
+                .delete(security::delete_profile_banner)
+                .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route("/profile/ra-refresh", post(security::refresh_profile_ra))
         .route("/profile/password", put(security::change_own_password))
         .route("/profile/totp/setup", post(security::totp_setup))
         .route("/profile/totp/verify", post(security::totp_verify))
@@ -273,6 +287,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/compression/cancel", post(compressor::cancel_compression_batch))
         .route("/compression/retry-errors", post(compressor::retry_compression_errors))
         .route("/compression/dismiss", post(compressor::dismiss_compression_batch))
+        // BIOS, Firmwares & Encryption Keys
+        .route("/bios/overview", get(bios::get_bios_overview))
+        .route(
+            "/bios/upload",
+            post(bios::upload_bios).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route("/bios/files/{id}/download", get(bios::download_bios_file))
+        .route("/bios/files/{id}", delete(bios::delete_bios_file))
+        .route("/bios/scan", post(bios::scan_bios_dir))
         // System Docker Updater (Admin only)
         .route("/system/update/status", get(updater::get_update_status))
         .route("/system/update/check", post(updater::check_update_handler))

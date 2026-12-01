@@ -1,34 +1,64 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Award,
+  Camera,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  Cpu,
+  Crown,
   Download,
+  ExternalLink,
   Fingerprint,
+  Gamepad2,
+  Image as ImageIcon,
   KeyRound,
   Lock,
   Mail,
+  Palette,
   Pencil,
   Plus,
+  RefreshCw,
   Save,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
+  Trophy,
   UploadCloud,
   User as UserIcon,
 } from 'lucide-react';
 import { api } from '../api';
-import type { PasskeyInfo, TotpSetupResponse, UserProfile } from '../types';
+import type {
+  ConsoleSummary,
+  PasskeyInfo,
+  TotpSetupResponse,
+  UserProfile,
+  UserProfileBadge,
+} from '../types';
 import { createPasskeyCredential, isWebAuthnSupported } from '../webauthn';
+import { ConsoleArtwork } from './ConsoleArtwork';
+import {
+  ACCENT_COLORS,
+  AVATAR_PRESETS,
+  BANNER_PRESETS,
+  findBannerPreset,
+  ProfileAvatar,
+  ProfileBannerBackground,
+  renderPresetAvatarSvg,
+} from './ProfileAvatar';
 
 interface Props {
+  consoles?: ConsoleSummary[];
   onProfileChanged?: (profile: UserProfile) => void;
 }
+
+type ProfileTab = 'customize' | 'security' | 'activity';
 
 function formatDateTime(iso: string | null): string {
   if (!iso) return 'Jamais';
@@ -43,6 +73,10 @@ function formatDateTime(iso: string | null): string {
   } catch {
     return iso;
   }
+}
+
+function formatNumber(n: number): string {
+  return n.toLocaleString('fr-FR');
 }
 
 function formatActionLabel(action: string): { label: string; color: string } {
@@ -74,6 +108,26 @@ function formatActionLabel(action: string): { label: string; color: string } {
         label: 'Profil mis à jour',
         color: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
       };
+    case 'profile_avatar_updated':
+      return {
+        label: 'Avatar mis à jour',
+        color: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
+      };
+    case 'profile_avatar_deleted':
+      return {
+        label: 'Avatar supprimé',
+        color: 'bg-slate-500/15 text-slate-300 border-slate-500/30',
+      };
+    case 'profile_banner_updated':
+      return {
+        label: 'Bannière mise à jour',
+        color: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/30',
+      };
+    case 'profile_banner_deleted':
+      return {
+        label: 'Bannière supprimée',
+        color: 'bg-slate-500/15 text-slate-300 border-slate-500/30',
+      };
     case 'totp_enabled':
       return {
         label: '2FA activée',
@@ -94,6 +148,29 @@ function formatActionLabel(action: string): { label: string; color: string } {
         label: 'Passkey révoquée',
         color: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
       };
+    case 'download_rom':
+    case 'download_extra':
+      return {
+        label: 'Téléchargement ROM',
+        color: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      };
+    case 'import_rom':
+      return {
+        label: 'Import ROM',
+        color: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+      };
+    case 'upload_bios':
+      return {
+        label: 'Upload BIOS',
+        color: 'bg-teal-500/15 text-teal-300 border-teal-500/30',
+      };
+    case 'edit_metadata':
+    case 'edit_media':
+    case 'scrape_game':
+      return {
+        label: 'Édition / Scraping',
+        color: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
+      };
     default:
       return {
         label: action,
@@ -102,17 +179,127 @@ function formatActionLabel(action: string): { label: string; color: string } {
   }
 }
 
-export const ProfileView: React.FC<Props> = ({ onProfileChanged }) => {
+function getTierStyle(tier: string, unlocked: boolean): {
+  label: string;
+  badgeBg: string;
+  border: string;
+  iconColor: string;
+} {
+  if (!unlocked) {
+    return {
+      label: 'Verrouillé',
+      badgeBg: 'bg-slate-800/80 text-slate-400 border-white/10',
+      border: 'border-white/8 bg-white/[0.02]',
+      iconColor: 'text-slate-500',
+    };
+  }
+  switch (tier) {
+    case 'platinum':
+      return {
+        label: 'Platine',
+        badgeBg: 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40',
+        border: 'border-cyan-400/35 bg-gradient-to-br from-cyan-500/10 to-violet-500/10',
+        iconColor: 'text-cyan-300',
+      };
+    case 'gold':
+      return {
+        label: 'Or',
+        badgeBg: 'bg-amber-500/20 text-amber-200 border-amber-400/40',
+        border: 'border-amber-400/35 bg-gradient-to-br from-amber-500/10 to-yellow-500/5',
+        iconColor: 'text-amber-300',
+      };
+    case 'silver':
+      return {
+        label: 'Argent',
+        badgeBg: 'bg-slate-300/15 text-slate-200 border-slate-300/35',
+        border: 'border-slate-300/25 bg-gradient-to-br from-slate-300/10 to-slate-500/5',
+        iconColor: 'text-slate-200',
+      };
+    default:
+      return {
+        label: 'Bronze',
+        badgeBg: 'bg-orange-500/20 text-orange-200 border-orange-400/35',
+        border: 'border-orange-400/30 bg-gradient-to-br from-orange-500/10 to-amber-900/10',
+        iconColor: 'text-orange-300',
+      };
+  }
+}
+
+function renderBadgeIcon(icon: string, className: string) {
+  switch (icon) {
+    case 'shield':
+      return <ShieldCheck className={className} />;
+    case 'fingerprint':
+      return <Fingerprint className={className} />;
+    case 'upload':
+      return <UploadCloud className={className} />;
+    case 'download':
+      return <Download className={className} />;
+    case 'sparkles':
+      return <Sparkles className={className} />;
+    case 'trophy':
+      return <Trophy className={className} />;
+    case 'crown':
+      return <Crown className={className} />;
+    default:
+      return <Award className={className} />;
+  }
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function loadCanvasImage(url: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }) => {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ProfileTab>('customize');
 
-  // Personal info state
+  // Personal info & customization state
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
+  const [bio, setBio] = useState('');
+  const [favoriteConsole, setFavoriteConsole] = useState('');
+  const [accentColor, setAccentColor] = useState('#7c3aed');
+  const [raUsername, setRaUsername] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Avatar & Banner upload state
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const bannerInputRef = useRef<HTMLInputElement | null>(null);
+  const [mediaBusy, setMediaBusy] = useState<'avatar' | 'banner' | null>(null);
+  const [raRefreshing, setRaRefreshing] = useState(false);
+  const [exportingCard, setExportingCard] = useState(false);
 
   // Password change state
   const [currentPassword, setCurrentPassword] = useState('');
@@ -139,21 +326,29 @@ export const ProfileView: React.FC<Props> = ({ onProfileChanged }) => {
   const [passkeyMsg, setPasskeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const webAuthnAvailable = isWebAuthnSupported();
 
+  const syncFormFromProfile = useCallback((p: UserProfile) => {
+    setDisplayName(p.display_name || '');
+    setEmail(p.email || '');
+    setBio(p.bio || '');
+    setFavoriteConsole(p.favorite_console || '');
+    setAccentColor(p.accent_color || '#7c3aed');
+    setRaUsername(p.ra_username || '');
+  }, []);
+
   const loadAll = useCallback(async () => {
     setGlobalError(null);
     try {
       const [p, keys] = await Promise.all([api.getProfile(), api.listPasskeys()]);
       setProfile(p);
       setPasskeys(keys);
-      setDisplayName(p.display_name || '');
-      setEmail(p.email || '');
+      syncFormFromProfile(p);
       onProfileChanged?.(p);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Erreur de chargement du profil');
     } finally {
       setLoading(false);
     }
-  }, [onProfileChanged]);
+  }, [onProfileChanged, syncFormFromProfile]);
 
   useEffect(() => {
     loadAll();
@@ -167,10 +362,18 @@ export const ProfileView: React.FC<Props> = ({ onProfileChanged }) => {
       const updated = await api.updateProfile({
         display_name: displayName.trim() || null,
         email: email.trim() || null,
+        bio: bio.trim() || null,
+        favorite_console: favoriteConsole || null,
+        accent_color: accentColor || null,
+        ra_username: raUsername.trim() || null,
       });
       setProfile(updated);
+      syncFormFromProfile(updated);
       onProfileChanged?.(updated);
-      setProfileMsg({ type: 'ok', text: 'Informations personnelles enregistrées et chiffrées.' });
+      setProfileMsg({
+        type: 'ok',
+        text: 'Profil et personnalisation enregistrés avec succès.',
+      });
     } catch (err) {
       setProfileMsg({
         type: 'err',
@@ -181,6 +384,403 @@ export const ProfileView: React.FC<Props> = ({ onProfileChanged }) => {
     }
   };
 
+  const handleSelectAvatarPreset = async (presetId: string) => {
+    if (!profile) return;
+    setMediaBusy('avatar');
+    setProfileMsg(null);
+    try {
+      const updated = await api.updateProfile({
+        display_name: displayName.trim() || null,
+        email: email.trim() || null,
+        bio: bio.trim() || null,
+        favorite_console: favoriteConsole || null,
+        accent_color: accentColor || null,
+        ra_username: raUsername.trim() || null,
+        avatar_preset: presetId,
+      });
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setProfileMsg({ type: 'ok', text: 'Avatar rétro appliqué !' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Impossible d'appliquer cet avatar",
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleUploadAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setMediaBusy('avatar');
+    setProfileMsg(null);
+    try {
+      const updated = await api.uploadProfileAvatar(file);
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setProfileMsg({ type: 'ok', text: 'Avatar personnalisé téléversé !' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Échec de l'envoi de l'avatar",
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleDeleteAvatar = async () => {
+    setMediaBusy('avatar');
+    setProfileMsg(null);
+    try {
+      const updated = await api.deleteProfileAvatar();
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setProfileMsg({ type: 'ok', text: 'Avatar réinitialisé aux initiales.' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Impossible de supprimer l'avatar",
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleSelectBannerPreset = async (presetId: string) => {
+    if (!profile) return;
+    setMediaBusy('banner');
+    setProfileMsg(null);
+    try {
+      const updated = await api.updateProfile({
+        display_name: displayName.trim() || null,
+        email: email.trim() || null,
+        bio: bio.trim() || null,
+        favorite_console: favoriteConsole || null,
+        accent_color: accentColor || null,
+        ra_username: raUsername.trim() || null,
+        banner_preset: presetId,
+      });
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setProfileMsg({ type: 'ok', text: 'Thème de bannière appliqué !' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Impossible d'appliquer cette bannière",
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleUploadBanner = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setMediaBusy('banner');
+    setProfileMsg(null);
+    try {
+      const updated = await api.uploadProfileBanner(file);
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setProfileMsg({ type: 'ok', text: 'Bannière personnalisée téléversée !' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Échec de l'envoi de la bannière",
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleDeleteBanner = async () => {
+    setMediaBusy('banner');
+    setProfileMsg(null);
+    try {
+      const updated = await api.deleteProfileBanner();
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setProfileMsg({ type: 'ok', text: 'Bannière réinitialisée au thème par défaut.' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de supprimer la bannière',
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleRefreshRa = async () => {
+    setRaRefreshing(true);
+    try {
+      const summary = await api.refreshProfileRa();
+      setProfile((prev) => (prev ? { ...prev, ra_summary: summary } : prev));
+    } catch {
+      // ignore transient errors
+    } finally {
+      setRaRefreshing(false);
+    }
+  };
+
+  const handleExportGamerCard = async () => {
+    if (!profile) return;
+    setExportingCard(true);
+    try {
+      const W = 900;
+      const H = 420;
+      const canvas = document.createElement('canvas');
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const accent = profile.accent_color || '#7c3aed';
+      const bannerMeta = findBannerPreset(profile.banner_url);
+
+      // Base background
+      ctx.fillStyle = '#090d18';
+      ctx.fillRect(0, 0, W, H);
+
+      // Banner region (top 220px)
+      ctx.save();
+      drawRoundedRect(ctx, 0, 0, W, 230, 0);
+      ctx.clip();
+
+      let bannerImg: HTMLImageElement | null = null;
+      if (profile.banner_url && !profile.banner_url.startsWith('preset:')) {
+        bannerImg = await loadCanvasImage(profile.banner_url);
+      }
+
+      if (bannerImg) {
+        const scale = Math.max(W / bannerImg.width, 230 / bannerImg.height);
+        const dw = bannerImg.width * scale;
+        const dh = bannerImg.height * scale;
+        ctx.drawImage(bannerImg, (W - dw) / 2, (230 - dh) / 2, dw, dh);
+      } else {
+        const grad = ctx.createLinearGradient(0, 0, W, 230);
+        grad.addColorStop(0, bannerMeta.canvasStops[0]);
+        grad.addColorStop(0.5, bannerMeta.canvasStops[1]);
+        grad.addColorStop(1, bannerMeta.canvasStops[2]);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, W, 230);
+
+        // Retro grid lines
+        ctx.strokeStyle = bannerMeta.gridColor;
+        ctx.lineWidth = 1;
+        for (let gx = 0; gx < W; gx += 36) {
+          ctx.beginPath();
+          ctx.moveTo(gx, 0);
+          ctx.lineTo(gx, 230);
+          ctx.stroke();
+        }
+        for (let gy = 0; gy < 230; gy += 36) {
+          ctx.beginPath();
+          ctx.moveTo(0, gy);
+          ctx.lineTo(W, gy);
+          ctx.stroke();
+        }
+      }
+
+      // Dark bottom vignette over banner
+      const vig = ctx.createLinearGradient(0, 60, 0, 230);
+      vig.addColorStop(0, 'rgba(9, 13, 24, 0.12)');
+      vig.addColorStop(1, 'rgba(9, 13, 24, 0.96)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, W, 230);
+      ctx.restore();
+
+      // Top-left RomVault watermark
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.font = 'bold 14px system-ui, -apple-system, sans-serif';
+      ctx.fillText('ROMVAULT • GAMER CARD', 32, 34);
+
+      // Top-right RetroAchievements frosted card
+      const ra = profile.ra_summary;
+      ctx.save();
+      drawRoundedRect(ctx, W - 320, 22, 288, 126, 16);
+      ctx.fillStyle = 'rgba(9, 13, 24, 0.76)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.fillText('RETROACHIEVEMENTS', W - 300, 46);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 28px system-ui, sans-serif';
+      const ptsLabel = ra.ra_linked
+        ? `${formatNumber(ra.total_points)} pts`
+        : `${formatNumber(ra.library_ra_points)} pts`;
+      ctx.fillText(ptsLabel, W - 300, 82);
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '13px system-ui, sans-serif';
+      if (ra.ra_linked) {
+        const rankTxt = ra.rank ? `Rang #${formatNumber(ra.rank)}` : 'Compte lié';
+        ctx.fillText(
+          `${formatNumber(ra.awarded_achievements)} succès • ${rankTxt}`,
+          W - 300,
+          106
+        );
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px system-ui, sans-serif';
+        ctx.fillText(
+          `Bibliothèque : ${formatNumber(ra.library_ra_games)} jeux RA`,
+          W - 300,
+          130
+        );
+      } else {
+        ctx.fillText(
+          `${formatNumber(ra.library_ra_games)} jeux • ${formatNumber(ra.library_ra_achievements)} succès`,
+          W - 300,
+          106
+        );
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px system-ui, sans-serif';
+        ctx.fillText('Disponibles dans le Vault', W - 300, 130);
+      }
+      ctx.restore();
+
+      // Avatar box (overlapping banner)
+      const avX = 36;
+      const avY = 144;
+      const avS = 112;
+      ctx.save();
+      drawRoundedRect(ctx, avX, avY, avS, avS, 22);
+      ctx.fillStyle = '#0f172a';
+      ctx.fill();
+      ctx.clip();
+
+      let avatarImg: HTMLImageElement | null = null;
+      if (profile.avatar_url && !profile.avatar_url.startsWith('preset:')) {
+        avatarImg = await loadCanvasImage(profile.avatar_url);
+      }
+
+      if (avatarImg) {
+        const scale = Math.max(avS / avatarImg.width, avS / avatarImg.height);
+        const dw = avatarImg.width * scale;
+        const dh = avatarImg.height * scale;
+        ctx.drawImage(avatarImg, avX + (avS - dw) / 2, avY + (avS - dh) / 2, dw, dh);
+      } else {
+        const avGrad = ctx.createLinearGradient(avX, avY, avX + avS, avY + avS);
+        avGrad.addColorStop(0, accent);
+        avGrad.addColorStop(1, '#0f172a');
+        ctx.fillStyle = avGrad;
+        ctx.fillRect(avX, avY, avS, avS);
+        const label = (profile.display_name || profile.username).trim();
+        const initials = label.slice(0, 2).toUpperCase();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 42px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(initials, avX + avS / 2, avY + avS / 2 + 2);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+      }
+      ctx.restore();
+
+      // Avatar border
+      drawRoundedRect(ctx, avX, avY, avS, avS, 22);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // User name, handle, rank & bio
+      const nameX = avX + avS + 24;
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 30px system-ui, sans-serif';
+      ctx.fillText((profile.display_name || profile.username).slice(0, 28), nameX, 198);
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '15px system-ui, sans-serif';
+      const favObj = consoles.find((c) => c.id === profile.favorite_console);
+      const subtitle = [
+        `@${profile.username}`,
+        `Niv. ${profile.stats.rank_level} • ${profile.stats.rank_title}`,
+        favObj ? `Console : ${favObj.short_name}` : null,
+      ]
+        .filter(Boolean)
+        .join('   •   ');
+      ctx.fillText(subtitle, nameX, 226);
+
+      if (profile.bio) {
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = 'italic 14px system-ui, sans-serif';
+        const trimmedBio =
+          profile.bio.length > 86 ? `${profile.bio.slice(0, 83)}...` : profile.bio;
+        ctx.fillText(`« ${trimmedBio} »`, nameX, 254);
+      }
+
+      // Bottom stats strip
+      const statCards = [
+        { label: 'XP TOTAL', value: `${formatNumber(profile.stats.xp)} XP`, color: accent },
+        {
+          label: 'TÉLÉCHARGEMENTS',
+          value: formatNumber(profile.stats.downloads_count),
+          color: '#10b981',
+        },
+        {
+          label: 'IMPORTS ROMS',
+          value: formatNumber(profile.stats.imports_count),
+          color: '#06b6d4',
+        },
+        {
+          label: 'BADGES DÉBLOQUÉS',
+          value: `${profile.stats.badges.filter((b) => b.unlocked).length} / ${profile.stats.badges.length}`,
+          color: '#f59e0b',
+        },
+      ];
+
+      const cardY = 296;
+      const cardW = 196;
+      const cardH = 88;
+      const gap = 16;
+      statCards.forEach((sc, idx) => {
+        const cx = 36 + idx * (cardW + gap);
+        drawRoundedRect(ctx, cx, cardY, cardW, cardH, 14);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = sc.color;
+        ctx.fillRect(cx + 14, cardY + 14, 4, 20);
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.fillText(sc.label, cx + 26, cardY + 29);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 24px system-ui, sans-serif';
+        ctx.fillText(sc.value, cx + 16, cardY + 68);
+      });
+
+      // Outer border
+      drawRoundedRect(ctx, 1, 1, W - 2, H - 2, 16);
+      ctx.strokeStyle = `${accent}66`;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const dataUrl = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      link.download = `romvault-gamer-card-${profile.username}.png`;
+      link.href = dataUrl;
+      link.click();
+    } finally {
+      setExportingCard(false);
+    }
+  };
+
+  // Security handlers (preserved intact)
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordMsg(null);
@@ -305,7 +905,7 @@ export const ProfileView: React.FC<Props> = ({ onProfileChanged }) => {
     if (!webAuthnAvailable) {
       setPasskeyMsg({
         type: 'err',
-        text: "WebAuthn nécessite une connexion HTTPS ou localhost.",
+        text: 'WebAuthn nécessite une connexion HTTPS ou localhost.',
       });
       return;
     }
@@ -361,128 +961,655 @@ export const ProfileView: React.FC<Props> = ({ onProfileChanged }) => {
   }
 
   const isAdmin = profile.role === 'admin';
+  const accent = profile.accent_color || '#7c3aed';
+  const favConsoleObj = consoles.find((c) => c.id === profile.favorite_console) || null;
+  const ra = profile.ra_summary;
+  const xpProgressPct =
+    profile.stats.rank_level >= 6
+      ? 100
+      : Math.min(100, Math.round((profile.stats.xp / Math.max(1, profile.stats.next_rank_xp)) * 100));
+  const unlockedBadgesCount = profile.stats.badges.filter((b) => b.unlocked).length;
 
   return (
-    <div className="space-y-6 max-w-5xl mx-auto">
-      {/* Header */}
-      <div className="glass-card rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-5">
-        <div className="flex items-center gap-4">
-          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-violet-500 via-indigo-500 to-cyan-500 p-[1px] shadow-lg shadow-violet-500/20 shrink-0">
-            <div className="w-full h-full rounded-2xl bg-[#0b0f1c] flex items-center justify-center text-2xl font-bold text-violet-300 uppercase">
-              {(profile.display_name || profile.username)[0]}
-            </div>
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-2xl font-bold text-white">
-                {profile.display_name || profile.username}
-              </h1>
-              <span
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
-                  isAdmin
-                    ? 'bg-violet-500/15 text-violet-300 border-violet-500/30'
-                    : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
-                }`}
+    <div className="space-y-6 max-w-6xl mx-auto">
+      {/* Hidden file inputs for quick avatar & banner upload */}
+      <input
+        ref={avatarInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        onChange={handleUploadAvatar}
+        className="hidden"
+      />
+      <input
+        ref={bannerInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        onChange={handleUploadBanner}
+        className="hidden"
+      />
+
+      {/* 1. CINEMATIC PROFILE HERO BANNER */}
+      <section className="glass-card rounded-3xl overflow-hidden border border-white/10 shadow-2xl">
+        <div className="relative min-h-[250px] sm:min-h-[280px] group">
+          <ProfileBannerBackground
+            bannerUrl={profile.banner_url}
+            accentColor={accent}
+            className="absolute inset-0"
+          />
+
+          {/* Top bar over banner: Edit Banner Hover Button + RetroAchievements Frosted Counter */}
+          <div className="relative z-10 p-4 sm:p-6 flex flex-col lg:flex-row items-start lg:items-start justify-between gap-4">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('customize');
+                  bannerInputRef.current?.click();
+                }}
+                disabled={mediaBusy === 'banner'}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950/65 hover:bg-slate-950/85 backdrop-blur-md border border-white/15 text-xs font-medium text-slate-200 transition cursor-pointer opacity-90 group-hover:opacity-100"
               >
-                <Shield className="w-3 h-3" />
-                {isAdmin ? 'Administrateur' : 'Utilisateur'}
-              </span>
+                <ImageIcon className="w-3.5 h-3.5 text-violet-300" />
+                {mediaBusy === 'banner' ? 'Envoi...' : 'Modifier la bannière'}
+              </button>
+              <button
+                type="button"
+                onClick={handleExportGamerCard}
+                disabled={exportingCard}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950/65 hover:bg-slate-950/85 backdrop-blur-md border border-white/15 text-xs font-medium text-amber-200 transition cursor-pointer"
+                title="Télécharger votre Gamer Card rétro en PNG"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {exportingCard ? 'Génération...' : 'Gamer Card PNG'}
+              </button>
             </div>
-            <p className="text-sm text-slate-400 mt-0.5">
-              @{profile.username} • Membre depuis le {formatDateTime(profile.created_at)}
-            </p>
+
+            {/* Integrated RetroAchievements Counter */}
+            <div className="w-full lg:w-auto lg:min-w-[320px] rounded-2xl bg-slate-950/70 backdrop-blur-xl border border-amber-400/30 p-3.5 shadow-xl">
+              <div className="flex items-center justify-between gap-3 mb-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-lg bg-amber-500/20 border border-amber-400/35 flex items-center justify-center text-amber-300">
+                    <Trophy className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300 leading-none">
+                      RetroAchievements
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {ra.ra_linked && ra.ra_username
+                        ? `Lié à @${ra.ra_username}`
+                        : ra.ra_username
+                        ? `@${ra.ra_username} (non synchronisé)`
+                        : 'Statistiques de la bibliothèque'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {ra.ra_username && (
+                    <a
+                      href={`https://retroachievements.org/user/${encodeURIComponent(ra.ra_username)}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 hover:text-amber-300 transition"
+                      title="Ouvrir le profil RetroAchievements"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleRefreshRa}
+                    disabled={raRefreshing}
+                    className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 hover:text-white transition cursor-pointer disabled:opacity-50"
+                    title="Rafraîchir les stats RetroAchievements"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${raRefreshing ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+              </div>
+
+              {ra.ra_linked ? (
+                <div className="space-y-2">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <div>
+                      <span className="text-2xl font-extrabold text-white tracking-tight">
+                        {formatNumber(ra.total_points)}
+                      </span>
+                      <span className="text-xs font-semibold text-amber-300 ml-1">pts HC</span>
+                      {ra.total_softcore_points > 0 && (
+                        <span className="text-[11px] text-slate-400 ml-2">
+                          +{formatNumber(ra.total_softcore_points)} SC
+                        </span>
+                      )}
+                    </div>
+                    {ra.rank && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/35">
+                        #{formatNumber(ra.rank)}
+                        {ra.total_ranked ? ` / ${formatNumber(ra.total_ranked)}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300">
+                    <span>{formatNumber(ra.awarded_achievements)} succès débloqués</span>
+                    {ra.mastered_games > 0 && (
+                      <>
+                        <span className="text-slate-600">•</span>
+                        <span className="text-amber-200">
+                          {formatNumber(ra.mastered_games)} maîtrisé{ra.mastered_games > 1 ? 's' : ''}
+                        </span>
+                      </>
+                    )}
+                    <span className="text-slate-600">•</span>
+                    <span className="text-slate-400">
+                      Vault : {formatNumber(ra.library_ra_games)} jeux ({formatNumber(ra.library_ra_points)} pts)
+                    </span>
+                  </div>
+                  {(ra.rich_presence_msg || ra.motto) && (
+                    <div className="text-[11px] text-cyan-200/90 truncate pt-1 border-t border-white/10">
+                      {ra.rich_presence_msg || ra.motto}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-2xl font-extrabold text-white">
+                      {formatNumber(ra.library_ra_points)}
+                    </span>
+                    <span className="text-xs font-semibold text-amber-300">
+                      pts disponibles dans le Vault
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-300 flex flex-wrap gap-x-3 gap-y-0.5">
+                    <span>{formatNumber(ra.library_ra_games)} jeux compatibles</span>
+                    <span className="text-slate-600">•</span>
+                    <span>{formatNumber(ra.library_ra_achievements)} succès indexés</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom Hero Content: Overlapping Avatar + Identity + Favorite Console + Rank/XP */}
+          <div className="relative z-10 px-5 sm:px-7 pb-6 pt-6 flex flex-col md:flex-row md:items-end justify-between gap-5">
+            <div className="flex flex-col sm:flex-row sm:items-end gap-4 sm:gap-5 min-w-0">
+              {/* Avatar with edit trigger */}
+              <div className="relative shrink-0 self-start">
+                <ProfileAvatar
+                  avatarUrl={profile.avatar_url}
+                  displayName={profile.display_name}
+                  username={profile.username}
+                  accentColor={accent}
+                  size="xl"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('customize');
+                    avatarInputRef.current?.click();
+                  }}
+                  disabled={mediaBusy === 'avatar'}
+                  className="absolute -bottom-2 -right-2 p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-white/20 text-white shadow-lg transition cursor-pointer"
+                  title="Changer d'avatar"
+                >
+                  <Camera className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Identity & Bio */}
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight truncate">
+                    {profile.display_name || profile.username}
+                  </h1>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
+                      isAdmin
+                        ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
+                        : 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
+                    }`}
+                  >
+                    <Shield className="w-3 h-3" />
+                    {isAdmin ? 'Administrateur' : 'Utilisateur'}
+                  </span>
+                  {favConsoleObj && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-950/75 text-slate-100 border border-white/15 backdrop-blur-md">
+                      <ConsoleArtwork
+                        systemId={favConsoleObj.id}
+                        accentColor={favConsoleObj.accent_color}
+                        className="w-6 h-4 shrink-0"
+                      />
+                      {favConsoleObj.short_name}
+                    </span>
+                  )}
+                </div>
+
+                <div className="text-xs sm:text-sm text-slate-300 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span className="font-mono text-slate-200">@{profile.username}</span>
+                  <span className="text-slate-500">•</span>
+                  <span>Membre depuis le {formatDateTime(profile.created_at)}</span>
+                </div>
+
+                {profile.bio && (
+                  <p className="text-sm text-slate-200/90 italic max-w-2xl pt-0.5">
+                    « {profile.bio} »
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Rank & XP Bar */}
+            <div className="w-full md:w-72 shrink-0 rounded-2xl bg-slate-950/65 backdrop-blur-md border border-white/12 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-7 h-7 rounded-lg flex items-center justify-center text-xs font-extrabold text-white shadow"
+                    style={{ background: accent }}
+                  >
+                    N{profile.stats.rank_level}
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-white leading-tight">
+                      {profile.stats.rank_title}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {unlockedBadgesCount}/{profile.stats.badges.length} badges
+                    </div>
+                  </div>
+                </div>
+                <span className="text-xs font-mono font-bold text-slate-200">
+                  {formatNumber(profile.stats.xp)} XP
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-500"
+                  style={{
+                    width: `${xpProgressPct}%`,
+                    background: `linear-gradient(90deg, ${accent}, #38bdf8)`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span>
+                  {profile.stats.rank_level >= 6
+                    ? 'Rang maximal atteint !'
+                    : `Prochain rang : ${formatNumber(profile.stats.next_rank_xp)} XP`}
+                </span>
+                <span>{xpProgressPct}%</span>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          <div
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border ${
-              profile.totp_enabled
-                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
-            }`}
-          >
-            {profile.totp_enabled ? (
-              <ShieldCheck className="w-3.5 h-3.5" />
-            ) : (
-              <ShieldAlert className="w-3.5 h-3.5" />
-            )}
-            2FA TOTP : {profile.totp_enabled ? 'Activée' : 'Inactive'}
+        {/* Navigation Tabs Bar */}
+        <div className="px-5 sm:px-7 py-3 bg-slate-950/60 border-t border-white/8 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                {
+                  id: 'customize' as ProfileTab,
+                  label: 'Personnalisation & Gamer Card',
+                  icon: <Palette className="w-4 h-4" />,
+                },
+                {
+                  id: 'security' as ProfileTab,
+                  label: 'Sécurité & Accès',
+                  icon: <ShieldCheck className="w-4 h-4" />,
+                },
+                {
+                  id: 'activity' as ProfileTab,
+                  label: 'Activité & Statistiques',
+                  icon: <Activity className="w-4 h-4" />,
+                },
+              ] as const
+            ).map((t) => {
+              const isActive = activeTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActiveTab(t.id)}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer border ${
+                    isActive
+                      ? 'text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5 border-transparent'
+                  }`}
+                  style={
+                    isActive
+                      ? {
+                          backgroundColor: `${accent}26`,
+                          borderColor: `${accent}66`,
+                        }
+                      : undefined
+                  }
+                >
+                  {t.icon}
+                  {t.label}
+                </button>
+              );
+            })}
           </div>
-          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border bg-cyan-500/10 text-cyan-300 border-cyan-500/30">
-            <Fingerprint className="w-3.5 h-3.5" />
-            {passkeys.length} {passkeys.length > 1 ? 'Passkeys' : 'Passkey'}
+
+          <div className="flex flex-wrap gap-2">
+            <div
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border ${
+                profile.totp_enabled
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                  : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+              }`}
+            >
+              {profile.totp_enabled ? (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              ) : (
+                <ShieldAlert className="w-3.5 h-3.5" />
+              )}
+              2FA : {profile.totp_enabled ? 'Active' : 'Inactive'}
+            </div>
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border bg-cyan-500/10 text-cyan-300 border-cyan-500/30">
+              <Fingerprint className="w-3.5 h-3.5" />
+              {passkeys.length} {passkeys.length > 1 ? 'Passkeys' : 'Passkey'}
+            </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Row 1: Personal info & Password */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Personal Info */}
-        <section className="glass-card rounded-2xl p-6 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between gap-2 mb-4">
-              <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                <UserIcon className="w-5 h-5 text-violet-400" />
-                Informations personnelles
-              </h2>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+      {/* ===================================================================== */}
+      {/* TAB 1: PERSONNALISATION & GAMER CARD                                  */}
+      {/* ===================================================================== */}
+      {activeTab === 'customize' && (
+        <div className="space-y-6">
+          {profileMsg && (
+            <div
+              className={`px-4 py-3 rounded-xl text-sm border ${
+                profileMsg.type === 'ok'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {profileMsg.text}
+            </div>
+          )}
+
+          {/* Avatar & Banner Pickers */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Avatar Picker */}
+            <section className="glass-card rounded-2xl p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                    <Camera className="w-4 h-4 text-violet-400" />
+                    Avatar du profil
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Importez une image (PNG/JPG/WebP/GIF, 8 Mo max) ou choisissez un avatar rétro.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={mediaBusy === 'avatar'}
+                    onClick={() => avatarInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-xl bg-violet-600/80 hover:bg-violet-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <UploadCloud className="w-3.5 h-3.5" />
+                    Importer
+                  </button>
+                  {profile.avatar_url && (
+                    <button
+                      type="button"
+                      disabled={mediaBusy === 'avatar'}
+                      onClick={handleDeleteAvatar}
+                      className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/25 transition cursor-pointer"
+                      title="Supprimer l'avatar"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5">
+                {AVATAR_PRESETS.map((preset) => {
+                  const selected = profile.avatar_url === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={mediaBusy === 'avatar'}
+                      onClick={() => handleSelectAvatarPreset(preset.id)}
+                      className={`group flex flex-col items-center gap-1 p-2 rounded-xl border transition cursor-pointer ${
+                        selected
+                          ? 'bg-violet-500/20 border-violet-400 shadow-md shadow-violet-500/20'
+                          : 'bg-white/[0.03] border-white/8 hover:border-white/25 hover:bg-white/[0.06]'
+                      }`}
+                      title={preset.label}
+                    >
+                      <div
+                        className={`w-11 h-11 rounded-xl bg-gradient-to-br ${preset.bg} border border-white/10 overflow-hidden`}
+                      >
+                        {renderPresetAvatarSvg(preset.id)}
+                      </div>
+                      <span className="text-[10px] text-slate-300 truncate w-full text-center">
+                        {preset.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Banner Picker */}
+            <section className="glass-card rounded-2xl p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                    <ImageIcon className="w-4 h-4 text-fuchsia-400" />
+                    Bannière de profil
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Importez une image (12 Mo max) ou sélectionnez un thème rétro.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={mediaBusy === 'banner'}
+                    onClick={() => bannerInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-xl bg-fuchsia-600/80 hover:bg-fuchsia-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <UploadCloud className="w-3.5 h-3.5" />
+                    Importer
+                  </button>
+                  {profile.banner_url && (
+                    <button
+                      type="button"
+                      disabled={mediaBusy === 'banner'}
+                      onClick={handleDeleteBanner}
+                      className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/25 transition cursor-pointer"
+                      title="Réinitialiser la bannière"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {BANNER_PRESETS.map((theme) => {
+                  const selected =
+                    profile.banner_url === theme.id ||
+                    (!profile.banner_url && theme.id === 'preset:nebula_violet');
+                  return (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      disabled={mediaBusy === 'banner'}
+                      onClick={() => handleSelectBannerPreset(theme.id)}
+                      className={`relative h-16 rounded-xl overflow-hidden border transition cursor-pointer text-left ${
+                        selected
+                          ? 'border-white ring-2 ring-violet-400/70'
+                          : 'border-white/10 hover:border-white/35'
+                      }`}
+                      style={{ background: theme.gradientCss }}
+                    >
+                      <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-transparent to-transparent" />
+                      <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between gap-1">
+                        <span className="text-[10px] font-semibold text-white truncate">
+                          {theme.label}
+                        </span>
+                        {selected && <Check className="w-3 h-3 text-emerald-300 shrink-0" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+
+          {/* Personal Info & Gamer Identity Form */}
+          <section className="glass-card rounded-2xl p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+              <div>
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  <UserIcon className="w-5 h-5 text-violet-400" />
+                  Identité Gamer & Informations personnelles
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Personnalisez votre carte de profil, votre console favorite et votre lien RetroAchievements.
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
                 <Lock className="w-3 h-3" />
-                Chiffré AES-256-GCM
+                E-mail chiffré AES-256-GCM
               </span>
             </div>
 
-            {profileMsg && (
-              <div
-                className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
-                  profileMsg.type === 'ok'
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                }`}
-              >
-                {profileMsg.text}
-              </div>
-            )}
+            <form onSubmit={handleSaveProfile} className="space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Nom d’affichage
+                  </label>
+                  <div className="relative">
+                    <UserIcon className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder={profile.username}
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm"
+                    />
+                  </div>
+                </div>
 
-            <form onSubmit={handleSaveProfile} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                  Nom d’affichage
-                </label>
-                <div className="relative">
-                  <UserIcon className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    maxLength={80}
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder={profile.username}
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm"
-                  />
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Adresse e-mail (chiffrée au repos)
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="email"
+                      maxLength={160}
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="vous@exemple.fr"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Console favorite
+                  </label>
+                  <div className="relative">
+                    <Gamepad2 className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <select
+                      value={favoriteConsole}
+                      onChange={(e) => setFavoriteConsole(e.target.value)}
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm"
+                    >
+                      <option value="">Aucune console sélectionnée</option>
+                      {consoles.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.manufacturer})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Pseudo RetroAchievements personnel
+                  </label>
+                  <div className="relative">
+                    <Trophy className="w-4 h-4 text-amber-400/80 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      maxLength={64}
+                      value={raUsername}
+                      onChange={(e) => setRaUsername(e.target.value)}
+                      placeholder="Ex : RetroHunter94 (optionnel)"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20 transition text-sm"
+                    />
+                  </div>
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                  Adresse e-mail (stockée chiffrée au repos)
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Bio / Citation Gamer
+                  </label>
+                  <span className="text-[11px] text-slate-500">{bio.length} / 280</span>
+                </div>
+                <textarea
+                  rows={2}
+                  maxLength={280}
+                  value={bio}
+                  onChange={(e) => setBio(e.target.value)}
+                  placeholder="Ex : Chasseur de 100% sur SNES et PlayStation 1 • Chrono Trigger forever !"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm resize-none"
+                />
+              </div>
+
+              {/* Accent Color Swatches */}
+              <div>
+                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-2">
+                  Couleur d’accent du profil
                 </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="email"
-                    maxLength={160}
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="vous@exemple.fr"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm"
-                  />
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {ACCENT_COLORS.map((swatch) => {
+                    const active = accentColor.toLowerCase() === swatch.hex.toLowerCase();
+                    return (
+                      <button
+                        key={swatch.hex}
+                        type="button"
+                        onClick={() => setAccentColor(swatch.hex)}
+                        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-medium transition cursor-pointer ${
+                          active
+                            ? 'bg-white/12 border-white text-white shadow'
+                            : 'bg-white/[0.03] border-white/10 text-slate-300 hover:border-white/30'
+                        }`}
+                      >
+                        <span
+                          className="w-3.5 h-3.5 rounded-full border border-white/30"
+                          style={{ backgroundColor: swatch.hex }}
+                        />
+                        {swatch.name}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              <div className="pt-2">
-                <div className="text-xs font-medium uppercase tracking-wider text-slate-400 mb-2">
-                  Permissions du compte
-                </div>
+              {/* Account permissions & save */}
+              <div className="pt-2 border-t border-white/8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex flex-wrap gap-2">
                   <span
                     className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border ${
@@ -525,453 +1652,609 @@ export const ProfileView: React.FC<Props> = ({ onProfileChanged }) => {
                     Suppression
                   </span>
                 </div>
-              </div>
 
-              <div className="text-xs text-slate-400 flex items-center gap-1.5 pt-1">
-                <Clock className="w-3.5 h-3.5 text-slate-500" />
-                Dernière connexion : {formatDateTime(profile.last_login_at)}
-              </div>
-
-              <button
-                type="submit"
-                disabled={savingProfile}
-                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-violet-600/20 flex items-center justify-center gap-2 transition cursor-pointer"
-              >
-                <Save className="w-4 h-4" />
-                {savingProfile ? 'Enregistrement...' : 'Enregistrer le profil'}
-              </button>
-            </form>
-          </div>
-        </section>
-
-        {/* Password Change */}
-        <section className="glass-card rounded-2xl p-6">
-          <h2 className="text-lg font-bold text-white flex items-center gap-2 mb-1">
-            <Lock className="w-5 h-5 text-cyan-400" />
-            Modifier le mot de passe
-          </h2>
-          <p className="text-xs text-slate-400 mb-4">
-            Votre mot de passe actuel est requis pour toute modification (hachage Argon2id).
-          </p>
-
-          {passwordMsg && (
-            <div
-              className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
-                passwordMsg.type === 'ok'
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-              }`}
-            >
-              {passwordMsg.text}
-            </div>
-          )}
-
-          <form onSubmit={handleChangePassword} className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                Mot de passe actuel
-              </label>
-              <input
-                type="password"
-                required
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                Nouveau mot de passe (min. 6 caractères)
-              </label>
-              <input
-                type="password"
-                required
-                minLength={6}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                Confirmer le nouveau mot de passe
-              </label>
-              <input
-                type="password"
-                required
-                minLength={6}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={savingPassword}
-              className="w-full py-2.5 px-4 rounded-xl bg-cyan-600/80 hover:bg-cyan-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-cyan-600/20 flex items-center justify-center gap-2 transition cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4" />
-              {savingPassword ? 'Mise à jour...' : 'Mettre à jour le mot de passe'}
-            </button>
-          </form>
-        </section>
-      </div>
-
-      {/* Row 2: TOTP 2FA */}
-      <section className="glass-card rounded-2xl p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-          <div>
-            <h2 className="text-lg font-bold text-white flex items-center gap-2">
-              <Smartphone className="w-5 h-5 text-emerald-400" />
-              Double authentification (TOTP)
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Compatible Google Authenticator, Authy, 1Password, Bitwarden, Proton Pass et FreeOTP.
-            </p>
-          </div>
-          {profile.totp_enabled ? (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 self-start sm:self-auto">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Activée ({profile.recovery_codes_remaining} codes de secours restants)
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-white/10 self-start sm:self-auto">
-              Non activée
-            </span>
-          )}
-        </div>
-
-        {totpMsg && (
-          <div
-            className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
-              totpMsg.type === 'ok'
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-            }`}
-          >
-            {totpMsg.text}
-          </div>
-        )}
-
-        {/* Newly generated recovery codes */}
-        {recoveryCodes && recoveryCodes.length > 0 && (
-          <div className="mb-5 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-amber-300 font-semibold text-sm">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                Enregistrez vos 8 codes de secours (affichés une seule fois)
-              </div>
-              <button
-                type="button"
-                onClick={handleCopyRecoveryCodes}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-medium transition cursor-pointer"
-              >
-                {copiedCodes ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedCodes ? 'Copiés !' : 'Copier tous les codes'}
-              </button>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {recoveryCodes.map((code) => (
-                <div
-                  key={code}
-                  className="px-3 py-2 rounded-lg bg-slate-950/80 border border-amber-500/20 text-center font-mono text-sm text-amber-100 tracking-wider"
+                <button
+                  type="submit"
+                  disabled={savingProfile}
+                  className="px-6 py-2.5 rounded-xl text-white text-sm font-semibold shadow-lg flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+                  style={{
+                    background: `linear-gradient(135deg, ${accent}, #4f46e5)`,
+                  }}
                 >
-                  {code}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {!profile.totp_enabled && !totpSetupData && (
-          <button
-            type="button"
-            disabled={totpBusy}
-            onClick={handleStartTotpSetup}
-            className="px-4 py-2.5 rounded-xl bg-emerald-600/80 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-emerald-600/20 inline-flex items-center gap-2 transition cursor-pointer"
-          >
-            <ShieldCheck className="w-4 h-4" />
-            {totpBusy ? 'Génération...' : 'Configurer la double authentification (2FA)'}
-          </button>
-        )}
-
-        {!profile.totp_enabled && totpSetupData && (
-          <div className="grid grid-cols-1 md:grid-cols-[240px_1fr] gap-6 items-start p-4 rounded-xl bg-slate-950/60 border border-white/10">
-            <div className="flex flex-col items-center">
-              <div
-                className="p-3 rounded-xl bg-white shadow-lg"
-                dangerouslySetInnerHTML={{ __html: totpSetupData.qr_svg }}
-              />
-              <span className="text-[11px] text-slate-400 mt-2 text-center">
-                Scannez ce QR code avec votre application d’authentification
-              </span>
-            </div>
-
-            <div className="space-y-4">
-              <div>
-                <div className="text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                  Clé manuelle (Base32)
-                </div>
-                <div className="flex items-center gap-2">
-                  <code className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-cyan-300 font-mono text-xs break-all">
-                    {totpSetupData.secret}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={handleCopySecret}
-                    className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
-                  >
-                    {copiedSecret ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    {copiedSecret ? 'Copié' : 'Copier'}
-                  </button>
-                </div>
+                  <Save className="w-4 h-4" />
+                  {savingProfile ? 'Enregistrement...' : 'Enregistrer le profil'}
+                </button>
               </div>
+            </form>
+          </section>
 
-              <form onSubmit={handleVerifyTotp} className="space-y-3">
-                <div>
-                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                    Code de vérification à 6 chiffres
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    required
-                    maxLength={8}
-                    value={totpVerifyCode}
-                    onChange={(e) => setTotpVerifyCode(e.target.value)}
-                    placeholder="123456"
-                    className="w-full max-w-xs px-3.5 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-white font-mono text-lg tracking-widest placeholder-slate-600 focus:outline-none focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/20 transition"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="submit"
-                    disabled={totpBusy}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold transition cursor-pointer"
-                  >
-                    {totpBusy ? 'Vérification...' : 'Valider et activer la 2FA'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTotpSetupData(null)}
-                    className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-sm transition cursor-pointer"
-                  >
-                    Annuler
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
-
-        {profile.totp_enabled && (
-          <div>
-            {!showDisableTotp ? (
+          {/* SURPRISE: Badges & Succès RomVault */}
+          <section className="glass-card rounded-2xl p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Award className="w-5 h-5 text-amber-400" />
+                  Badges & Succès RomVault
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Débloquez des badges Bronze, Argent, Or et Platine grâce à votre activité, votre sécurité et RetroAchievements.
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setShowDisableTotp(true)}
-                className="px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-sm font-medium transition cursor-pointer"
+                onClick={handleExportGamerCard}
+                disabled={exportingCard}
+                className="px-4 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer self-start sm:self-auto"
               >
-                Désactiver la double authentification
+                <Download className="w-3.5 h-3.5" />
+                {exportingCard ? 'Exportation...' : 'Exporter ma Gamer Card (PNG)'}
               </button>
-            ) : (
-              <form
-                onSubmit={handleDisableTotp}
-                className="p-4 rounded-xl bg-rose-500/5 border border-rose-500/25 space-y-3 max-w-md"
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+              {profile.stats.badges.map((badge: UserProfileBadge) => {
+                const st = getTierStyle(badge.tier, badge.unlocked);
+                const pct = Math.min(
+                  100,
+                  Math.round((badge.progress_current / Math.max(1, badge.progress_target)) * 100)
+                );
+                return (
+                  <div
+                    key={badge.id}
+                    className={`rounded-2xl p-4 border transition flex flex-col justify-between gap-3 ${st.border} ${
+                      badge.unlocked ? '' : 'opacity-70'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div
+                        className={`w-10 h-10 rounded-xl bg-slate-950/70 border border-white/10 flex items-center justify-center shrink-0 ${st.iconColor}`}
+                      >
+                        {renderBadgeIcon(badge.icon, 'w-5 h-5')}
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${st.badgeBg}`}
+                      >
+                        {st.label}
+                      </span>
+                    </div>
+
+                    <div>
+                      <div className="text-sm font-bold text-white">{badge.title}</div>
+                      <p className="text-xs text-slate-400 mt-0.5 leading-snug">
+                        {badge.description}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                        <span>Progression</span>
+                        <span>
+                          {formatNumber(badge.progress_current)} / {formatNumber(badge.progress_target)}
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{
+                            width: `${pct}%`,
+                            backgroundColor: badge.unlocked ? accent : '#64748b',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 2: SÉCURITÉ & ACCÈS (100% PRESERVED)                              */}
+      {/* ===================================================================== */}
+      {activeTab === 'security' && (
+        <div className="space-y-6">
+          {/* Password Change */}
+          <section className="glass-card rounded-2xl p-6">
+            <h2 className="text-lg font-bold text-white flex items-center gap-2 mb-1">
+              <Lock className="w-5 h-5 text-cyan-400" />
+              Modifier le mot de passe
+            </h2>
+            <p className="text-xs text-slate-400 mb-4">
+              Votre mot de passe actuel est requis pour toute modification (hachage Argon2id).
+            </p>
+
+            {passwordMsg && (
+              <div
+                className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
+                  passwordMsg.type === 'ok'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                }`}
               >
-                <div className="text-sm font-semibold text-rose-300">
-                  Confirmation de désactivation 2FA
-                </div>
+                {passwordMsg.text}
+              </div>
+            )}
+
+            <form onSubmit={handleChangePassword} className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+              <div>
+                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                  Mot de passe actuel
+                </label>
                 <input
                   type="password"
                   required
-                  value={disablePassword}
-                  onChange={(e) => setDisablePassword(e.target.value)}
-                  placeholder="Mot de passe actuel"
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-white text-sm placeholder-slate-500 focus:outline-none focus:border-rose-500/60"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                  Nouveau mot de passe (min. 6 car.)
+                </label>
                 <input
-                  type="text"
+                  type="password"
                   required
-                  value={disableCode}
-                  onChange={(e) => setDisableCode(e.target.value)}
-                  placeholder="Code TOTP (6 chiffres) ou code de secours"
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-white font-mono text-sm placeholder-slate-500 focus:outline-none focus:border-rose-500/60"
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
                 />
-                <div className="flex gap-2">
-                  <button
-                    type="submit"
-                    disabled={totpBusy}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-sm font-semibold transition cursor-pointer"
-                  >
-                    {totpBusy ? 'Désactivation...' : 'Confirmer'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowDisableTotp(false);
-                      setDisablePassword('');
-                      setDisableCode('');
-                    }}
-                    className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-sm transition cursor-pointer"
-                  >
-                    Annuler
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        )}
-      </section>
+              </div>
 
-      {/* Row 3: WebAuthn / Passkeys */}
-      <section className="glass-card rounded-2xl p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
-          <div>
-            <h2 className="text-lg font-bold text-white flex items-center gap-2">
-              <Fingerprint className="w-5 h-5 text-violet-400" />
-              Clés d’authentification (Passkeys / FIDO2)
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Connectez-vous sans mot de passe avec Touch ID, Face ID, Windows Hello, YubiKey ou votre gestionnaire de mots de passe.
-            </p>
-          </div>
-        </div>
+              <div>
+                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                  Confirmer le nouveau mot de passe
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
+                />
+              </div>
 
-        {!webAuthnAvailable && (
-          <div className="mb-4 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-sm flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold">Contexte sécurisé requis pour WebAuthn</div>
-              <p className="text-xs text-amber-200/80 mt-0.5">
-                Les navigateurs exigent une connexion <strong>HTTPS</strong> (ou{' '}
-                <code>localhost</code>) pour enregistrer ou utiliser une clé d’authentification
-                (Passkey). Ouvrez RomVault via votre domaine HTTPS pour activer cette
-                fonctionnalité.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {passkeyMsg && (
-          <div
-            className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
-              passkeyMsg.type === 'ok'
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-            }`}
-          >
-            {passkeyMsg.text}
-          </div>
-        )}
-
-        <form onSubmit={handleAddPasskey} className="flex flex-col sm:flex-row gap-3 mb-5">
-          <input
-            type="text"
-            maxLength={64}
-            value={newKeyLabel}
-            onChange={(e) => setNewKeyLabel(e.target.value)}
-            placeholder="Nom de la clé (ex : MacBook Touch ID, YubiKey 5, iPhone)"
-            disabled={!webAuthnAvailable || addingPasskey}
-            className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm disabled:opacity-50"
-          />
-          <button
-            type="submit"
-            disabled={!webAuthnAvailable || addingPasskey}
-            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-violet-600/20 inline-flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            {addingPasskey ? 'En attente de la clé...' : 'Ajouter une clé'}
-          </button>
-        </form>
-
-        {passkeys.length === 0 ? (
-          <div className="p-5 rounded-xl bg-slate-950/40 border border-white/5 text-center text-sm text-slate-400">
-            Aucune clé d’authentification enregistrée pour le moment.
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {passkeys.map((key) => (
-              <div
-                key={key.id}
-                className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-white/[0.03] border border-white/8 hover:border-violet-500/30 transition"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-500/25 flex items-center justify-center text-violet-300 shrink-0">
-                    <KeyRound className="w-5 h-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-white truncate">{key.label}</div>
-                    <div className="text-xs text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5">
-                      <span>Ajoutée le {formatDateTime(key.created_at)}</span>
-                      <span>•</span>
-                      <span>Dernière utilisation : {formatDateTime(key.last_used_at)}</span>
-                    </div>
-                  </div>
-                </div>
+              <div className="md:col-span-3 flex justify-end">
                 <button
-                  type="button"
-                  onClick={() => handleDeletePasskey(key)}
-                  className="p-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 transition cursor-pointer shrink-0"
-                  title="Révoquer cette clé"
+                  type="submit"
+                  disabled={savingPassword}
+                  className="px-5 py-2.5 rounded-xl bg-cyan-600/80 hover:bg-cyan-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-cyan-600/20 inline-flex items-center justify-center gap-2 transition cursor-pointer"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <KeyRound className="w-4 h-4" />
+                  {savingPassword ? 'Mise à jour...' : 'Mettre à jour le mot de passe'}
                 </button>
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+            </form>
+          </section>
 
-      {/* Row 4: Recent Security Activity */}
-      <section className="glass-card rounded-2xl p-6">
-        <h2 className="text-lg font-bold text-white flex items-center gap-2 mb-4">
-          <Activity className="w-5 h-5 text-cyan-400" />
-          Activité récente de sécurité
-        </h2>
+          {/* TOTP 2FA */}
+          <section className="glass-card rounded-2xl p-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Smartphone className="w-5 h-5 text-emerald-400" />
+                  Double authentification (TOTP)
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Compatible Google Authenticator, Authy, 1Password, Bitwarden, Proton Pass et FreeOTP.
+                </p>
+              </div>
+              {profile.totp_enabled ? (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 self-start sm:self-auto">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Activée ({profile.recovery_codes_remaining} codes de secours restants)
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-white/10 self-start sm:self-auto">
+                  Non activée
+                </span>
+              )}
+            </div>
 
-        {profile.recent_activity.length === 0 ? (
-          <div className="text-sm text-slate-400 py-4 text-center">
-            Aucun événement enregistré récemment.
-          </div>
-        ) : (
-          <div className="divide-y divide-white/5">
-            {profile.recent_activity.map((ev) => {
-              const badge = formatActionLabel(ev.action);
-              return (
-                <div
-                  key={ev.id}
-                  className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                >
-                  <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${badge.color}`}
-                    >
-                      {badge.label}
-                    </span>
-                    <span className="text-sm text-slate-200 truncate">
-                      {ev.details || ev.target_name || ev.action}
-                    </span>
+            {totpMsg && (
+              <div
+                className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
+                  totpMsg.type === 'ok'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                {totpMsg.text}
+              </div>
+            )}
+
+            {recoveryCodes && recoveryCodes.length > 0 && (
+              <div className="mb-5 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-amber-300 font-semibold text-sm">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    Enregistrez vos 8 codes de secours (affichés une seule fois)
                   </div>
-                  <span className="text-xs text-slate-500 whitespace-nowrap">
-                    {formatDateTime(ev.created_at)}
+                  <button
+                    type="button"
+                    onClick={handleCopyRecoveryCodes}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-medium transition cursor-pointer"
+                  >
+                    {copiedCodes ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedCodes ? 'Copiés !' : 'Copier tous les codes'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {recoveryCodes.map((code) => (
+                    <div
+                      key={code}
+                      className="px-3 py-2 rounded-lg bg-slate-950/80 border border-amber-500/20 text-center font-mono text-sm text-amber-100 tracking-wider"
+                    >
+                      {code}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {!profile.totp_enabled && !totpSetupData && (
+              <button
+                type="button"
+                disabled={totpBusy}
+                onClick={handleStartTotpSetup}
+                className="px-4 py-2.5 rounded-xl bg-emerald-600/80 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-emerald-600/20 inline-flex items-center gap-2 transition cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                {totpBusy ? 'Génération...' : 'Configurer la double authentification (2FA)'}
+              </button>
+            )}
+
+            {!profile.totp_enabled && totpSetupData && (
+              <div className="grid grid-cols-1 md:grid-cols-[240px_1fr] gap-6 items-start p-4 rounded-xl bg-slate-950/60 border border-white/10">
+                <div className="flex flex-col items-center">
+                  <div
+                    className="p-3 rounded-xl bg-white shadow-lg"
+                    dangerouslySetInnerHTML={{ __html: totpSetupData.qr_svg }}
+                  />
+                  <span className="text-[11px] text-slate-400 mt-2 text-center">
+                    Scannez ce QR code avec votre application d’authentification
                   </span>
                 </div>
-              );
-            })}
+
+                <div className="space-y-4">
+                  <div>
+                    <div className="text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                      Clé manuelle (Base32)
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-cyan-300 font-mono text-xs break-all">
+                        {totpSetupData.secret}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopySecret}
+                        className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+                      >
+                        {copiedSecret ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {copiedSecret ? 'Copié' : 'Copier'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleVerifyTotp} className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                        Code de vérification à 6 chiffres
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        maxLength={8}
+                        value={totpVerifyCode}
+                        onChange={(e) => setTotpVerifyCode(e.target.value)}
+                        placeholder="123456"
+                        className="w-full max-w-xs px-3.5 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-white font-mono text-lg tracking-widest placeholder-slate-600 focus:outline-none focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/20 transition"
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="submit"
+                        disabled={totpBusy}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-semibold transition cursor-pointer"
+                      >
+                        {totpBusy ? 'Vérification...' : 'Valider et activer la 2FA'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTotpSetupData(null)}
+                        className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-sm transition cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {profile.totp_enabled && (
+              <div>
+                {!showDisableTotp ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowDisableTotp(true)}
+                    className="px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-sm font-medium transition cursor-pointer"
+                  >
+                    Désactiver la double authentification
+                  </button>
+                ) : (
+                  <form
+                    onSubmit={handleDisableTotp}
+                    className="p-4 rounded-xl bg-rose-500/5 border border-rose-500/25 space-y-3 max-w-md"
+                  >
+                    <div className="text-sm font-semibold text-rose-300">
+                      Confirmation de désactivation 2FA
+                    </div>
+                    <input
+                      type="password"
+                      required
+                      value={disablePassword}
+                      onChange={(e) => setDisablePassword(e.target.value)}
+                      placeholder="Mot de passe actuel"
+                      className="w-full px-3.5 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-white text-sm placeholder-slate-500 focus:outline-none focus:border-rose-500/60"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={disableCode}
+                      onChange={(e) => setDisableCode(e.target.value)}
+                      placeholder="Code TOTP (6 chiffres) ou code de secours"
+                      className="w-full px-3.5 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-white font-mono text-sm placeholder-slate-500 focus:outline-none focus:border-rose-500/60"
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        type="submit"
+                        disabled={totpBusy}
+                        className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-sm font-semibold transition cursor-pointer"
+                      >
+                        {totpBusy ? 'Désactivation...' : 'Confirmer'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowDisableTotp(false);
+                          setDisablePassword('');
+                          setDisableCode('');
+                        }}
+                        className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-sm transition cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* WebAuthn / Passkeys */}
+          <section className="glass-card rounded-2xl p-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+              <div>
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Fingerprint className="w-5 h-5 text-violet-400" />
+                  Clés d’authentification (Passkeys / FIDO2)
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Connectez-vous sans mot de passe avec Touch ID, Face ID, Windows Hello, YubiKey ou votre gestionnaire de mots de passe.
+                </p>
+              </div>
+            </div>
+
+            {!webAuthnAvailable && (
+              <div className="mb-4 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-sm flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">Contexte sécurisé requis pour WebAuthn</div>
+                  <p className="text-xs text-amber-200/80 mt-0.5">
+                    Les navigateurs exigent une connexion <strong>HTTPS</strong> (ou{' '}
+                    <code>localhost</code>) pour enregistrer ou utiliser une clé d’authentification
+                    (Passkey). Ouvrez RomVault via votre domaine HTTPS pour activer cette
+                    fonctionnalité.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {passkeyMsg && (
+              <div
+                className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
+                  passkeyMsg.type === 'ok'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                {passkeyMsg.text}
+              </div>
+            )}
+
+            <form onSubmit={handleAddPasskey} className="flex flex-col sm:flex-row gap-3 mb-5">
+              <input
+                type="text"
+                maxLength={64}
+                value={newKeyLabel}
+                onChange={(e) => setNewKeyLabel(e.target.value)}
+                placeholder="Nom de la clé (ex : MacBook Touch ID, YubiKey 5, iPhone)"
+                disabled={!webAuthnAvailable || addingPasskey}
+                className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20 transition text-sm disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={!webAuthnAvailable || addingPasskey}
+                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-violet-600/20 inline-flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                {addingPasskey ? 'En attente de la clé...' : 'Ajouter une clé'}
+              </button>
+            </form>
+
+            {passkeys.length === 0 ? (
+              <div className="p-5 rounded-xl bg-slate-950/40 border border-white/5 text-center text-sm text-slate-400">
+                Aucune clé d’authentification enregistrée pour le moment.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {passkeys.map((key) => (
+                  <div
+                    key={key.id}
+                    className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-white/[0.03] border border-white/8 hover:border-violet-500/30 transition"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-500/25 flex items-center justify-center text-violet-300 shrink-0">
+                        <KeyRound className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-white truncate">{key.label}</div>
+                        <div className="text-xs text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5">
+                          <span>Ajoutée le {formatDateTime(key.created_at)}</span>
+                          <span>•</span>
+                          <span>Dernière utilisation : {formatDateTime(key.last_used_at)}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePasskey(key)}
+                      className="p-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 transition cursor-pointer shrink-0"
+                      title="Révoquer cette clé"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 3: ACTIVITÉ & STATISTIQUES                                        */}
+      {/* ===================================================================== */}
+      {activeTab === 'activity' && (
+        <div className="space-y-6">
+          {/* Personal KPIs */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="glass-card rounded-2xl p-5 border border-white/8">
+              <div className="flex items-center justify-between text-emerald-400 mb-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Téléchargements
+                </span>
+                <Download className="w-4 h-4" />
+              </div>
+              <div className="text-2xl font-extrabold text-white">
+                {formatNumber(profile.stats.downloads_count)}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">ROMs, extras & BIOS</div>
+            </div>
+
+            <div className="glass-card rounded-2xl p-5 border border-white/8">
+              <div className="flex items-center justify-between text-cyan-400 mb-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Imports ROMs
+                </span>
+                <UploadCloud className="w-4 h-4" />
+              </div>
+              <div className="text-2xl font-extrabold text-white">
+                {formatNumber(profile.stats.imports_count)}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Ajoutés au Vault</div>
+            </div>
+
+            <div className="glass-card rounded-2xl p-5 border border-white/8">
+              <div className="flex items-center justify-between text-violet-400 mb-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Éditions & Scraping
+                </span>
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div className="text-2xl font-extrabold text-white">
+                {formatNumber(profile.stats.edits_count)}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Fiches enrichies</div>
+            </div>
+
+            <div className="glass-card rounded-2xl p-5 border border-white/8">
+              <div className="flex items-center justify-between text-amber-400 mb-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Uploads BIOS
+                </span>
+                <Cpu className="w-4 h-4" />
+              </div>
+              <div className="text-2xl font-extrabold text-white">
+                {formatNumber(profile.stats.bios_uploads_count)}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {formatNumber(profile.stats.total_actions)} actions au total
+              </div>
+            </div>
           </div>
-        )}
-      </section>
+
+          {/* Recent Activity */}
+          <section className="glass-card rounded-2xl p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                <Activity className="w-5 h-5 text-cyan-400" />
+                Journal d’activité récente
+              </h2>
+              <span className="text-xs text-slate-400 flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-slate-500" />
+                Dernière connexion : {formatDateTime(profile.last_login_at)}
+              </span>
+            </div>
+
+            {profile.recent_activity.length === 0 ? (
+              <div className="text-sm text-slate-400 py-6 text-center">
+                Aucun événement enregistré récemment.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/5">
+                {profile.recent_activity.map((ev) => {
+                  const badge = formatActionLabel(ev.action);
+                  return (
+                    <div
+                      key={ev.id}
+                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${badge.color}`}
+                        >
+                          {badge.label}
+                        </span>
+                        <span className="text-sm text-slate-200 truncate">
+                          {ev.details || ev.target_name || ev.action}
+                        </span>
+                      </div>
+                      <span className="text-xs text-slate-500 whitespace-nowrap">
+                        {formatDateTime(ev.created_at)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 };

@@ -3343,6 +3343,7 @@ mod tests {
         let cfg = AppConfig {
             port: 0,
             data_dir: data_dir.clone(),
+            bios_dir: data_dir.join("bios"),
             default_roms_dir: roms_dir.clone(),
             static_dir: root.join("static"),
             jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),

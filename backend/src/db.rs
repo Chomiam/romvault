@@ -152,6 +152,32 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
+
+        CREATE TABLE IF NOT EXISTS bios_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            system_id TEXT NOT NULL,
+            slot_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            stored_path TEXT NOT NULL UNIQUE,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            md5 TEXT,
+            sha1 TEXT,
+            crc32 TEXT,
+            detected_name TEXT,
+            detected_version TEXT,
+            detected_region TEXT,
+            detected_languages TEXT,
+            extra_info TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'unverified',
+            uploaded_by TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bios_system ON bios_files(system_id);
+        CREATE INDEX IF NOT EXISTS idx_bios_slot ON bios_files(system_id, slot_id);
+        CREATE INDEX IF NOT EXISTS idx_bios_md5 ON bios_files(md5);
         ",
     )?;
 
@@ -202,6 +228,12 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_secret_enc TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN totp_recovery_codes_enc TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN avatar_url TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN banner_url TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN bio TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN favorite_console TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN accent_color TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN ra_username TEXT", []);
     // Ensure existing admin accounts always have full permissions
     let _ = conn.execute(
         "UPDATE users SET can_download = 1, can_import = 1, can_edit_metadata = 1, can_delete = 1 WHERE role = 'admin'",

@@ -6,6 +6,7 @@ use rand::Rng;
 pub struct AppConfig {
     pub port: u16,
     pub data_dir: PathBuf,
+    pub bios_dir: PathBuf,
     pub default_roms_dir: PathBuf,
     pub static_dir: PathBuf,
     pub jwt_secret: String,
@@ -21,6 +22,12 @@ impl AppConfig {
         let data_dir = PathBuf::from(
             std::env::var("DATA_DIR").unwrap_or_else(|_| "/data".to_string()),
         );
+        let bios_dir = std::env::var("BIOS_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("bios"));
         let default_roms_dir = PathBuf::from(
             std::env::var("ROMS_DIR").unwrap_or_else(|_| "/roms".to_string()),
         );
@@ -29,6 +36,7 @@ impl AppConfig {
         );
 
         let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&bios_dir);
         let _ = fs::create_dir_all(data_dir.join("media"));
         let _ = fs::create_dir_all(data_dir.join("staging"));
 
@@ -54,6 +62,7 @@ impl AppConfig {
         Self {
             port,
             data_dir,
+            bios_dir,
             default_roms_dir,
             static_dir,
             jwt_secret,
@@ -62,6 +71,10 @@ impl AppConfig {
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("romvault.db")
+    }
+
+    pub fn bios_dir(&self) -> PathBuf {
+        self.bios_dir.clone()
     }
 
     pub fn media_dir(&self) -> PathBuf {

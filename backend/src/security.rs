@@ -1,11 +1,11 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Multipart, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use qrcode::{render::svg, QrCode};
@@ -16,6 +16,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    path::Path as FsPath,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -32,7 +33,11 @@ use crate::auth::{
     verify_password, verify_totp_challenge_token, AuthUser, USER_SELECT_COLS,
 };
 use crate::crypto::{decrypt_secret, encrypt_secret};
-use crate::models::{AuditLogEntry, PasskeyInfo, User, UserProfile};
+use crate::models::{
+    AuditLogEntry, PasskeyInfo, ProfileRaSummary, User, UserProfile, UserProfileBadge,
+    UserProfileStats,
+};
+use crate::retroachievements::build_profile_ra_summary;
 use crate::AppState;
 
 type HmacSha1 = Hmac<Sha1>;
@@ -271,21 +276,305 @@ fn build_webauthn(rp_id: &str, rp_origin: &Url) -> Result<Webauthn, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Profile Customization, Validation, Badges & Gamification Helpers
+// ---------------------------------------------------------------------------
+
+pub const AVATAR_PRESETS: &[&str] = &[
+    "preset:gameboy",
+    "preset:snes",
+    "preset:psx",
+    "preset:switch",
+    "preset:arcade",
+    "preset:dreamcast",
+    "preset:n64",
+    "preset:trophy",
+    "preset:pixel_heart",
+    "preset:pixel_star",
+    "preset:cartridge",
+    "preset:crown",
+];
+
+pub const BANNER_PRESETS: &[&str] = &[
+    "preset:synthwave",
+    "preset:cyber_arcade",
+    "preset:gameboy_matrix",
+    "preset:famicom_gold",
+    "preset:playstation_midnight",
+    "preset:switch_neon",
+    "preset:emerald_vault",
+    "preset:nebula_violet",
+];
+
+pub fn is_valid_avatar_preset(value: &str) -> bool {
+    AVATAR_PRESETS.contains(&value.trim())
+}
+
+pub fn is_valid_banner_preset(value: &str) -> bool {
+    BANNER_PRESETS.contains(&value.trim())
+}
+
+pub fn is_valid_accent_color(value: &str) -> bool {
+    let v = value.trim();
+    v.len() == 7 && v.starts_with('#') && v[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("jpg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+fn tier_for_thresholds(value: i64, bronze: i64, silver: i64, gold: i64, platinum: i64) -> (&'static str, bool, i64) {
+    if value >= platinum {
+        ("platinum", true, platinum)
+    } else if value >= gold {
+        ("gold", true, platinum)
+    } else if value >= silver {
+        ("silver", true, gold)
+    } else if value >= bronze {
+        ("bronze", true, silver)
+    } else {
+        ("bronze", false, bronze)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_profile_stats_and_badges(
+    downloads_count: i64,
+    imports_count: i64,
+    edits_count: i64,
+    bios_uploads_count: i64,
+    total_actions: i64,
+    totp_enabled: bool,
+    passkeys_count: i64,
+    ra_personal_points: i64,
+    library_ra_games: i64,
+    account_age_days: i64,
+) -> UserProfileStats {
+    let dl = downloads_count.max(0);
+    let imp = imports_count.max(0);
+    let ed = edits_count.max(0);
+    let bios = bios_uploads_count.max(0);
+    let total = total_actions.max(0);
+    let pk = passkeys_count.max(0);
+    let ra_pts = ra_personal_points.max(0);
+    let lib_ra = library_ra_games.max(0);
+    let age_days = account_age_days.max(0);
+
+    let xp = dl * 15
+        + imp * 40
+        + ed * 20
+        + bios * 35
+        + if totp_enabled { 120 } else { 0 }
+        + pk.min(3) * 100
+        + (ra_pts / 10).min(2000)
+        + (lib_ra * 10).min(500)
+        + (age_days / 7).min(52) * 10;
+
+    let (rank_level, rank_title, next_rank_xp) = if xp >= 5000 {
+        (6, "Légende 16-Bit", 5000)
+    } else if xp >= 2800 {
+        (5, "Maître du Vault", 5000)
+    } else if xp >= 1400 {
+        (4, "Chasseur de Succès", 2800)
+    } else if xp >= 600 {
+        (3, "Archiviste", 1400)
+    } else if xp >= 200 {
+        (2, "Collectionneur", 600)
+    } else {
+        (1, "Novice Rétro", 200)
+    };
+
+    let (arch_tier, arch_unlocked, arch_target) = tier_for_thresholds(imp, 1, 10, 50, 150);
+    let (exp_tier, exp_unlocked, exp_target) = tier_for_thresholds(dl, 1, 15, 50, 150);
+    let (cur_tier, cur_unlocked, cur_target) = tier_for_thresholds(ed, 1, 10, 40, 120);
+    let ra_score = ra_pts.max(lib_ra * 25);
+    let (ra_tier, ra_unlocked, ra_target) = tier_for_thresholds(ra_score, 50, 500, 2500, 10000);
+    let vet_score = age_days.max(if total >= 10 { 7 } else { 0 });
+    let (vet_tier, vet_unlocked, vet_target) = tier_for_thresholds(vet_score, 7, 30, 180, 365);
+
+    let badges = vec![
+        UserProfileBadge {
+            id: "shield_2fa".to_string(),
+            title: "Bouclier 2FA".to_string(),
+            description: "Double authentification TOTP activée sur le compte".to_string(),
+            icon: "shield".to_string(),
+            tier: if totp_enabled { "gold" } else { "bronze" }.to_string(),
+            unlocked: totp_enabled,
+            progress_current: if totp_enabled { 1 } else { 0 },
+            progress_target: 1,
+        },
+        UserProfileBadge {
+            id: "hardware_key".to_string(),
+            title: "Clé Matérielle".to_string(),
+            description: "Au moins une Passkey FIDO2/WebAuthn enregistrée".to_string(),
+            icon: "fingerprint".to_string(),
+            tier: if pk >= 2 {
+                "platinum"
+            } else if pk >= 1 {
+                "gold"
+            } else {
+                "bronze"
+            }
+            .to_string(),
+            unlocked: pk >= 1,
+            progress_current: pk,
+            progress_target: if pk >= 1 { 2 } else { 1 },
+        },
+        UserProfileBadge {
+            id: "archivist".to_string(),
+            title: "Archiviste".to_string(),
+            description: "Importer des ROMs dans la bibliothèque RomVault".to_string(),
+            icon: "upload".to_string(),
+            tier: arch_tier.to_string(),
+            unlocked: arch_unlocked,
+            progress_current: imp,
+            progress_target: arch_target,
+        },
+        UserProfileBadge {
+            id: "explorer".to_string(),
+            title: "Explorateur".to_string(),
+            description: "Télécharger des ROMs et extras depuis le Vault".to_string(),
+            icon: "download".to_string(),
+            tier: exp_tier.to_string(),
+            unlocked: exp_unlocked,
+            progress_current: dl,
+            progress_target: exp_target,
+        },
+        UserProfileBadge {
+            id: "curator".to_string(),
+            title: "Conservateur".to_string(),
+            description: "Enrichir les fiches, jaquettes et métadonnées".to_string(),
+            icon: "sparkles".to_string(),
+            tier: cur_tier.to_string(),
+            unlocked: cur_unlocked,
+            progress_current: ed,
+            progress_target: cur_target,
+        },
+        UserProfileBadge {
+            id: "ra_hunter".to_string(),
+            title: "Chasseur de Succès".to_string(),
+            description: "Cumuler des points RetroAchievements ou jeux compatibles".to_string(),
+            icon: "trophy".to_string(),
+            tier: ra_tier.to_string(),
+            unlocked: ra_unlocked,
+            progress_current: ra_score,
+            progress_target: ra_target,
+        },
+        UserProfileBadge {
+            id: "veteran".to_string(),
+            title: "Vétéran".to_string(),
+            description: "Membre fidèle et actif de la communauté RomVault".to_string(),
+            icon: "crown".to_string(),
+            tier: vet_tier.to_string(),
+            unlocked: vet_unlocked,
+            progress_current: vet_score,
+            progress_target: vet_target,
+        },
+    ];
+
+    UserProfileStats {
+        downloads_count: dl,
+        imports_count: imp,
+        edits_count: ed,
+        bios_uploads_count: bios,
+        total_actions: total,
+        xp,
+        rank_title: rank_title.to_string(),
+        rank_level,
+        next_rank_xp,
+        badges,
+    }
+}
+
+fn cleanup_local_profile_media(
+    media_dir: &FsPath,
+    existing_url: Option<&str>,
+    subdir: &str,
+    keep_filename: Option<&str>,
+) {
+    let Some(url) = existing_url else {
+        return;
+    };
+    let prefix = format!("/media/{}/", subdir);
+    let Some(rest) = url.strip_prefix(&prefix) else {
+        return;
+    };
+    let clean_name = rest.split('?').next().unwrap_or("").trim();
+    if clean_name.is_empty()
+        || clean_name.contains('/')
+        || clean_name.contains('\\')
+        || clean_name.contains("..")
+    {
+        return;
+    }
+    if keep_filename == Some(clean_name) {
+        return;
+    }
+    let target = media_dir.join(subdir).join(clean_name);
+    let _ = std::fs::remove_file(target);
+}
+
+// ---------------------------------------------------------------------------
 // Profile Endpoints
 // ---------------------------------------------------------------------------
 
-fn load_user_profile(
+struct RawProfileData {
+    user: User,
+    banner_url: Option<String>,
+    bio: Option<String>,
+    favorite_console: Option<String>,
+    ra_username: Option<String>,
+    email: Option<String>,
+    recovery_codes_remaining: usize,
+    passkeys_count: i64,
+    recent_activity: Vec<AuditLogEntry>,
+    downloads_count: i64,
+    imports_count: i64,
+    edits_count: i64,
+    bios_uploads_count: i64,
+    total_actions: i64,
+    account_age_days: i64,
+}
+
+fn load_raw_profile(
     conn: &rusqlite::Connection,
     user_id: i64,
     master_secret: &str,
-) -> Result<UserProfile, String> {
+) -> Result<RawProfileData, String> {
     let sql = format!(
-        "SELECT {}, email_enc, totp_recovery_codes_enc FROM users WHERE id = ?1",
+        "SELECT {}, banner_url, bio, favorite_console, ra_username, email_enc, totp_recovery_codes_enc FROM users WHERE id = ?1",
         USER_SELECT_COLS
     );
-    let (user, email_enc, codes_enc): (User, Option<String>, Option<String>) = conn
+    let (user, banner_url, bio, favorite_console, ra_username, email_enc, codes_enc): (
+        User,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
         .query_row(&sql, params![user_id], |r| {
-            Ok((row_to_user(r)?, r.get(13)?, r.get(14)?))
+            Ok((
+                row_to_user(r)?,
+                r.get(15)?,
+                r.get(16)?,
+                r.get(17)?,
+                r.get(18)?,
+                r.get(19)?,
+                r.get(20)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
 
@@ -305,13 +594,34 @@ fn load_user_profile(
         )
         .unwrap_or(0);
 
+    let (downloads_count, imports_count, edits_count, bios_uploads_count, total_actions): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN action IN ('download_rom', 'download_extra', 'download_bios') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action = 'import_rom' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action IN ('edit_metadata', 'edit_media', 'scrape_game') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN action = 'upload_bios' THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM audit_logs
+             WHERE user_id = ?1 OR username = ?2 COLLATE NOCASE",
+            params![user_id, user.username],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or((0, 0, 0, 0, 0));
+
     let recent_activity: Vec<AuditLogEntry> = conn
         .prepare(
             "SELECT id, user_id, username, action, category, target_type, target_id, target_name, details, created_at
              FROM audit_logs
              WHERE user_id = ?1 OR username = ?2 COLLATE NOCASE
              ORDER BY id DESC
-             LIMIT 20",
+             LIMIT 25",
         )
         .ok()
         .and_then(|mut s| {
@@ -334,22 +644,85 @@ fn load_user_profile(
         })
         .unwrap_or_default();
 
-    Ok(UserProfile {
-        id: user.id,
-        username: user.username,
-        display_name: user.display_name,
+    let account_age_days = DateTime::parse_from_rfc3339(&user.created_at)
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days().max(0))
+        .unwrap_or(0);
+
+    Ok(RawProfileData {
+        user,
+        banner_url,
+        bio,
+        favorite_console,
+        ra_username,
         email,
-        role: user.role,
-        can_download: user.can_download,
-        can_import: user.can_import,
-        can_edit_metadata: user.can_edit_metadata,
-        can_delete: user.can_delete,
-        totp_enabled: user.totp_enabled,
         recovery_codes_remaining,
         passkeys_count,
-        created_at: user.created_at,
-        last_login_at: user.last_login_at,
         recent_activity,
+        downloads_count,
+        imports_count,
+        edits_count,
+        bios_uploads_count,
+        total_actions,
+        account_age_days,
+    })
+}
+
+async fn build_full_user_profile(
+    state: &AppState,
+    user_id: i64,
+    force_ra_refresh: bool,
+) -> Result<UserProfile, String> {
+    let raw = {
+        let conn = state.db.get().map_err(|e| e.to_string())?;
+        load_raw_profile(&conn, user_id, &state.config.jwt_secret)?
+    };
+
+    let ra_summary = build_profile_ra_summary(
+        &state.http,
+        &state.db,
+        &state.config.jwt_secret,
+        raw.ra_username.as_deref(),
+        force_ra_refresh,
+    )
+    .await;
+
+    let stats = compute_profile_stats_and_badges(
+        raw.downloads_count,
+        raw.imports_count,
+        raw.edits_count,
+        raw.bios_uploads_count,
+        raw.total_actions,
+        raw.user.totp_enabled,
+        raw.passkeys_count,
+        ra_summary.total_points + ra_summary.total_softcore_points,
+        ra_summary.library_ra_games,
+        raw.account_age_days,
+    );
+
+    Ok(UserProfile {
+        id: raw.user.id,
+        username: raw.user.username,
+        display_name: raw.user.display_name,
+        email: raw.email,
+        avatar_url: raw.user.avatar_url,
+        banner_url: raw.banner_url,
+        bio: raw.bio,
+        favorite_console: raw.favorite_console,
+        accent_color: raw.user.accent_color,
+        ra_username: raw.ra_username,
+        role: raw.user.role,
+        can_download: raw.user.can_download,
+        can_import: raw.user.can_import,
+        can_edit_metadata: raw.user.can_edit_metadata,
+        can_delete: raw.user.can_delete,
+        totp_enabled: raw.user.totp_enabled,
+        recovery_codes_remaining: raw.recovery_codes_remaining,
+        passkeys_count: raw.passkeys_count,
+        created_at: raw.user.created_at,
+        last_login_at: raw.user.last_login_at,
+        recent_activity: raw.recent_activity,
+        stats,
+        ra_summary,
     })
 }
 
@@ -357,18 +730,7 @@ pub async fn get_profile(
     auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response()
-        }
-    };
-
-    match load_user_profile(&conn, auth.id, &state.config.jwt_secret) {
+    match build_full_user_profile(&state, auth.id, false).await {
         Ok(profile) => Json(profile).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -382,6 +744,18 @@ pub async fn get_profile(
 pub struct UpdateProfileRequest {
     pub display_name: Option<String>,
     pub email: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub favorite_console: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub ra_username: Option<String>,
+    #[serde(default)]
+    pub avatar_preset: Option<String>,
+    #[serde(default)]
+    pub banner_preset: Option<String>,
 }
 
 pub async fn update_profile(
@@ -421,30 +795,168 @@ pub async fn update_profile(
         }
     }
 
+    let bio = req
+        .bio
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref b) = bio {
+        if b.chars().count() > 280 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "La bio ne peut pas dépasser 280 caractères" })),
+            )
+                .into_response();
+        }
+    }
+
+    let favorite_console = req
+        .favorite_console
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref fc) = favorite_console {
+        if crate::systems::find_system(fc).is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Console favorite inconnue" })),
+            )
+                .into_response();
+        }
+    }
+
+    let accent_color = req
+        .accent_color
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref ac) = accent_color {
+        if !is_valid_accent_color(ac) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Couleur d'accent invalide (format #RRGGBB attendu)" })),
+            )
+                .into_response();
+        }
+    }
+
+    let ra_username = req
+        .ra_username
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref rau) = ra_username {
+        if rau.chars().count() > 64 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Pseudo RetroAchievements trop long (max 64 caractères)" })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(ref ap) = req.avatar_preset {
+        let trimmed = ap.trim();
+        if !trimmed.is_empty() && !is_valid_avatar_preset(trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Preset d'avatar invalide" })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(ref bp) = req.banner_preset {
+        let trimmed = bp.trim();
+        if !trimmed.is_empty() && !is_valid_banner_preset(trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Thème de bannière invalide" })),
+            )
+                .into_response();
+        }
+    }
+
     let email_enc = email_plain
         .as_deref()
         .map(|em| encrypt_secret(em, &state.config.jwt_secret));
 
-    let conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
+    {
+        let conn = match state.db.get() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+
+        let (existing_avatar, existing_banner): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT avatar_url, banner_url FROM users WHERE id = ?1",
+                params![auth.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((None, None));
+
+        if let Err(e) = conn.execute(
+            "UPDATE users
+             SET display_name = ?1,
+                 email_enc = ?2,
+                 bio = ?3,
+                 favorite_console = ?4,
+                 accent_color = ?5,
+                 ra_username = ?6
+             WHERE id = ?7",
+            params![
+                display_name,
+                email_enc,
+                bio,
+                favorite_console,
+                accent_color,
+                ra_username,
+                auth.id
+            ],
+        ) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
-    };
 
-    if let Err(e) = conn.execute(
-        "UPDATE users SET display_name = ?1, email_enc = ?2 WHERE id = ?3",
-        params![display_name, email_enc, auth.id],
-    ) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
+        let media_dir = state.config.media_dir();
+        if let Some(ref ap) = req.avatar_preset {
+            let next_avatar = if ap.trim().is_empty() {
+                None
+            } else {
+                Some(ap.trim().to_string())
+            };
+            cleanup_local_profile_media(&media_dir, existing_avatar.as_deref(), "avatars", None);
+            let _ = conn.execute(
+                "UPDATE users SET avatar_url = ?1 WHERE id = ?2",
+                params![next_avatar, auth.id],
+            );
+        }
+
+        if let Some(ref bp) = req.banner_preset {
+            let next_banner = if bp.trim().is_empty() {
+                None
+            } else {
+                Some(bp.trim().to_string())
+            };
+            cleanup_local_profile_media(&media_dir, existing_banner.as_deref(), "banners", None);
+            let _ = conn.execute(
+                "UPDATE users SET banner_url = ?1 WHERE id = ?2",
+                params![next_banner, auth.id],
+            );
+        }
     }
 
     log_event(
@@ -456,10 +968,10 @@ pub async fn update_profile(
         Some("user"),
         Some(&auth.id.to_string()),
         Some(&auth.username),
-        Some("Informations personnelles mises à jour (e-mail chiffré AES-256-GCM)"),
+        Some("Profil et personnalisation mis à jour"),
     );
 
-    match load_user_profile(&conn, auth.id, &state.config.jwt_secret) {
+    match build_full_user_profile(&state, auth.id, false).await {
         Ok(profile) => Json(profile).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -467,6 +979,340 @@ pub async fn update_profile(
         )
             .into_response(),
     }
+}
+
+async fn handle_profile_media_upload(
+    auth: AuthUser,
+    state: Arc<AppState>,
+    mut multipart: Multipart,
+    subdir: &'static str,
+    column: &'static str,
+    max_bytes: usize,
+    action_name: &'static str,
+    log_detail: &'static str,
+) -> impl IntoResponse {
+    let mut file_bytes: Option<Vec<u8>> = None;
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let is_file = field.file_name().is_some()
+            || matches!(field.name(), Some("file") | Some("avatar") | Some("banner"));
+        if !is_file {
+            continue;
+        }
+        match field.bytes().await {
+            Ok(b) => {
+                if b.len() > max_bytes {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(serde_json::json!({
+                            "error": format!("Image trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
+                        })),
+                    )
+                        .into_response();
+                }
+                file_bytes = Some(b.to_vec());
+                break;
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Lecture du fichier impossible : {}", e) })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let Some(bytes) = file_bytes else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Aucun fichier image reçu" })),
+        )
+            .into_response();
+    };
+
+    if bytes.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Fichier image vide" })),
+        )
+            .into_response();
+    }
+
+    let Some(ext) = detect_image_magic(&bytes) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Format d'image non pris en charge (PNG, JPEG, WebP ou GIF uniquement)"
+            })),
+        )
+            .into_response();
+    };
+
+    let media_dir = state.config.media_dir();
+    let target_dir = media_dir.join(subdir);
+    if let Err(e) = std::fs::create_dir_all(&target_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Impossible de créer le dossier média : {}", e) })),
+        )
+            .into_response();
+    }
+
+    let filename = format!("user_{}.{}", auth.id, ext);
+    let dest_path = target_dir.join(&filename);
+    if let Err(e) = std::fs::write(&dest_path, &bytes) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Impossible d'enregistrer l'image : {}", e) })),
+        )
+            .into_response();
+    }
+
+    let version = Utc::now().timestamp();
+    let public_url = format!("/media/{}/{}?v={}", subdir, filename, version);
+
+    {
+        let conn = match state.db.get() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+
+        let existing_sql = format!("SELECT {} FROM users WHERE id = ?1", column);
+        let existing: Option<String> = conn
+            .query_row(&existing_sql, params![auth.id], |r| r.get(0))
+            .ok()
+            .flatten();
+
+        let update_sql = format!("UPDATE users SET {} = ?1 WHERE id = ?2", column);
+        if let Err(e) = conn.execute(&update_sql, params![public_url, auth.id]) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+
+        cleanup_local_profile_media(&media_dir, existing.as_deref(), subdir, Some(&filename));
+    }
+
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        action_name,
+        "security",
+        Some("user"),
+        Some(&auth.id.to_string()),
+        Some(&auth.username),
+        Some(log_detail),
+    );
+
+    match build_full_user_profile(&state, auth.id, false).await {
+        Ok(profile) => Json(profile).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn upload_profile_avatar(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> impl IntoResponse {
+    handle_profile_media_upload(
+        auth,
+        state,
+        multipart,
+        "avatars",
+        "avatar_url",
+        8 * 1024 * 1024,
+        "profile_avatar_updated",
+        "Avatar personnalisé mis à jour",
+    )
+    .await
+}
+
+pub async fn delete_profile_avatar(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    {
+        let conn = match state.db.get() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT avatar_url FROM users WHERE id = ?1",
+                params![auth.id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        cleanup_local_profile_media(
+            &state.config.media_dir(),
+            existing.as_deref(),
+            "avatars",
+            None,
+        );
+        if let Err(e) = conn.execute(
+            "UPDATE users SET avatar_url = NULL WHERE id = ?1",
+            params![auth.id],
+        ) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "profile_avatar_deleted",
+        "security",
+        Some("user"),
+        Some(&auth.id.to_string()),
+        Some(&auth.username),
+        Some("Avatar personnalisé supprimé"),
+    );
+
+    match build_full_user_profile(&state, auth.id, false).await {
+        Ok(profile) => Json(profile).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn upload_profile_banner(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> impl IntoResponse {
+    handle_profile_media_upload(
+        auth,
+        state,
+        multipart,
+        "banners",
+        "banner_url",
+        12 * 1024 * 1024,
+        "profile_banner_updated",
+        "Bannière de profil personnalisée mise à jour",
+    )
+    .await
+}
+
+pub async fn delete_profile_banner(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    {
+        let conn = match state.db.get() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT banner_url FROM users WHERE id = ?1",
+                params![auth.id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        cleanup_local_profile_media(
+            &state.config.media_dir(),
+            existing.as_deref(),
+            "banners",
+            None,
+        );
+        if let Err(e) = conn.execute(
+            "UPDATE users SET banner_url = NULL WHERE id = ?1",
+            params![auth.id],
+        ) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    log_event(
+        &state.db,
+        Some(auth.id),
+        &auth.username,
+        "profile_banner_deleted",
+        "security",
+        Some("user"),
+        Some(&auth.id.to_string()),
+        Some(&auth.username),
+        Some("Bannière de profil supprimée"),
+    );
+
+    match build_full_user_profile(&state, auth.id, false).await {
+        Ok(profile) => Json(profile).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn refresh_profile_ra(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let user_ra_username: Option<String> = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT ra_username FROM users WHERE id = ?1",
+                params![auth.id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten()
+        });
+
+    let summary: ProfileRaSummary = build_profile_ra_summary(
+        &state.http,
+        &state.db,
+        &state.config.jwt_secret,
+        user_ra_username.as_deref(),
+        true,
+    )
+    .await;
+
+    Json(summary).into_response()
 }
 
 #[derive(Deserialize)]
@@ -865,7 +1711,7 @@ pub async fn login_totp(
     );
     let (mut user, secret_enc, codes_enc): (User, Option<String>, Option<String>) =
         match conn.query_row(&sql, params![claims.sub], |r| {
-            Ok((row_to_user(r)?, r.get(13)?, r.get(14)?))
+            Ok((row_to_user(r)?, r.get(15)?, r.get(16)?))
         }) {
             Ok(v) => v,
             Err(_) => {
@@ -1635,4 +2481,131 @@ pub async fn passkey_login_finish(
         Json(serde_json::json!({ "user": user, "token": token })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_pool;
+
+    #[test]
+    fn test_compute_profile_stats_and_badges_progression() {
+        // Fresh novice user
+        let novice = compute_profile_stats_and_badges(0, 0, 0, 0, 0, false, 0, 0, 0, 0);
+        assert_eq!(novice.xp, 0);
+        assert_eq!(novice.rank_level, 1);
+        assert_eq!(novice.rank_title, "Novice Rétro");
+        assert_eq!(novice.next_rank_xp, 200);
+        assert_eq!(novice.badges.len(), 7);
+        assert!(novice.badges.iter().all(|b| !b.unlocked));
+
+        // Mid-tier active collector with 2FA + Passkey + RA
+        let active = compute_profile_stats_and_badges(20, 12, 15, 2, 55, true, 1, 1500, 10, 45);
+        assert!(active.xp >= 1400);
+        assert!(active.rank_level >= 4);
+        let shield = active.badges.iter().find(|b| b.id == "shield_2fa").unwrap();
+        assert!(shield.unlocked);
+        assert_eq!(shield.tier, "gold");
+        let hw = active.badges.iter().find(|b| b.id == "hardware_key").unwrap();
+        assert!(hw.unlocked);
+        assert_eq!(hw.tier, "gold");
+        let arch = active.badges.iter().find(|b| b.id == "archivist").unwrap();
+        assert!(arch.unlocked);
+        assert_eq!(arch.tier, "silver");
+        let exp = active.badges.iter().find(|b| b.id == "explorer").unwrap();
+        assert!(exp.unlocked);
+        assert_eq!(exp.tier, "silver");
+        let ra = active.badges.iter().find(|b| b.id == "ra_hunter").unwrap();
+        assert!(ra.unlocked);
+        assert_eq!(ra.tier, "silver");
+
+        // Legend 16-Bit with Platinum badges
+        let legend = compute_profile_stats_and_badges(200, 160, 130, 10, 500, true, 2, 12000, 80, 400);
+        assert_eq!(legend.rank_level, 6);
+        assert_eq!(legend.rank_title, "Légende 16-Bit");
+        assert!(legend.badges.iter().all(|b| b.unlocked));
+        let hw_plat = legend.badges.iter().find(|b| b.id == "hardware_key").unwrap();
+        assert_eq!(hw_plat.tier, "platinum");
+        let vet_plat = legend.badges.iter().find(|b| b.id == "veteran").unwrap();
+        assert_eq!(vet_plat.tier, "platinum");
+    }
+
+    #[test]
+    fn test_detect_image_magic_valid_and_invalid() {
+        let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00];
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let gif89 = b"GIF89a\x01\x00\x01\x00";
+        let gif87 = b"GIF87a\x01\x00\x01\x00";
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+
+        assert_eq!(detect_image_magic(&png), Some("png"));
+        assert_eq!(detect_image_magic(&jpg), Some("jpg"));
+        assert_eq!(detect_image_magic(gif89), Some("gif"));
+        assert_eq!(detect_image_magic(gif87), Some("gif"));
+        assert_eq!(detect_image_magic(webp), Some("webp"));
+
+        // Non-images or truncated files must be rejected
+        assert_eq!(detect_image_magic(b""), None);
+        assert_eq!(detect_image_magic(b"<svg></svg>"), None);
+        assert_eq!(detect_image_magic(b"<html>not an image</html>"), None);
+        assert_eq!(detect_image_magic(b"RIFF\x00\x00\x00\x00WAVE"), None);
+        assert_eq!(detect_image_magic(&[0x89, 0x50, 0x4E]), None);
+    }
+
+    #[test]
+    fn test_presets_validation_and_sqlite_profile_persistence() {
+        // Preset & accent color validation
+        assert!(is_valid_avatar_preset("preset:gameboy"));
+        assert!(is_valid_avatar_preset("preset:crown"));
+        assert!(!is_valid_avatar_preset("preset:unknown"));
+        assert!(!is_valid_avatar_preset("/media/avatars/evil.png"));
+
+        assert!(is_valid_banner_preset("preset:synthwave"));
+        assert!(is_valid_banner_preset("preset:nebula_violet"));
+        assert!(!is_valid_banner_preset("preset:invalid_theme"));
+
+        assert!(is_valid_accent_color("#7c3aed"));
+        assert!(is_valid_accent_color("#06B6D4"));
+        assert!(!is_valid_accent_color("7c3aed"));
+        assert!(!is_valid_accent_color("#12345"));
+        assert!(!is_valid_accent_color("#zzzzzz"));
+
+        // SQLite persistence & round-trip via load_raw_profile
+        let tmp_dir = std::env::temp_dir().join(format!("romvault_profile_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("test.db");
+
+        let pool = init_pool(&db_path, "/tmp/roms").expect("init_pool should succeed");
+        let conn = pool.get().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, role, created_at, avatar_url, banner_url, bio, favorite_console, accent_color, ra_username)
+             VALUES (?1, 'hash', 'admin', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                "retroplayer",
+                now,
+                "preset:snes",
+                "preset:synthwave",
+                "Fan de RPG 16-bit",
+                "snes",
+                "#7c3aed",
+                "RetroPlayerRA"
+            ],
+        )
+        .expect("insert user with profile customization");
+
+        let uid = conn.last_insert_rowid();
+        let raw = load_raw_profile(&conn, uid, "test-master-secret-key-1234567890")
+            .expect("load_raw_profile should succeed");
+
+        assert_eq!(raw.user.username, "retroplayer");
+        assert_eq!(raw.user.avatar_url.as_deref(), Some("preset:snes"));
+        assert_eq!(raw.user.accent_color.as_deref(), Some("#7c3aed"));
+        assert_eq!(raw.banner_url.as_deref(), Some("preset:synthwave"));
+        assert_eq!(raw.bio.as_deref(), Some("Fan de RPG 16-bit"));
+        assert_eq!(raw.favorite_console.as_deref(), Some("snes"));
+        assert_eq!(raw.ra_username.as_deref(), Some("RetroPlayerRA"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

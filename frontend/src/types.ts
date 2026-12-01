@@ -2,6 +2,8 @@ export interface User {
   id: number;
   username: string;
   display_name: string | null;
+  avatar_url: string | null;
+  accent_color: string | null;
   role: 'admin' | 'user' | string;
   can_download: boolean;
   can_import: boolean;
@@ -14,11 +16,59 @@ export interface User {
   created_at: string;
 }
 
+export interface UserProfileBadge {
+  id: string;
+  title: string;
+  description: string;
+  icon: string;
+  tier: 'bronze' | 'silver' | 'gold' | 'platinum' | string;
+  unlocked: boolean;
+  progress_current: number;
+  progress_target: number;
+}
+
+export interface UserProfileStats {
+  downloads_count: number;
+  imports_count: number;
+  edits_count: number;
+  bios_uploads_count: number;
+  total_actions: number;
+  xp: number;
+  rank_title: string;
+  rank_level: number;
+  next_rank_xp: number;
+  badges: UserProfileBadge[];
+}
+
+export interface ProfileRaSummary {
+  library_ra_games: number;
+  library_ra_achievements: number;
+  library_ra_points: number;
+  ra_username: string | null;
+  ra_linked: boolean;
+  total_points: number;
+  total_softcore_points: number;
+  rank: number | null;
+  total_ranked: number | null;
+  awarded_achievements: number;
+  mastered_games: number;
+  rich_presence_msg: string | null;
+  motto: string | null;
+  avatar_url_ra: string | null;
+  last_synced_at: string | null;
+}
+
 export interface UserProfile {
   id: number;
   username: string;
   display_name: string | null;
   email: string | null;
+  avatar_url: string | null;
+  banner_url: string | null;
+  bio: string | null;
+  favorite_console: string | null;
+  accent_color: string | null;
+  ra_username: string | null;
   role: 'admin' | 'user' | string;
   can_download: boolean;
   can_import: boolean;
@@ -30,6 +80,19 @@ export interface UserProfile {
   created_at: string;
   last_login_at: string | null;
   recent_activity: AuditLogEntry[];
+  stats: UserProfileStats;
+  ra_summary: ProfileRaSummary;
+}
+
+export interface UpdateProfilePayload {
+  display_name: string | null;
+  email: string | null;
+  bio?: string | null;
+  favorite_console?: string | null;
+  accent_color?: string | null;
+  ra_username?: string | null;
+  avatar_preset?: string | null;
+  banner_preset?: string | null;
 }
 
 export interface PasskeyInfo {
@@ -705,4 +768,101 @@ export interface CompressionBatchState {
   eta_seconds: number | null;
   recent_items: CompressionItemLog[];
   errors: CompressionItemLog[];
+}
+
+// ============================================================================
+// BIOS, Firmwares & Encryption Keys
+// ============================================================================
+
+export type BiosKind = 'bios' | 'firmware' | 'keys' | string;
+export type BiosVerificationStatus = 'verified' | 'unverified' | 'warning' | string;
+export type BiosConsoleStatus = 'complete' | 'partial' | 'missing' | string;
+
+export interface BiosFileInfo {
+  id: number;
+  system_id: string;
+  slot_id: string;
+  kind: BiosKind;
+  filename: string;
+  file_size: number;
+  md5: string | null;
+  sha1: string | null;
+  crc32: string | null;
+  detected_name: string | null;
+  detected_version: string | null;
+  detected_region: string | null;
+  detected_languages: string | null;
+  extra_info: string | null;
+  verification_status: BiosVerificationStatus;
+  uploaded_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BiosSlotSummary {
+  slot_id: string;
+  label: string;
+  expected_filename: string;
+  kind: BiosKind;
+  region: string;
+  languages: string;
+  required: boolean;
+  expected_size: number | null;
+  file: BiosFileInfo | null;
+}
+
+export interface BiosConsoleSummary {
+  system_id: string;
+  name: string;
+  short_name: string;
+  manufacturer: string;
+  category: string;
+  accent_color: string;
+  deployment_path: string;
+  emulator_notes: string;
+  status: BiosConsoleStatus;
+  required_total: number;
+  required_present: number;
+  present_count: number;
+  total_slots: number;
+  total_size_bytes: number;
+  slots: BiosSlotSummary[];
+}
+
+export interface BiosOverviewResponse {
+  bios_dir: string;
+  total_consoles: number;
+  ready_consoles: number;
+  partial_consoles: number;
+  missing_consoles: number;
+  total_files: number;
+  verified_files: number;
+  missing_required_slots: number;
+  total_size_bytes: number;
+  switch_prod_keys_synced: boolean;
+  consoles: BiosConsoleSummary[];
+}
+
+export interface BiosUploadItemResult {
+  original_filename: string;
+  ok: boolean;
+  error: string | null;
+  system_id: string | null;
+  system_name: string | null;
+  slot_id: string | null;
+  slot_label: string | null;
+  file: BiosFileInfo | null;
+}
+
+export interface BiosUploadResponse {
+  results: BiosUploadItemResult[];
+  uploaded_count: number;
+  failed_count: number;
+}
+
+export interface BiosScanResult {
+  scanned_files: number;
+  indexed_files: number;
+  removed_missing: number;
+  unmatched_files: string[];
 }

@@ -22,7 +22,7 @@ use crate::AppState;
 
 const COOKIE_NAME: &str = "romvault_session";
 
-pub(crate) const USER_SELECT_COLS: &str = "id, username, display_name, role, can_download, can_import, can_edit_metadata, can_delete, totp_enabled, blocked_until, block_reason, last_login_at, created_at";
+pub(crate) const USER_SELECT_COLS: &str = "id, username, display_name, role, can_download, can_import, can_edit_metadata, can_delete, totp_enabled, blocked_until, block_reason, last_login_at, created_at, avatar_url, accent_color";
 
 pub(crate) fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
     let role: String = r.get(3)?;
@@ -31,6 +31,8 @@ pub(crate) fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
         id: r.get(0)?,
         username: r.get(1)?,
         display_name: r.get(2)?,
+        avatar_url: r.get(13)?,
+        accent_color: r.get(14)?,
         role,
         can_download: is_admin || r.get::<_, i64>(4).unwrap_or(1) != 0,
         can_import: is_admin || r.get::<_, i64>(5).unwrap_or(0) != 0,
@@ -385,6 +387,8 @@ pub async fn setup_admin(
         id,
         username: username.clone(),
         display_name: None,
+        avatar_url: None,
+        accent_color: None,
         role: "admin".to_string(),
         can_download: true,
         can_import: true,
@@ -457,7 +461,7 @@ pub async fn login(
         USER_SELECT_COLS
     );
     let row: Result<(User, String), _> = conn.query_row(&sql, params![req.username.trim()], |r| {
-        Ok((row_to_user(r)?, r.get::<_, String>(13)?))
+        Ok((row_to_user(r)?, r.get::<_, String>(15)?))
     });
 
     let (mut user, pw_hash) = match row {
@@ -707,6 +711,8 @@ pub async fn create_user(
             id,
             username,
             display_name: None,
+            avatar_url: None,
+            accent_color: None,
             role: role.to_string(),
             can_download,
             can_import,
