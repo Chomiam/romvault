@@ -10,7 +10,10 @@ use std::io::Read;
 use std::path::Path;
 use walkdir::WalkDir;
 
-use crate::content_kind::{classify_rom_content, find_matching_base_game, ContentKind};
+use crate::content_kind::{
+    apply_forced_kind, classify_rom_content_with_path, consolidate_all_pending_shells,
+    find_matching_base_game, ContentKind,
+};
 use crate::db::DbPool;
 use crate::models::{FsStatus, ScanResult};
 use crate::systems::{is_valid_rom_for_system, ESDE_SYSTEMS};
@@ -156,7 +159,7 @@ pub fn init_esde_directories(roms_dir: &str) -> Result<usize> {
     Ok(created)
 }
 
-pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
+pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> Result<ScanResult> {
     let root = Path::new(roms_dir);
     if !root.exists() {
         return Ok(ScanResult {
@@ -200,13 +203,13 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                 continue;
             }
             let file_size = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
-            let mut class = classify_rom_content(sys.id, &filename);
+            let mut class = classify_rom_content_with_path(sys.id, &filename, Some(&path));
             // Also respect explicit _updates / _dlc subdirectories
             if let Some(parent_name) = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
                 if parent_name.eq_ignore_ascii_case("_updates") && class.kind == ContentKind::Base {
-                    class.kind = ContentKind::Update;
+                    apply_forced_kind(&mut class, ContentKind::Update, &filename);
                 } else if parent_name.eq_ignore_ascii_case("_dlc") && class.kind == ContentKind::Base {
-                    class.kind = ContentKind::Dlc;
+                    apply_forced_kind(&mut class, ContentKind::Dlc, &filename);
                 }
             }
 
@@ -255,10 +258,13 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                         ],
                     )?;
                     updated_games += 1;
-                } else if reg_lang.region.is_some() || reg_lang.languages.is_some() {
+                } else if class.base_title_id.is_some()
+                    || reg_lang.region.is_some()
+                    || reg_lang.languages.is_some()
+                {
                     let _ = conn.execute(
-                        "UPDATE games SET region = COALESCE(region, ?1), languages = COALESCE(languages, ?2) WHERE id = ?3",
-                        params![reg_lang.region, reg_lang.languages, game_id],
+                        "UPDATE games SET title_id = COALESCE(title_id, ?1), region = COALESCE(region, ?2), languages = COALESCE(languages, ?3) WHERE id = ?4",
+                        params![class.base_title_id, reg_lang.region, reg_lang.languages, game_id],
                     );
                 }
             } else {
@@ -306,6 +312,12 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
                 class.base_title_id.as_deref(),
                 &class.clean_base_title,
             ) {
+                if let Some(ref btid) = class.base_title_id {
+                    let _ = conn.execute(
+                        "UPDATE games SET title_id = COALESCE(title_id, ?1) WHERE id = ?2",
+                        params![btid, pid],
+                    );
+                }
                 pid
             } else {
                 let now = Utc::now().to_rfc3339();
@@ -368,13 +380,15 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str) -> Result<ScanResult> {
         }
     }
 
+    // Consolidate any orphaned/duplicate pending:// shells into their real base games
+    let mut removed_games = consolidate_all_pending_shells(&conn, media_dir);
+
     let mut stmt = conn.prepare("SELECT id, file_path FROM games")?;
     let all_rows: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .filter_map(|x| x.ok())
         .collect();
 
-    let mut removed_games = 0usize;
     for (id, fp) in all_rows {
         if fp.starts_with("pending://") {
             let extras_left: i64 = conn

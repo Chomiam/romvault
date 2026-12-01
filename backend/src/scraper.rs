@@ -314,9 +314,10 @@ fn pick_media(medias: Option<&Vec<Value>>, media_type: &str, pref_regions: &[&st
 }
 
 fn normalize_match_title(s: &str) -> String {
-    s.to_lowercase()
+    crate::content_kind::fold_accents_and_symbols(s)
+        .to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -332,14 +333,32 @@ fn score_title_similarity(query: &str, candidate: &str) -> f64 {
     if q == c {
         return 1.0;
     }
-    if c.starts_with(&q) || q.starts_with(&c) {
-        return 0.85;
-    }
     let q_words: std::collections::HashSet<&str> = q.split_whitespace().collect();
     let c_words: std::collections::HashSet<&str> = c.split_whitespace().collect();
     let inter = q_words.intersection(&c_words).count() as f64;
     let union = q_words.union(&c_words).count().max(1) as f64;
-    inter / union
+    let jaccard = inter / union;
+    if c.starts_with(&q) || q.starts_with(&c) {
+        // Prefer closer-length titles over bundles like "Pokémon Sword + Pokémon Sword Expansion Pass"
+        return 0.70 + 0.20 * jaccard;
+    }
+    jaccard
+}
+
+#[cfg(test)]
+mod title_similarity_tests {
+    use super::*;
+
+    #[test]
+    fn pokemon_sword_exact_beats_expansion_bundle() {
+        let exact = score_title_similarity("Pokemon Sword", "Pokémon Sword");
+        let bundle = score_title_similarity(
+            "Pokemon Sword",
+            "Pokémon Sword + Pokémon Sword Expansion Pass",
+        );
+        assert_eq!(exact, 1.0);
+        assert!(exact > bundle, "exact ({}) should beat bundle ({})", exact, bundle);
+    }
 }
 
 fn map_ss_region_code(raw: &str) -> Option<&'static str> {

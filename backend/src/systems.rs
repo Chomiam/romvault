@@ -121,7 +121,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2017,
         category: "console",
         accent_color: "#ef4444",
-        extensions: &["nsp", "xci", "nca", "nro", "nsz", "xcz"],
+        extensions: &["nsp", "xci", "nca", "nro", "nsz", "xcz", "7z", "zip"],
         unique_extensions: &["nsp", "xci", "nsz", "xcz", "nro"],
         screenscraper_id: Some(225),
         ra_console_id: None,
@@ -768,7 +768,7 @@ pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
 }
 
 /// Extract only the first `max_bytes` of a specific file inside an archive into memory using `7z e -so`.
-fn peek_archive_entry_bytes(archive_path: &Path, inner_path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+pub(crate) fn peek_archive_entry_bytes(archive_path: &Path, inner_path: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let mut child = Command::new(sevenzip_bin())
         .arg("e")
         .arg("-so")

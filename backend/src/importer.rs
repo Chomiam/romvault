@@ -17,7 +17,10 @@ use uuid::Uuid;
 
 use crate::audit::log_event;
 use crate::auth::AuthUser;
-use crate::content_kind::{classify_rom_content, find_matching_base_game, ContentKind};
+use crate::content_kind::{
+    classify_rom_content, classify_rom_content_with_path, consolidate_pending_shells_for_game,
+    find_matching_base_game, strip_extra_markers, ContentKind,
+};
 use crate::db::DbPool;
 use crate::models::{DetectionCandidate, ImportJob};
 use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
@@ -552,7 +555,14 @@ pub async fn resolve_import_job(
             .into_response();
     }
 
-    let class = classify_rom_content(&req.system_id, &job.original_filename);
+    let sys_for_class = req.system_id.clone();
+    let fname_for_class = job.original_filename.clone();
+    let staged_for_class = PathBuf::from(&job.staged_path);
+    let class = tokio::task::spawn_blocking(move || {
+        classify_rom_content_with_path(&sys_for_class, &fname_for_class, Some(&staged_for_class))
+    })
+    .await
+    .unwrap_or_else(|_| classify_rom_content(&req.system_id, &job.original_filename));
     let effective_title = req
         .custom_title
         .clone()
@@ -899,8 +909,15 @@ async fn process_import_job(
         return;
     };
 
-    // Classify Base vs Update vs DLC with exact detected system
-    let class = classify_rom_content(&system_id, &job.original_filename);
+    // Classify Base vs Update vs DLC with exact detected system (and binary TitleID inspection for Switch)
+    let sys_for_class = system_id.clone();
+    let fname_for_class = job.original_filename.clone();
+    let staged_for_class = staged_path.clone();
+    let class = tokio::task::spawn_blocking(move || {
+        classify_rom_content_with_path(&sys_for_class, &fname_for_class, Some(&staged_for_class))
+    })
+    .await
+    .unwrap_or_else(|_| classify_rom_content(&system_id, &job.original_filename));
     if let Ok(conn) = state.db.get() {
         let _ = conn.execute(
             "UPDATE import_jobs SET content_kind = ?1, title_id = ?2, version = ?3, detected_title = COALESCE(?4, detected_title), updated_at = ?5 WHERE id = ?6",
@@ -1076,8 +1093,15 @@ async fn finalize_import_job(
         }
     };
 
-    // Classify Base Game vs Update vs DLC with exact detected system_id
-    let classification = classify_rom_content(&system_id, &job.original_filename);
+    // Classify Base Game vs Update vs DLC with exact detected system_id (including binary Switch TitleID)
+    let sys_for_class = system_id.clone();
+    let fname_for_class = job.original_filename.clone();
+    let staged_for_class = PathBuf::from(&job.staged_path);
+    let classification = tokio::task::spawn_blocking(move || {
+        classify_rom_content_with_path(&sys_for_class, &fname_for_class, Some(&staged_for_class))
+    })
+    .await
+    .unwrap_or_else(|_| classify_rom_content(&system_id, &job.original_filename));
     if let Ok(conn) = state.db.get() {
         let _ = conn.execute(
             "UPDATE import_jobs SET content_kind = ?1, title_id = ?2, version = ?3, updated_at = ?4 WHERE id = ?5",
@@ -1150,16 +1174,24 @@ async fn finalize_import_job(
     }
 
     let dest_str = dest_path.to_string_lossy().to_string();
-    let title = custom_title
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| {
-            if classification.kind == ContentKind::Base {
-                job.detected_title.clone()
-            } else {
-                Some(classification.clean_base_title.clone())
-            }
-        })
-        .unwrap_or_else(|| clean_title_from_filename(&job.original_filename));
+    let title = if classification.kind == ContentKind::Base {
+        custom_title
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| job.detected_title.clone())
+            .unwrap_or_else(|| clean_title_from_filename(&job.original_filename))
+    } else {
+        // For Updates/DLCs, always ensure extra markers ("Expansion Pass", "DLC", "Upd"...) are stripped
+        let candidate = custom_title
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| {
+                let s = strip_extra_markers(&t);
+                if s.is_empty() { t } else { s }
+            });
+        match candidate {
+            Some(c) if !c.trim().is_empty() => c,
+            _ => classification.clean_base_title.clone(),
+        }
+    };
 
     let now = Utc::now().to_rfc3339();
 
@@ -1320,7 +1352,7 @@ async fn finalize_import_job(
             None
         };
 
-        if let Some(id) = existing_by_path.or(existing_shell) {
+        let final_id = if let Some(id) = existing_by_path.or(existing_shell) {
             let _ = conn.execute(
                 "UPDATE games SET system_id = ?1, filename = ?2, file_path = ?3, file_size = ?4, crc32 = ?5, md5 = ?6, sha1 = ?7, title = ?8, title_id = COALESCE(?9, title_id), region = COALESCE(region, ?10), languages = COALESCE(languages, ?11), updated_at = ?12 WHERE id = ?13",
                 params![
@@ -1369,7 +1401,30 @@ async fn finalize_import_job(
                 return;
             }
             conn.last_insert_rowid()
-        }
+        };
+
+        // Merge any remaining matching pending:// shells (e.g. from multiple extras imported before the base ROM)
+        let effective_tid: Option<String> = conn
+            .query_row(
+                "SELECT title_id FROM games WHERE id = ?1",
+                params![final_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten()
+            .or_else(|| classification.base_title_id.clone());
+        let media_dir = state.config.media_dir();
+        consolidate_pending_shells_for_game(
+            &conn,
+            &system_id,
+            final_id,
+            effective_tid.as_deref(),
+            &title,
+            &job.original_filename,
+            Some(&media_dir),
+        );
+
+        final_id
     };
 
     if let Ok(conn) = state.db.get() {

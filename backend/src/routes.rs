@@ -1551,7 +1551,8 @@ pub async fn scan_library_handler(
         .map(|s| s.roms_dir)
         .unwrap_or_else(|_| "/roms".to_string());
     let pool = state.db.clone();
-    match tokio::task::spawn_blocking(move || scan_library(&pool, &roms_dir)).await {
+    let media_dir = state.config.media_dir();
+    match tokio::task::spawn_blocking(move || scan_library(&pool, &roms_dir, Some(&media_dir))).await {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,

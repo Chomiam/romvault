@@ -59,6 +59,14 @@ async fn main() -> anyhow::Result<()> {
     let static_dir = cfg.static_dir.clone();
     let port = cfg.port;
 
+    // Auto-consolidate any previously split pending:// Update/DLC shells on startup
+    if let Ok(conn) = pool.get() {
+        let merged = content_kind::consolidate_all_pending_shells(&conn, Some(&media_dir));
+        if merged > 0 {
+            info!("Consolidated {} orphaned pending:// shell(s) on startup", merged);
+        }
+    }
+
     let state = Arc::new(AppState {
         config: cfg,
         db: pool,
