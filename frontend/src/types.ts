@@ -215,10 +215,13 @@ export interface ImportJob {
   staged_path: string;
   file_size: number;
   status:
+    | 'uploading'
     | 'queued'
     | 'hashing'
     | 'detecting'
+    | 'prescraping'
     | 'needs_manual'
+    | 'ready'
     | 'moving'
     | 'scraping'
     | 'checking_ra'
