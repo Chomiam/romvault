@@ -248,6 +248,22 @@ export interface ImportJob {
   updated_at: string;
 }
 
+export interface StagingStatus {
+  files_count: number;
+  total_bytes: number;
+  stale_uploads_count: number;
+  orphan_dirs_count: number;
+  orphan_bytes: number;
+  failed_with_staging_count: number;
+}
+
+export interface StagingCleanupReport {
+  freed_bytes: number;
+  cleaned_jobs: number;
+  removed_orphan_dirs: number;
+  status: StagingStatus;
+}
+
 export interface AppSettings {
   roms_dir: string;
   ss_dev_id: string;
@@ -395,4 +411,298 @@ export interface DashboardStats {
   total_size_bytes: number;
   recent_games: Game[];
   top_consoles: ConsoleSummary[];
+}
+
+export interface DockerUpdateStatus {
+  status: 'idle' | 'checking' | 'pulling' | 'restarting' | 'completed' | 'error' | string;
+  update_available: boolean;
+  docker_available: boolean;
+  docker_error: string | null;
+  registry_image_published: boolean;
+  image: string;
+  current_version: string;
+  current_git_sha: string;
+  current_digest: string | null;
+  current_created: string | null;
+  remote_digest: string | null;
+  remote_created: string | null;
+  latest_commit_sha: string | null;
+  latest_commit_message: string | null;
+  latest_commit_date: string | null;
+  last_checked_at: string | null;
+  check_interval_secs: number;
+  pull_progress_pct: number;
+  pull_layers_done: number;
+  pull_layers_total: number;
+  pull_bytes_done: number;
+  pull_bytes_total: number;
+  stage_detail: string;
+  pull_logs: string[];
+  error: string | null;
+  started_at: string | null;
+}
+
+// ============================================================================
+// Storage & Smart Compression
+// ============================================================================
+
+export type CompressionStrategy =
+  | 'chd_cd'
+  | 'chd_dvd'
+  | 'rvz'
+  | 'zip_ultra'
+  | 'seven_zip_max'
+  | 'switch_nsz_or7z'
+  | 'skip'
+  | string;
+
+export interface ToolStatus {
+  available: boolean;
+  binary_path: string | null;
+  version: string | null;
+}
+
+export interface ChdmanToolStatus {
+  available: boolean;
+  binary_path: string | null;
+  version: string | null;
+  supports_createdvd: boolean;
+}
+
+export interface NszToolStatus {
+  available: boolean;
+  binary_path: string | null;
+  version: string | null;
+  prod_keys_present: boolean;
+  ready: boolean;
+}
+
+export interface CompressionToolsStatus {
+  sevenzip: ToolStatus;
+  chdman: ChdmanToolStatus;
+  dolphin_tool: ToolStatus;
+  nsz: NszToolStatus;
+}
+
+export interface VolumeInfo {
+  path: string;
+  exists: boolean;
+  total_bytes: number;
+  used_bytes: number;
+  available_bytes: number;
+  used_percent: number;
+  device_id: number;
+  alert_level: 'ok' | 'warning' | 'critical' | string;
+}
+
+export interface DataBreakdown {
+  db_bytes: number;
+  media_bytes: number;
+  media_files_count: number;
+  staging_bytes: number;
+  staging_files_count: number;
+  temp_compress_bytes: number;
+}
+
+export interface StorageTotals {
+  games_count: number;
+  extras_count: number;
+  base_bytes: number;
+  updates_bytes: number;
+  dlcs_bytes: number;
+  total_roms_bytes: number;
+  unindexed_roms_bytes: number;
+  optimizable_count: number;
+  optimizable_bytes: number;
+  estimated_savings_bytes: number;
+  already_saved_bytes: number;
+}
+
+export interface StorageConsoleBreakdown {
+  system_id: string;
+  name: string;
+  short_name: string;
+  accent_color: string;
+  category: string;
+  games_count: number;
+  extras_count: number;
+  base_bytes: number;
+  updates_bytes: number;
+  dlcs_bytes: number;
+  total_bytes: number;
+  strategy: CompressionStrategy;
+  target_format: string;
+  playable_directly: boolean;
+  tool_available: boolean;
+  tool_name: string;
+  optimizable_count: number;
+  optimizable_bytes: number;
+  estimated_savings_bytes: number;
+  already_saved_bytes: number;
+}
+
+export interface StorageLargestFile {
+  item_key: string;
+  kind: 'game' | 'extra' | string;
+  extra_kind: 'update' | 'dlc' | string | null;
+  id: number;
+  game_id: number;
+  system_id: string;
+  system_name: string;
+  accent_color: string;
+  title: string;
+  filename: string;
+  file_size: number;
+  current_format: string;
+  target_format: string;
+  compression_status:
+    | 'optimizable'
+    | 'optimal'
+    | 'skipped_no_gain'
+    | 'skipped'
+    | 'tool_missing'
+    | string;
+  reason: string | null;
+  estimated_savings_bytes: number;
+  playable_directly: boolean;
+  tool_available: boolean;
+}
+
+export interface StorageOverviewResponse {
+  roms_volume: VolumeInfo;
+  data_volume: VolumeInfo;
+  same_filesystem: boolean;
+  data_breakdown: DataBreakdown;
+  totals: StorageTotals;
+  consoles: StorageConsoleBreakdown[];
+  largest_files: StorageLargestFile[];
+  tools: CompressionToolsStatus;
+}
+
+export interface CompressionCandidate {
+  item_key: string;
+  target_kind: 'game' | 'extra' | string;
+  id: number;
+  game_id: number;
+  extra_kind: 'update' | 'dlc' | string | null;
+  system_id: string;
+  system_name: string;
+  accent_color: string;
+  title: string;
+  filename: string;
+  file_path: string;
+  source_size: number;
+  companion_files: string[];
+  current_format: string;
+  target_format: string;
+  strategy: CompressionStrategy;
+  profile_id: string;
+  status:
+    | 'optimizable'
+    | 'optimal'
+    | 'skipped_no_gain'
+    | 'skipped'
+    | 'tool_missing'
+    | string;
+  reason: string | null;
+  reason_label: string;
+  estimated_savings_bytes: number;
+  estimated_savings_pct: number;
+  temp_space_required_bytes: number;
+  playable_directly: boolean;
+  tool_available: boolean;
+  tool_name: string;
+  already_saved_bytes: number;
+}
+
+export interface CandidatesResponse {
+  candidates: CompressionCandidate[];
+  total_count: number;
+  optimizable_count: number;
+  total_source_bytes: number;
+  estimated_savings_bytes: number;
+  tools: CompressionToolsStatus;
+}
+
+export interface AnalyzeRequest {
+  system_id?: string | null;
+  force_recheck?: boolean;
+  include_deflate_recompress?: boolean;
+  include_arcade_recompress?: boolean;
+  include_vita_vpk?: boolean;
+}
+
+export interface AnalyzeResponse {
+  analyzed_count: number;
+  optimizable_count: number;
+  optimal_count: number;
+  skipped_count: number;
+  tool_missing_count: number;
+  estimated_savings_bytes: number;
+  tools: CompressionToolsStatus;
+}
+
+export interface StartCompressionRequest {
+  system_id?: string | null;
+  item_keys?: string[];
+  game_ids?: number[];
+  extra_ids?: number[];
+  include_deflate_recompress?: boolean;
+  include_arcade_recompress?: boolean;
+  include_vita_vpk?: boolean;
+  rvz_max_compression?: boolean;
+  min_savings_pct?: number;
+  min_savings_bytes?: number;
+  allow_format_conversion_even_if_small_gain?: boolean;
+}
+
+export interface CompressionCurrentItem {
+  item_key: string;
+  target_kind: 'game' | 'extra' | string;
+  id: number;
+  game_id: number;
+  title: string;
+  system_id: string;
+  filename: string;
+  source_size: number;
+  target_format: string;
+  stage: 'checking' | 'extracting' | 'compressing' | 'verifying' | 'committing' | string;
+  progress_pct: number;
+}
+
+export interface CompressionItemLog {
+  item_key: string;
+  target_kind: 'game' | 'extra' | string;
+  id: number;
+  game_id: number;
+  title: string;
+  system_id: string;
+  old_filename: string;
+  new_filename: string | null;
+  status: 'ok' | 'skipped_no_gain' | 'error' | string;
+  source_size: number;
+  new_size: number | null;
+  saved_bytes: number;
+  message: string;
+  timestamp: string;
+}
+
+export interface CompressionBatchState {
+  run_id: string | null;
+  status: 'idle' | 'running' | 'paused' | 'completed' | 'cancelled' | string;
+  system_filter: string | null;
+  total: number;
+  processed: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  total_source_bytes: number;
+  processed_source_bytes: number;
+  total_saved_bytes: number;
+  current_item: CompressionCurrentItem | null;
+  started_at: string | null;
+  finished_at: string | null;
+  eta_seconds: number | null;
+  recent_items: CompressionItemLog[];
+  errors: CompressionItemLog[];
 }

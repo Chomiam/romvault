@@ -1,14 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDownToLine,
   CheckCircle2,
   Database,
   FolderPlus,
   FolderSync,
+  GitBranch,
   HardDrive,
   KeyRound,
   Loader2,
   Lock,
+  Package,
   PlugZap,
+  RefreshCw,
   Save,
   Shield,
   Sparkles,
@@ -19,8 +23,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
+import { emitUpdateSync, UPDATE_SYNC_EVENT, type UpdateSyncDetail } from './UpdateFloatingWidget';
 import type {
   AppSettings,
+  DockerUpdateStatus,
   FsStatus,
   IgdbTestResult,
   ScanResult,
@@ -47,6 +53,8 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
 
   const [fsStatus, setFsStatus] = useState<FsStatus | null>(null);
   const [users, setUsers] = useState<User[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<DockerUpdateStatus | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [saving, setSaving] = useState(false);
   const [initializing, setInitializing] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -68,14 +76,16 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
 
   const loadAll = async () => {
     try {
-      const [s, fs, u] = await Promise.all([
+      const [s, fs, u, upd] = await Promise.all([
         api.getSettings(),
         api.getFsStatus(),
         api.listUsers(),
+        api.getUpdateStatus().catch(() => null),
       ]);
       setSettings(s);
       setFsStatus(fs);
       setUsers(u);
+      if (upd) setUpdateStatus(upd);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Erreur de chargement');
     }
@@ -84,6 +94,38 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const custom = ev as CustomEvent<UpdateSyncDetail>;
+      if (custom.detail?.status) {
+        setUpdateStatus(custom.detail.status);
+      }
+    };
+    window.addEventListener(UPDATE_SYNC_EVENT, handler);
+    return () => window.removeEventListener(UPDATE_SYNC_EVENT, handler);
+  }, []);
+
+  const handleCheckDockerUpdate = async () => {
+    setCheckingUpdate(true);
+    setError(null);
+    try {
+      const res = await api.checkForUpdate();
+      setUpdateStatus(res);
+      emitUpdateSync({ status: res });
+      if (res.update_available) {
+        showToast('Une nouvelle image Docker RomVault est disponible sur Forgejo !');
+      } else if (!res.registry_image_published) {
+        showToast('Aucune image Docker publiée pour le moment sur le registre Forgejo.');
+      } else {
+        showToast('RomVault est déjà à jour.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur lors de la vérification Forgejo');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -761,6 +803,126 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
           </section>
         </div>
       </form>
+
+      {/* Docker Auto-Update Card (Forgejo) */}
+      <section className="glass-card rounded-3xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+              <Package className="w-5 h-5 text-emerald-400" />
+            </div>
+            <div>
+              <h2 className="text-lg font-bold text-white">Mises à jour Docker (Forgejo)</h2>
+              <p className="text-xs text-slate-400">
+                Vérification automatique de l&apos;image{' '}
+                <code className="font-mono text-slate-300">
+                  {updateStatus?.image || 'forgejo.chomiam.ovh/chomiam/romvault:latest'}
+                </code>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCheckDockerUpdate}
+              disabled={checkingUpdate}
+              className="px-3.5 py-2 rounded-xl bg-white/8 hover:bg-white/14 border border-white/12 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              {checkingUpdate ? 'Vérification…' : 'Vérifier maintenant'}
+            </button>
+
+            {updateStatus?.update_available && (
+              <button
+                type="button"
+                onClick={() => emitUpdateSync({ status: updateStatus, openModal: true })}
+                className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-emerald-500/20 transition cursor-pointer"
+              >
+                <ArrowDownToLine className="w-3.5 h-3.5" />
+                Appliquer la mise à jour
+              </button>
+            )}
+          </div>
+        </div>
+
+        {updateStatus && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-2xl bg-slate-950/60 border border-white/8 text-xs">
+              <div>
+                <div className="text-slate-500">Version actuelle</div>
+                <div className="font-semibold text-white mt-0.5 font-mono">
+                  v{updateStatus.current_version} ({updateStatus.current_git_sha})
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Digest local</div>
+                <div
+                  className="font-semibold text-slate-200 mt-0.5 font-mono truncate"
+                  title={updateStatus.current_digest || undefined}
+                >
+                  {updateStatus.current_digest
+                    ? `sha256:${updateStatus.current_digest.replace(/^sha256:/, '').slice(0, 12)}`
+                    : 'Build local'}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Socket Docker</div>
+                <div
+                  className={`font-semibold mt-0.5 ${
+                    updateStatus.docker_available ? 'text-emerald-400' : 'text-amber-400'
+                  }`}
+                >
+                  {updateStatus.docker_available ? 'Connecté' : 'Indisponible'}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Statut Forgejo</div>
+                <div
+                  className={`font-semibold mt-0.5 ${
+                    updateStatus.update_available
+                      ? 'text-emerald-400'
+                      : updateStatus.registry_image_published
+                      ? 'text-cyan-300'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {updateStatus.update_available
+                    ? 'Mise à jour dispo'
+                    : updateStatus.registry_image_published
+                    ? 'À jour'
+                    : 'Non publiée'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 px-1">
+              <span>
+                Dernière vérification :{' '}
+                <strong className="text-slate-300">
+                  {updateStatus.last_checked_at
+                    ? new Date(updateStatus.last_checked_at).toLocaleString('fr-FR')
+                    : 'En attente'}
+                </strong>{' '}
+                (auto toutes les {Math.round(updateStatus.check_interval_secs / 60)} min)
+              </span>
+              {updateStatus.latest_commit_sha && updateStatus.latest_commit_message && (
+                <span className="flex items-center gap-1.5 text-slate-300 truncate max-w-md">
+                  <GitBranch className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <code className="text-cyan-300">{updateStatus.latest_commit_sha}</code>
+                  <span className="truncate">{updateStatus.latest_commit_message}</span>
+                </span>
+              )}
+            </div>
+
+            {updateStatus.docker_error && !updateStatus.docker_available && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-200 text-xs">
+                {updateStatus.docker_error}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* Account Management */}
       <section className="glass-card rounded-3xl p-6 space-y-5">

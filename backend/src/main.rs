@@ -1,5 +1,6 @@
 mod audit;
 mod auth;
+mod compressor;
 mod config;
 mod content_kind;
 mod crypto;
@@ -13,7 +14,9 @@ mod scanner;
 mod scrape_manager;
 mod scraper;
 mod security;
+mod storage;
 mod systems;
+mod updater;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -47,7 +50,17 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // Dedicated self-update helper mode (executed inside a short-lived Docker helper container)
+    if std::env::args().any(|a| a == "--self-update-helper") {
+        if let Err(e) = updater::run_self_update_helper().await {
+            tracing::error!("Self-update helper failed: {}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let cfg = AppConfig::from_env();
+    updater::init_updater_on_startup(&cfg.data_dir).await;
     let default_roms = cfg.default_roms_dir.to_string_lossy().to_string();
     let pool = db::init_pool(&cfg.db_path(), &default_roms)?;
 
@@ -67,6 +80,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Recover any interrupted atomic compression backups and purge stale .romvault_tmp folders
+    {
+        let roms_dir = db::get_settings(&pool, &cfg.jwt_secret)
+            .map(|s| std::path::PathBuf::from(s.roms_dir))
+            .unwrap_or_else(|_| cfg.default_roms_dir.clone());
+        compressor::cleanup_temp_compression_on_startup(&roms_dir);
+    }
+
     let state = Arc::new(AppState {
         config: cfg,
         db: pool,
@@ -75,6 +96,68 @@ async fn main() -> anyhow::Result<()> {
 
     // Resume any import jobs that were in flight during a previous shutdown/deploy
     importer::recover_interrupted_jobs(state.clone());
+
+    // Non-blocking startup backfill of canonical content fingerprints (games & updates/DLCs) for instant duplicate detection
+    {
+        let pool_bg = state.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let count = scanner::backfill_missing_fingerprints(&pool_bg);
+            if count > 0 {
+                info!(
+                    "Indexed canonical content fingerprints for {} existing library file(s)",
+                    count
+                );
+            }
+        });
+    }
+
+    // Periodic background staging janitor (every 10 minutes, purges uploads idle > 15 min & stale orphans)
+    {
+        let janitor_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+            interval.tick().await; // skip immediate first tick (startup sweep already ran)
+            loop {
+                interval.tick().await;
+                let st = janitor_state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let report = importer::cleanup_stale_staging_auto(
+                        &st,
+                        importer::DEFAULT_MAX_UPLOAD_IDLE_SECS,
+                    );
+                    if report.freed_bytes > 0
+                        || report.cleaned_jobs > 0
+                        || report.removed_orphan_dirs > 0
+                    {
+                        info!(
+                            "Staging janitor cleaned {} stale job(s), {} orphan dir(s), freed {} bytes",
+                            report.cleaned_jobs, report.removed_orphan_dirs, report.freed_bytes
+                        );
+                    }
+                })
+                .await;
+            }
+        });
+    }
+
+    // Periodic Forgejo Docker image update checker (first check after 10s, then every UPDATE_CHECK_INTERVAL_SECS)
+    {
+        let updater_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let interval_secs = updater::check_interval_secs();
+            loop {
+                let res = updater::check_for_updates(updater_state.clone()).await;
+                if res.update_available {
+                    info!(
+                        "Docker update available for {} (remote digest: {:?})",
+                        res.image, res.remote_digest
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+            }
+        });
+    }
 
     let api = Router::new()
         // Auth, Users & Admin Dashboard
@@ -158,6 +241,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/import/commit", post(importer::commit_ready_jobs))
         .route("/import/jobs/{id}/resolve", post(importer::resolve_import_job))
         .route("/import/jobs/{id}", delete(importer::delete_import_job))
+        .route("/import/staging/status", get(importer::get_staging_status))
+        .route("/import/staging/cleanup", post(importer::cleanup_staging_handler))
         // Config & ES-DE Scanner
         .route(
             "/settings",
@@ -176,7 +261,22 @@ async fn main() -> anyhow::Result<()> {
         .route("/scraper/pause", post(scrape_manager::toggle_pause_scrape))
         .route("/scraper/cancel", post(scrape_manager::cancel_batch_scrape))
         .route("/scraper/retry-errors", post(scrape_manager::retry_errors_scrape))
-        .route("/scraper/dismiss", post(scrape_manager::dismiss_batch_scrape));
+        .route("/scraper/dismiss", post(scrape_manager::dismiss_batch_scrape))
+        // Storage Overview & Intelligent Compression Engine
+        .route("/storage/overview", get(storage::get_storage_overview))
+        .route("/storage/tools", get(storage::get_storage_tools))
+        .route("/storage/candidates", get(compressor::get_candidates))
+        .route("/storage/analyze", post(compressor::analyze_storage))
+        .route("/compression/status", get(compressor::get_compression_status))
+        .route("/compression/start", post(compressor::start_compression_batch))
+        .route("/compression/pause", post(compressor::toggle_pause_compression))
+        .route("/compression/cancel", post(compressor::cancel_compression_batch))
+        .route("/compression/retry-errors", post(compressor::retry_compression_errors))
+        .route("/compression/dismiss", post(compressor::dismiss_compression_batch))
+        // System Docker Updater (Admin only)
+        .route("/system/update/status", get(updater::get_update_status))
+        .route("/system/update/check", post(updater::check_update_handler))
+        .route("/system/update/apply", post(updater::apply_update_handler));
 
     let index_html = static_dir.join("index.html");
     let spa_service = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_html));

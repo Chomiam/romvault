@@ -1,14 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpCircle,
   CheckCircle2,
+  Copy,
   Eye,
   Gamepad2,
+  HardDrive,
   Hash,
   History,
   Loader2,
   Package,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -120,6 +124,80 @@ function getStatusMeta(status: string): {
         isActive: false,
       };
   }
+}
+
+type FailureCategory = 'duplicate' | 'corrupted' | 'interrupted' | 'disk_space' | 'other';
+
+function classifyJobFailure(errorText: string | null | undefined): {
+  category: FailureCategory;
+  label: string;
+  badgeClass: string;
+} {
+  const lower = (errorText || '').toLowerCase();
+  if (lower.includes('doublon')) {
+    return {
+      category: 'duplicate',
+      label: 'Doublon',
+      badgeClass: 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200',
+    };
+  }
+  if (
+    lower.includes('espace disque') ||
+    lower.includes('enospc') ||
+    lower.includes('no space') ||
+    lower.includes('stockage')
+  ) {
+    return {
+      category: 'disk_space',
+      label: 'Espace disque',
+      badgeClass: 'bg-orange-500/20 border-orange-400/45 text-orange-200',
+    };
+  }
+  if (
+    lower.includes('corrompu') ||
+    lower.includes('tronqu') ||
+    lower.includes('pfs0') ||
+    lower.includes('mot de passe') ||
+    lower.includes('en-tête') ||
+    lower.includes('archive') ||
+    lower.includes('invalide') ||
+    lower.includes('fichier vide') ||
+    lower.includes('0 octet')
+  ) {
+    return {
+      category: 'corrupted',
+      label: 'Fichier corrompu',
+      badgeClass: 'bg-rose-500/20 border-rose-400/45 text-rose-200',
+    };
+  }
+  if (
+    lower.includes('interrompu') ||
+    lower.includes('incomplet') ||
+    lower.includes('délai') ||
+    lower.includes('redémarrage') ||
+    lower.includes('annul')
+  ) {
+    return {
+      category: 'interrupted',
+      label: 'Interrompu',
+      badgeClass: 'bg-amber-500/20 border-amber-400/45 text-amber-200',
+    };
+  }
+  return {
+    category: 'other',
+    label: 'Erreur',
+    badgeClass: 'bg-rose-500/15 border-rose-400/35 text-rose-300',
+  };
+}
+
+function isStagingPurged(job: ImportJob): boolean {
+  const combined = `${job.error || ''} ${job.stage_detail || ''}`.toLowerCase();
+  return (
+    combined.includes('supprimé') ||
+    combined.includes('purgé') ||
+    combined.includes('libéré') ||
+    combined.includes('absent')
+  );
 }
 
 export const ImportHistoryTable: React.FC<Props> = ({
@@ -540,14 +618,47 @@ export const ImportHistoryTable: React.FC<Props> = ({
                     </td>
 
                     {/* 7. Détail / Résultat */}
-                    <td className="py-3.5 px-3 align-middle max-w-[260px]">
-                      {isFailed && job.error ? (
-                        <div
-                          className="text-xs text-rose-300 line-clamp-2 leading-relaxed"
-                          title={job.error}
-                        >
-                          {job.error}
-                        </div>
+                    <td className="py-3.5 px-3 align-middle max-w-[280px]">
+                      {isFailed ? (
+                        (() => {
+                          const failMeta = classifyJobFailure(job.error);
+                          const purged = isStagingPurged(job);
+                          return (
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wide ${failMeta.badgeClass}`}
+                                >
+                                  {failMeta.category === 'duplicate' ? (
+                                    <Copy className="w-2.5 h-2.5 shrink-0" />
+                                  ) : failMeta.category === 'disk_space' ? (
+                                    <HardDrive className="w-2.5 h-2.5 shrink-0" />
+                                  ) : failMeta.category === 'interrupted' ? (
+                                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                  ) : (
+                                    <XCircle className="w-2.5 h-2.5 shrink-0" />
+                                  )}
+                                  {failMeta.label}
+                                </span>
+                                {purged && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-400/30 text-emerald-300 text-[10px] font-medium"
+                                    title="Le fichier temporaire a été supprimé de la zone tampon (/data/staging)"
+                                  >
+                                    <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                                    Zone tampon purgée
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className="text-xs text-rose-300 line-clamp-2 leading-relaxed"
+                                title={job.error || job.stage_detail || ''}
+                              >
+                                {job.error || job.stage_detail || 'Échec de l’importation'}
+                              </div>
+                            </div>
+                          );
+                        })()
                       ) : (
                         <div
                           className="text-xs text-slate-400 line-clamp-2 leading-relaxed"
@@ -569,17 +680,26 @@ export const ImportHistoryTable: React.FC<Props> = ({
                     {/* 9. Actions */}
                     <td className="py-3.5 pl-3 pr-5 align-middle text-right">
                       <div className="inline-flex items-center justify-end gap-1.5">
-                        {isCompleted && job.game_id && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenGame(job.game_id!)}
-                            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer"
-                            title="Ouvrir la fiche du jeu"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            Voir
-                          </button>
-                        )}
+                        {(isCompleted || (isFailed && classifyJobFailure(job.error).category === 'duplicate')) &&
+                          job.game_id && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenGame(job.game_id!)}
+                              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
+                                isCompleted
+                                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/35 text-emerald-300'
+                                  : 'bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-400/35 text-indigo-200'
+                              }`}
+                              title={
+                                isCompleted
+                                  ? 'Ouvrir la fiche du jeu'
+                                  : 'Ouvrir le jeu existant déjà présent dans la bibliothèque'
+                              }
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {isCompleted ? 'Voir' : 'Existant'}
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={() => onDeleteJob(job.id)}

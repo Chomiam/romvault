@@ -114,12 +114,12 @@ pub async fn check_game_retroachievements(
         ));
     }
 
-    let (system_id, title, md5): (String, String, Option<String>) = {
+    let (system_id, title, md5, inner_md5): (String, String, Option<String>, Option<String>) = {
         let conn = pool.get()?;
         conn.query_row(
-            "SELECT system_id, title, md5 FROM games WHERE id = ?1",
+            "SELECT system_id, title, md5, inner_md5 FROM games WHERE id = ?1",
             params![game_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?
     };
 
@@ -138,10 +138,13 @@ pub async fn check_game_retroachievements(
 
     let list = get_console_game_list(http, pool, settings.ra_api_key.trim(), ra_console_id).await?;
 
-    // 1. Exact MD5 match
+    // 1. Exact MD5 match (prefer inner_md5 preserved across compression, then fallback to outer md5)
     let mut matched: Option<&RaGameListEntry> = None;
-    if let Some(ref game_md5) = md5 {
-        let lower_md5 = game_md5.to_lowercase();
+    for candidate_md5 in [inner_md5.as_deref(), md5.as_deref()].into_iter().flatten() {
+        let lower_md5 = candidate_md5.trim().to_lowercase();
+        if lower_md5.is_empty() {
+            continue;
+        }
         matched = list.iter().find(|entry| {
             entry
                 .hashes
@@ -149,6 +152,9 @@ pub async fn check_game_retroachievements(
                 .map(|hs| hs.iter().any(|h| h.eq_ignore_ascii_case(&lower_md5)))
                 .unwrap_or(false)
         });
+        if matched.is_some() {
+            break;
+        }
     }
 
     // 2. Normalized title match fallback

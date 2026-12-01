@@ -3,10 +3,11 @@ use chrono::Utc;
 use crc32fast::Hasher as Crc32Hasher;
 use md5::{Digest as Md5Digest, Md5};
 use rusqlite::params;
-use sha1::{Digest as Sha1Digest, Sha1};
+use sha1::Sha1;
+use sha2::Sha256;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -16,14 +17,319 @@ use crate::content_kind::{
 };
 use crate::db::DbPool;
 use crate::models::{FsStatus, ScanResult};
-use crate::systems::{is_valid_rom_for_system, ESDE_SYSTEMS};
+use crate::systems::{inspect_archive_checked, is_valid_rom_for_system, ESDE_SYSTEMS};
+
+pub const FULL_HASH_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct FileHashes {
     pub crc32: String,
     pub md5: String,
     pub sha1: String,
+    #[allow(dead_code)]
     pub size: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentFingerprint {
+    /// Canonical format:
+    /// - Single ROM (uncompressed <= 512 MiB OR single-ROM .zip/.7z/.rar): `rom:<size>:<CRC32>`
+    /// - Multi-file archive (.zip/.7z/.rar): `set:<count>:<total_uncompressed_size>:<sha256>`
+    /// - Large uncompressed file (> 512 MiB): `large:<size>:<head_16mb_crc32>:<tail_4mb_crc32>`
+    pub fingerprint: String,
+    pub inner_size: i64,
+    pub inner_crc32: Option<String>,
+    pub from_archive: bool,
+}
+
+pub fn is_archive_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "zip" | "7z" | "rar"))
+        .unwrap_or(false)
+}
+
+fn is_os_junk_entry(entry_path: &str) -> bool {
+    let normalized = entry_path.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let fname = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.contains("__macosx/")
+        || lower.starts_with("__macosx/")
+        || fname == ".ds_store"
+        || fname == "thumbs.db"
+        || fname == "desktop.ini"
+        || fname.starts_with("._")
+}
+
+fn is_sidecar_info_entry(entry_path: &str, size: u64) -> bool {
+    if size > 65_536 {
+        return false;
+    }
+    let ext = Path::new(entry_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "txt" | "nfo" | "diz" | "url" | "md" | "sfv" | "md5" | "sha1" | "jpg" | "jpeg" | "png"
+    )
+}
+
+/// Stream-computes full IEEE CRC32 of an entire file on disk (used for exact >512 MiB cross-format checks).
+pub fn compute_full_file_crc32(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut crc = Crc32Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        crc.update(&buf[..n]);
+    }
+    Ok(format!("{:08X}", crc.finalize()))
+}
+
+fn compute_head_tail_crc32(path: &Path, file_size: u64, head_crc_hint: Option<&str>) -> Result<(String, String)> {
+    let mut file = File::open(path)?;
+    let head_crc = if let Some(h) = head_crc_hint {
+        h.to_uppercase()
+    } else {
+        let mut crc = Crc32Hasher::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut read_total = 0u64;
+        while read_total < 16 * 1024 * 1024 {
+            let to_read = ((16 * 1024 * 1024 - read_total) as usize).min(buf.len());
+            let n = file.read(&mut buf[..to_read])?;
+            if n == 0 {
+                break;
+            }
+            crc.update(&buf[..n]);
+            read_total += n as u64;
+        }
+        format!("{:08X}", crc.finalize())
+    };
+
+    let tail_len = (4 * 1024 * 1024u64).min(file_size);
+    file.seek(SeekFrom::Start(file_size - tail_len))?;
+    let mut tail_crc = Crc32Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        tail_crc.update(&buf[..n]);
+    }
+    Ok((head_crc, format!("{:08X}", tail_crc.finalize())))
+}
+
+/// Computes a format-agnostic canonical content fingerprint so identical ROMs/Updates/DLCs
+/// match across renames, `.zip` <-> `.7z` <-> `.rar`, and compressed <-> uncompressed formats.
+pub fn compute_content_fingerprint(
+    path: &Path,
+    existing_hashes: Option<&FileHashes>,
+) -> Option<ContentFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    let file_size = meta.len();
+    if file_size == 0 {
+        return None;
+    }
+
+    if is_archive_path(path) {
+        if let Ok(entries) = inspect_archive_checked(path) {
+            let non_junk: Vec<_> = entries
+                .into_iter()
+                .filter(|e| !is_os_junk_entry(&e.path))
+                .collect();
+
+            if !non_junk.is_empty() {
+                // If an archive has 1 ROM + tiny readme/nfo/url sidecars, ignore sidecars so it matches a clean archive or raw ROM
+                let effective: Vec<_> = if non_junk.len() > 1 {
+                    let without_sidecars: Vec<_> = non_junk
+                        .iter()
+                        .filter(|e| !is_sidecar_info_entry(&e.path, e.size))
+                        .cloned()
+                        .collect();
+                    if without_sidecars.len() == 1 {
+                        without_sidecars
+                    } else {
+                        non_junk
+                    }
+                } else {
+                    non_junk
+                };
+
+                if effective.len() == 1 {
+                    let e = &effective[0];
+                    if let Some(ref crc) = e.crc32 {
+                        let crc_up = crc.to_uppercase();
+                        return Some(ContentFingerprint {
+                            fingerprint: format!("rom:{}:{}", e.size, crc_up),
+                            inner_size: e.size as i64,
+                            inner_crc32: Some(crc_up),
+                            from_archive: true,
+                        });
+                    }
+                } else if effective.len() > 1 {
+                    let mut items: Vec<(u64, String)> = effective
+                        .iter()
+                        .map(|e| {
+                            (
+                                e.size,
+                                e.crc32
+                                    .as_deref()
+                                    .unwrap_or("00000000")
+                                    .to_uppercase(),
+                            )
+                        })
+                        .collect();
+                    items.sort();
+                    let total_size: u64 = items.iter().map(|(s, _)| *s).sum();
+                    let mut hasher = Sha256::new();
+                    for (idx, (sz, crc)) in items.iter().enumerate() {
+                        if idx > 0 {
+                            hasher.update(b"|");
+                        }
+                        hasher.update(format!("{}:{}", sz, crc).as_bytes());
+                    }
+                    let digest = hex::encode(hasher.finalize());
+                    return Some(ContentFingerprint {
+                        fingerprint: format!("set:{}:{}:{}", items.len(), total_size, digest),
+                        inner_size: total_size as i64,
+                        inner_crc32: None,
+                        from_archive: true,
+                    });
+                }
+            }
+        }
+    }
+
+    if file_size <= FULL_HASH_MAX_BYTES {
+        let crc = existing_hashes
+            .map(|h| h.crc32.to_uppercase())
+            .or_else(|| compute_full_file_crc32(path).ok())?;
+        return Some(ContentFingerprint {
+            fingerprint: format!("rom:{}:{}", file_size, crc),
+            inner_size: file_size as i64,
+            inner_crc32: Some(crc),
+            from_archive: false,
+        });
+    }
+
+    let (head_crc, tail_crc) =
+        compute_head_tail_crc32(path, file_size, existing_hashes.map(|h| h.crc32.as_str())).ok()?;
+    Some(ContentFingerprint {
+        fingerprint: format!("large:{}:{}:{}", file_size, head_crc, tail_crc),
+        inner_size: file_size as i64,
+        inner_crc32: None,
+        from_archive: false,
+    })
+}
+
+/// Backfills missing `content_fingerprint` and `inner_size` columns for existing `games` and `game_extras`
+/// so duplicate detection works immediately on libraries scanned before this feature was added.
+pub fn backfill_missing_fingerprints(pool: &DbPool) -> usize {
+    let mut updated = 0usize;
+    let Ok(conn) = pool.get() else {
+        return 0;
+    };
+
+    let missing_games: Vec<(i64, String, i64, Option<String>)> = conn
+        .prepare(
+            "SELECT id, file_path, file_size, crc32 FROM games
+             WHERE content_fingerprint IS NULL AND file_path NOT LIKE 'pending://%'",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.filter_map(|x| x.ok()).collect())
+        })
+        .unwrap_or_default();
+
+    for (id, fp_str, file_size, crc_opt) in missing_games {
+        let path = Path::new(&fp_str);
+        // Fast path for non-archive files <= 512 MiB that already have crc32 in DB
+        if !is_archive_path(path) && file_size > 0 && (file_size as u64) <= FULL_HASH_MAX_BYTES {
+            if let Some(ref crc) = crc_opt {
+                if !crc.is_empty() {
+                    let fp = format!("rom:{}:{}", file_size, crc.to_uppercase());
+                    if conn
+                        .execute(
+                            "UPDATE games SET content_fingerprint = ?1, inner_size = ?2 WHERE id = ?3",
+                            params![fp, file_size, id],
+                        )
+                        .is_ok()
+                    {
+                        updated += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(cfp) = compute_content_fingerprint(path, None) {
+            if conn
+                .execute(
+                    "UPDATE games SET content_fingerprint = ?1, inner_size = ?2, crc32 = COALESCE(crc32, ?3) WHERE id = ?4",
+                    params![cfp.fingerprint, cfp.inner_size, cfp.inner_crc32, id],
+                )
+                .is_ok()
+            {
+                updated += 1;
+            }
+        }
+    }
+
+    let missing_extras: Vec<(i64, String, i64, Option<String>)> = conn
+        .prepare(
+            "SELECT id, file_path, file_size, crc32 FROM game_extras
+             WHERE content_fingerprint IS NULL",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.filter_map(|x| x.ok()).collect())
+        })
+        .unwrap_or_default();
+
+    for (id, fp_str, file_size, crc_opt) in missing_extras {
+        let path = Path::new(&fp_str);
+        if !is_archive_path(path) && file_size > 0 && (file_size as u64) <= FULL_HASH_MAX_BYTES {
+            if let Some(ref crc) = crc_opt {
+                if !crc.is_empty() {
+                    let fp = format!("rom:{}:{}", file_size, crc.to_uppercase());
+                    if conn
+                        .execute(
+                            "UPDATE game_extras SET content_fingerprint = ?1, inner_size = ?2 WHERE id = ?3",
+                            params![fp, file_size, id],
+                        )
+                        .is_ok()
+                    {
+                        updated += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(cfp) = compute_content_fingerprint(path, None) {
+            if conn
+                .execute(
+                    "UPDATE game_extras SET content_fingerprint = ?1, inner_size = ?2, crc32 = COALESCE(crc32, ?3) WHERE id = ?4",
+                    params![cfp.fingerprint, cfp.inner_size, cfp.inner_crc32, id],
+                )
+                .is_ok()
+            {
+                updated += 1;
+            }
+        }
+    }
+
+    updated
 }
 
 /// Compute CRC32, MD5, SHA1 for a file (streaming in 1MB chunks; caps full hashing for huge ISOs > 256MB to avoid blocking for minutes while still computing CRC32/size).
@@ -190,6 +496,12 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
         for entry in WalkDir::new(&sys_dir)
             .max_depth(3)
             .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                name != ".romvault_tmp"
+                    && !name.ends_with(".romvault_bak")
+                    && !name.ends_with(".romvault_tmp")
+            })
             .filter_map(|e| e.ok())
         {
             if !entry.file_type().is_file() {
@@ -199,6 +511,9 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
             let Some(filename) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
                 continue;
             };
+            if filename.ends_with(".romvault_bak") || filename.ends_with(".romvault_tmp") {
+                continue;
+            }
             if !is_valid_rom_for_system(sys, &filename) {
                 continue;
             }
@@ -242,9 +557,10 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
                 );
                 if old_size != file_size {
                     let hashes = compute_file_hashes(&path).ok();
+                    let cfp = compute_content_fingerprint(&path, hashes.as_ref());
                     let now = Utc::now().to_rfc3339();
                     conn.execute(
-                        "UPDATE games SET file_size = ?1, crc32 = COALESCE(?2, crc32), md5 = COALESCE(?3, md5), sha1 = COALESCE(?4, sha1), title_id = COALESCE(?5, title_id), region = COALESCE(region, ?6), languages = COALESCE(languages, ?7), updated_at = ?8 WHERE id = ?9",
+                        "UPDATE games SET file_size = ?1, crc32 = COALESCE(?2, crc32), md5 = COALESCE(?3, md5), sha1 = COALESCE(?4, sha1), title_id = COALESCE(?5, title_id), region = COALESCE(region, ?6), languages = COALESCE(languages, ?7), content_fingerprint = COALESCE(?8, content_fingerprint), inner_size = COALESCE(?9, inner_size), compression_status = NULL, compression_checked_size = NULL, updated_at = ?10 WHERE id = ?11",
                         params![
                             file_size,
                             hashes.as_ref().map(|h| h.crc32.clone()),
@@ -253,22 +569,47 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
                             class.base_title_id,
                             reg_lang.region,
                             reg_lang.languages,
+                            cfp.as_ref().map(|c| c.fingerprint.clone()),
+                            cfp.as_ref().map(|c| c.inner_size),
                             now,
                             game_id
                         ],
                     )?;
                     updated_games += 1;
-                } else if class.base_title_id.is_some()
-                    || reg_lang.region.is_some()
-                    || reg_lang.languages.is_some()
-                {
-                    let _ = conn.execute(
-                        "UPDATE games SET title_id = COALESCE(title_id, ?1), region = COALESCE(region, ?2), languages = COALESCE(languages, ?3) WHERE id = ?4",
-                        params![class.base_title_id, reg_lang.region, reg_lang.languages, game_id],
-                    );
+                } else {
+                    let needs_fp: bool = conn
+                        .query_row(
+                            "SELECT content_fingerprint IS NULL FROM games WHERE id = ?1",
+                            params![game_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    let cfp = if needs_fp {
+                        compute_content_fingerprint(&path, None)
+                    } else {
+                        None
+                    };
+                    if class.base_title_id.is_some()
+                        || reg_lang.region.is_some()
+                        || reg_lang.languages.is_some()
+                        || cfp.is_some()
+                    {
+                        let _ = conn.execute(
+                            "UPDATE games SET title_id = COALESCE(title_id, ?1), region = COALESCE(region, ?2), languages = COALESCE(languages, ?3), content_fingerprint = COALESCE(content_fingerprint, ?4), inner_size = COALESCE(inner_size, ?5) WHERE id = ?6",
+                            params![
+                                class.base_title_id,
+                                reg_lang.region,
+                                reg_lang.languages,
+                                cfp.as_ref().map(|c| c.fingerprint.clone()),
+                                cfp.as_ref().map(|c| c.inner_size),
+                                game_id
+                            ],
+                        );
+                    }
                 }
             } else {
                 let hashes = compute_file_hashes(&path).ok();
+                let cfp = compute_content_fingerprint(&path, hashes.as_ref());
                 let reg_lang = crate::region_detect::detect_region_and_languages(
                     sys.id,
                     &filename,
@@ -278,8 +619,8 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
                 conn.execute(
                     "INSERT INTO games (
                         system_id, filename, file_path, file_size,
-                        crc32, md5, sha1, title, title_id, region, languages, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        crc32, md5, sha1, title, title_id, region, languages, content_fingerprint, inner_size, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         sys.id,
                         filename,
@@ -292,6 +633,8 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
                         class.base_title_id,
                         reg_lang.region,
                         reg_lang.languages,
+                        cfp.as_ref().map(|c| c.fingerprint.clone()),
+                        cfp.as_ref().map(|c| c.inner_size),
                         now,
                         now
                     ],
@@ -340,18 +683,45 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
                 conn.last_insert_rowid()
             };
 
+            let existing_extra_fp: Option<(i64, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT file_size, crc32, content_fingerprint FROM game_extras WHERE file_path = ?1",
+                    params![file_path_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            let (extra_crc, extra_fp, extra_inner_size) = match existing_extra_fp {
+                Some((old_sz, Some(c), Some(fp))) if old_sz == file_size => {
+                    (Some(c), Some(fp), None)
+                }
+                _ => {
+                    let hashes = compute_file_hashes(&path).ok();
+                    let cfp = compute_content_fingerprint(&path, hashes.as_ref());
+                    (
+                        hashes.map(|h| h.crc32),
+                        cfp.as_ref().map(|c| c.fingerprint.clone()),
+                        cfp.map(|c| c.inner_size),
+                    )
+                }
+            };
+
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT INTO game_extras (
-                    game_id, kind, title, version, title_id, filename, file_path, file_size, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    game_id, kind, title, version, title_id, filename, file_path, file_size, crc32, content_fingerprint, inner_size, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 ON CONFLICT(file_path) DO UPDATE SET
                     game_id = excluded.game_id,
                     kind = excluded.kind,
                     title = excluded.title,
                     version = excluded.version,
                     title_id = excluded.title_id,
-                    file_size = excluded.file_size",
+                    file_size = excluded.file_size,
+                    crc32 = COALESCE(excluded.crc32, game_extras.crc32),
+                    content_fingerprint = COALESCE(excluded.content_fingerprint, game_extras.content_fingerprint),
+                    inner_size = COALESCE(excluded.inner_size, game_extras.inner_size),
+                    compression_status = CASE WHEN game_extras.file_size != excluded.file_size THEN NULL ELSE game_extras.compression_status END,
+                    compression_checked_size = CASE WHEN game_extras.file_size != excluded.file_size THEN NULL ELSE game_extras.compression_checked_size END",
                 params![
                     parent_id,
                     class.kind.as_str(),
@@ -361,6 +731,9 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
                     filename,
                     file_path_str,
                     file_size,
+                    extra_crc,
+                    extra_fp,
+                    extra_inner_size,
                     now
                 ],
             )?;
@@ -409,6 +782,8 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
     let total_games: i64 = conn
         .query_row("SELECT COUNT(*) FROM games", [], |r| r.get(0))
         .unwrap_or(0);
+
+    crate::storage::invalidate_storage_cache();
 
     Ok(ScanResult {
         scanned_systems,

@@ -7,6 +7,9 @@ services:
     container_name: romvault
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
+    # GID du groupe 'docker' de l'hôte (ex: getent group docker | cut -d: -f3) pour la mise à jour auto en 1 clic
+    group_add:
+      - "${DOCKER_GID:-108}"
     ports:
       - "${PORT:-4567}:4567"
     environment:
@@ -16,8 +19,14 @@ services:
       - TZ=Europe/Paris
       - SS_DEV_ID=${SS_DEV_ID:-}
       - SS_DEV_PASSWORD=${SS_DEV_PASSWORD:-}
+      # Mise à jour automatique de l'image Docker depuis Forgejo
+      - UPDATE_IMAGE=${UPDATE_IMAGE:-forgejo.chomiam.ovh/chomiam/romvault:latest}
+      - UPDATE_CHECK_INTERVAL_SECS=${UPDATE_CHECK_INTERVAL_SECS:-1800}
+      - UPDATE_CONTAINER_NAME=${UPDATE_CONTAINER_NAME:-romvault}
     volumes:
       # Dossier des données persistantes Docker (base SQLite, jaquettes, staging, secret JWT)
       - ${DATA_DIR:-/mnt/nvme/docker/romvault/data}:/data
       # Dossier des ROMs (arborescence ES-DE)
       - ${ROMS_DIR:-/mnt/storage/emulation/roms}:/roms
+      # Socket Docker (requis uniquement pour l'auto-mise à jour depuis l'interface administrateur)
+      - /var/run/docker.sock:/var/run/docker.sock

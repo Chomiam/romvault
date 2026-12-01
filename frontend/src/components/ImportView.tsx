@@ -14,15 +14,19 @@ import {
   Lock,
   Package,
   Play,
+  RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Unlock,
   UploadCloud,
+  Wifi,
   X,
   XCircle,
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
-import type { ConsoleSummary, ImportJob } from '../types';
+import type { ConsoleSummary, ImportJob, StagingStatus } from '../types';
 import { ConsoleArtwork } from './ConsoleArtwork';
 import { ImportHistoryTable } from './ImportHistoryTable';
 import {
@@ -43,10 +47,129 @@ interface LocalUploadItem {
   id: string;
   name: string;
   size: number;
-  status: 'pending' | 'uploading' | 'sent' | 'error';
+  status: 'pending' | 'uploading' | 'sent' | 'error' | 'cancelled';
   loaded: number;
   pct: number;
   error?: string;
+}
+
+type UploadErrorCategory =
+  | 'empty'
+  | 'duplicate'
+  | 'corrupted'
+  | 'interrupted'
+  | 'disk_space'
+  | 'network'
+  | 'cancelled'
+  | 'other';
+
+interface UploadErrorEntry {
+  id: string;
+  filename?: string;
+  category: UploadErrorCategory;
+  message: string;
+}
+
+interface RetryStatus {
+  filename: string;
+  attempt: number;
+  maxAttempts: number;
+  reason: string;
+}
+
+const UPLOAD_ERROR_CATEGORY_META: Record<
+  UploadErrorCategory,
+  { label: string; badgeClass: string }
+> = {
+  empty: {
+    label: 'Fichier vide',
+    badgeClass: 'bg-amber-500/20 border-amber-400/40 text-amber-200',
+  },
+  duplicate: {
+    label: 'Doublon',
+    badgeClass: 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200',
+  },
+  corrupted: {
+    label: 'Archive corrompue',
+    badgeClass: 'bg-rose-500/20 border-rose-400/45 text-rose-200',
+  },
+  interrupted: {
+    label: 'Transfert interrompu',
+    badgeClass: 'bg-amber-500/20 border-amber-400/45 text-amber-200',
+  },
+  disk_space: {
+    label: 'Espace disque',
+    badgeClass: 'bg-orange-500/20 border-orange-400/45 text-orange-200',
+  },
+  network: {
+    label: 'Erreur réseau',
+    badgeClass: 'bg-sky-500/20 border-sky-400/40 text-sky-200',
+  },
+  cancelled: {
+    label: 'Annulé',
+    badgeClass: 'bg-slate-500/25 border-slate-400/40 text-slate-200',
+  },
+  other: {
+    label: 'Erreur',
+    badgeClass: 'bg-rose-500/20 border-rose-400/40 text-rose-200',
+  },
+};
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function classifyUploadError(message: string, aborted = false): UploadErrorCategory {
+  if (aborted) return 'cancelled';
+  const lower = message.toLowerCase();
+  if (lower.includes('0 octet') || lower.includes('fichier vide') || lower.includes('archive vide')) {
+    return 'empty';
+  }
+  if (lower.includes('doublon')) {
+    return 'duplicate';
+  }
+  if (
+    lower.includes('espace disque') ||
+    lower.includes('507') ||
+    lower.includes('enospc') ||
+    lower.includes('no space')
+  ) {
+    return 'disk_space';
+  }
+  if (
+    lower.includes('corrompu') ||
+    lower.includes('tronqu') ||
+    lower.includes('pfs0') ||
+    lower.includes('mot de passe') ||
+    lower.includes('en-tête') ||
+    lower.includes('archive')
+  ) {
+    return 'corrupted';
+  }
+  if (lower.includes('annul')) {
+    return 'cancelled';
+  }
+  if (
+    lower.includes('interrompu') ||
+    lower.includes('incomplet') ||
+    lower.includes('délai') ||
+    lower.includes('timeout') ||
+    lower.includes('redémarrage')
+  ) {
+    return 'interrupted';
+  }
+  if (
+    lower.includes('réseau') ||
+    lower.includes('network') ||
+    lower.includes('connexion') ||
+    lower.includes('fetch')
+  ) {
+    return 'network';
+  }
+  return 'other';
 }
 
 const ANALYZING_STATUSES = new Set([
@@ -124,6 +247,8 @@ export const ImportView: React.FC<Props> = ({
 
   // Upload batch state (Panel 1)
   const [uploading, setUploading] = useState(false);
+  const [cancellingUpload, setCancellingUpload] = useState(false);
+  const [retryInfo, setRetryInfo] = useState<RetryStatus | null>(null);
   const [localQueue, setLocalQueue] = useState<LocalUploadItem[]>([]);
   const [activeFileIndex, setActiveFileIndex] = useState<number>(-1);
   const [currentFileLoaded, setCurrentFileLoaded] = useState(0);
@@ -134,10 +259,18 @@ export const ImportView: React.FC<Props> = ({
   const [overallPct, setOverallPct] = useState(0);
   const [telemetry, setTelemetry] = useState<UploadTelemetrySnapshot>(EMPTY_TELEMETRY);
 
-  // Server action state (Panel 2)
+  // Server action & error state
   const [committing, setCommitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [uploadErrors, setUploadErrors] = useState<UploadErrorEntry[]>([]);
+  const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+
+  // Staging status & cleanup state
+  const [stagingStatus, setStagingStatus] = useState<StagingStatus | null>(null);
+  const [loadingStaging, setLoadingStaging] = useState(false);
+  const [cleaningStaging, setCleaningStaging] = useState(false);
+  const [stagingNotice, setStagingNotice] = useState<string | null>(null);
 
   // Manual intervention state
   const [manualSystems, setManualSystems] = useState<Record<string, string>>({});
@@ -166,15 +299,76 @@ export const ImportView: React.FC<Props> = ({
   });
   const sampleTimerRef = useRef<number | null>(null);
 
-  // Clean up timer on unmount
+  // Clean up timer & abort active upload on unmount
   useEffect(() => {
     return () => {
       if (sampleTimerRef.current !== null) {
         window.clearInterval(sampleTimerRef.current);
         sampleTimerRef.current = null;
       }
+      if (uploadAbortRef.current) {
+        uploadAbortRef.current.abort();
+        uploadAbortRef.current = null;
+      }
     };
   }, []);
+
+  // Warn user before closing/reloading tab during an active upload
+  useEffect(() => {
+    if (!uploading) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [uploading]);
+
+  const fetchStagingStatus = useCallback(async () => {
+    setLoadingStaging(true);
+    try {
+      const status = await api.getStagingStatus();
+      setStagingStatus(status);
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingStaging(false);
+    }
+  }, []);
+
+  const jobsSignature = useMemo(
+    () => jobs.map((j) => `${j.id}:${j.status}`).join('|'),
+    [jobs]
+  );
+
+  useEffect(() => {
+    fetchStagingStatus();
+  }, [fetchStagingStatus, jobsSignature]);
+
+  const hasStagingResiduals = useMemo(() => {
+    if (!stagingStatus) return false;
+    return (
+      stagingStatus.stale_uploads_count > 0 ||
+      stagingStatus.orphan_dirs_count > 0 ||
+      stagingStatus.failed_with_staging_count > 0
+    );
+  }, [stagingStatus]);
+
+  const appendUploadError = useCallback(
+    (message: string, filename?: string, explicitCategory?: UploadErrorCategory) => {
+      const category = explicitCategory ?? classifyUploadError(message);
+      setUploadErrors((prev) => [
+        ...prev,
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          filename,
+          category,
+          message,
+        },
+      ]);
+    },
+    []
+  );
 
   const consoleMap = useMemo(() => new Map(consoles.map((c) => [c.id, c])), [consoles]);
 
@@ -346,10 +540,47 @@ export const ImportView: React.FC<Props> = ({
     });
   }, []);
 
-  // Drop/select files -> stream to staging so server inspects archives & pre-scrapes BEFORE user validates
+  const handleCancelUpload = () => {
+    if (!uploading || !uploadAbortRef.current) return;
+    setCancellingUpload(true);
+    uploadAbortRef.current.abort();
+  };
+
+  // Drop/select files -> validate client-side, deduplicate, and stream to staging
   const handleFilesDropped = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0 || uploading) return;
-    const files = Array.from(fileList);
+    const rawFiles = Array.from(fileList);
+
+    // Pre-upload client validation: deduplicate identical files & reject 0-byte files immediately
+    const seenKeys = new Set<string>();
+    const files: File[] = [];
+    const batchErrors: UploadErrorEntry[] = [];
+
+    for (const f of rawFiles) {
+      const dedupKey = `${f.name}::${f.size}::${f.lastModified}`;
+      if (seenKeys.has(dedupKey)) {
+        continue;
+      }
+      seenKeys.add(dedupKey);
+
+      if (f.size <= 0) {
+        batchErrors.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          filename: f.name,
+          category: 'empty',
+          message: 'Fichier vide (0 octet) — ignoré sans rien envoyer au serveur.',
+        });
+        continue;
+      }
+      files.push(f);
+    }
+
+    if (files.length === 0) {
+      setUploadErrors(batchErrors);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
     const totalBatchBytes = files.reduce((acc, f) => acc + f.size, 0);
     let completedBatchBytes = 0;
 
@@ -362,7 +593,13 @@ export const ImportView: React.FC<Props> = ({
       pct: 0,
     }));
 
-    setError(null);
+    const abortController = new AbortController();
+    uploadAbortRef.current = abortController;
+
+    setUploadErrors(batchErrors);
+    setStagingNotice(null);
+    setCancellingUpload(false);
+    setRetryInfo(null);
     setUploading(true);
     setLocalQueue(initialQueue);
     setActiveFileIndex(0);
@@ -404,15 +641,24 @@ export const ImportView: React.FC<Props> = ({
       recordSpeedSample(false);
     }, 320);
 
-    const errs: string[] = [];
     let lastUiProgressMs = 0;
 
     for (let i = 0; i < files.length; i++) {
+      if (abortController.signal.aborted) {
+        setLocalQueue((prev) =>
+          prev.map((item, idx) =>
+            idx >= i && item.status === 'pending' ? { ...item, status: 'cancelled' } : item
+          )
+        );
+        break;
+      }
+
       const file = files[i];
       setActiveFileIndex(i);
       setCurrentFileLoaded(0);
       setCurrentFileTotal(file.size);
       setCurrentFilePct(0);
+      setRetryInfo(null);
       setLocalQueue((prev) =>
         prev.map((item, idx) =>
           idx === i ? { ...item, status: 'uploading', loaded: 0, pct: 0 } : item
@@ -420,29 +666,46 @@ export const ImportView: React.FC<Props> = ({
       );
 
       try {
-        await api.uploadFileChunked(file, preselectedSystem || null, (loaded, total) => {
-          const safeTotal = Math.max(total, 1);
-          const clampedLoaded = Math.min(loaded, safeTotal);
-          const pct = Math.round((clampedLoaded / safeTotal) * 100);
-          const batchLoaded = completedBatchBytes + clampedLoaded;
-          samplerRef.current.currentLoadedBytes = batchLoaded;
+        await api.uploadFileChunked(
+          file,
+          preselectedSystem || null,
+          (loaded, total) => {
+            setRetryInfo((prev) => (prev ? null : prev));
+            const safeTotal = Math.max(total, 1);
+            const clampedLoaded = Math.min(loaded, safeTotal);
+            const pct = Math.round((clampedLoaded / safeTotal) * 100);
+            const batchLoaded = completedBatchBytes + clampedLoaded;
+            samplerRef.current.currentLoadedBytes = batchLoaded;
 
-          const tickNow = performance.now();
-          if (tickNow - lastUiProgressMs >= 90 || clampedLoaded >= total) {
-            lastUiProgressMs = tickNow;
-            setCurrentFileLoaded(clampedLoaded);
-            setCurrentFileTotal(total);
-            setCurrentFilePct(pct);
-            setBatchLoadedBytes(batchLoaded);
-            setOverallPct(Math.round((batchLoaded / Math.max(totalBatchBytes, 1)) * 100));
-            setLocalQueue((prev) =>
-              prev.map((item, idx) =>
-                idx === i ? { ...item, loaded: clampedLoaded, pct } : item
-              )
-            );
+            const tickNow = performance.now();
+            if (tickNow - lastUiProgressMs >= 90 || clampedLoaded >= total) {
+              lastUiProgressMs = tickNow;
+              setCurrentFileLoaded(clampedLoaded);
+              setCurrentFileTotal(total);
+              setCurrentFilePct(pct);
+              setBatchLoadedBytes(batchLoaded);
+              setOverallPct(Math.round((batchLoaded / Math.max(totalBatchBytes, 1)) * 100));
+              setLocalQueue((prev) =>
+                prev.map((item, idx) =>
+                  idx === i ? { ...item, loaded: clampedLoaded, pct } : item
+                )
+              );
+            }
+          },
+          {
+            signal: abortController.signal,
+            onRetry: (attempt, maxAttempts, reason) => {
+              setRetryInfo({
+                filename: file.name,
+                attempt,
+                maxAttempts,
+                reason,
+              });
+            },
           }
-        });
+        );
 
+        setRetryInfo(null);
         completedBatchBytes += file.size;
         samplerRef.current.currentLoadedBytes = completedBatchBytes;
         setBatchLoadedBytes(completedBatchBytes);
@@ -455,8 +718,37 @@ export const ImportView: React.FC<Props> = ({
         // Trigger immediate refresh so Panel 2 picks up the newly staged job right away
         onJobsChanged();
       } catch (e) {
+        setRetryInfo(null);
+        const aborted = isAbortError(e) || abortController.signal.aborted;
+        if (aborted) {
+          const msg = 'Envoi annulé — fichier partiel purgé de la zone tampon.';
+          batchErrors.push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            filename: file.name,
+            category: 'cancelled',
+            message: msg,
+          });
+          setUploadErrors([...batchErrors]);
+          setLocalQueue((prev) =>
+            prev.map((item, idx) =>
+              idx === i
+                ? { ...item, status: 'cancelled', error: msg }
+                : idx > i && item.status === 'pending'
+                ? { ...item, status: 'cancelled' }
+                : item
+            )
+          );
+          break;
+        }
+
         const msg = e instanceof Error ? e.message : 'Erreur lors de l’envoi';
-        errs.push(`${file.name} : ${msg}`);
+        batchErrors.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          filename: file.name,
+          category: classifyUploadError(msg, false),
+          message: msg,
+        });
+        setUploadErrors([...batchErrors]);
         completedBatchBytes += file.size;
         samplerRef.current.currentLoadedBytes = completedBatchBytes;
         setLocalQueue((prev) =>
@@ -473,12 +765,13 @@ export const ImportView: React.FC<Props> = ({
     }
     recordSpeedSample(true);
 
-    if (errs.length > 0) {
-      setError(`Erreurs d’envoi : ${errs.join(' • ')}`);
-    }
+    uploadAbortRef.current = null;
+    setCancellingUpload(false);
+    setRetryInfo(null);
 
     // Ensure job list is refreshed BEFORE unlocking uploading state (no race condition!)
     await Promise.resolve(onJobsChanged());
+    fetchStagingStatus();
 
     setUploading(false);
     setActiveFileIndex(-1);
@@ -492,12 +785,13 @@ export const ImportView: React.FC<Props> = ({
   ) => {
     if (!systemId) return;
     setResolvingId(jobId);
-    setError(null);
     try {
       await api.resolveImportJob(jobId, systemId, customTitle);
       onJobsChanged();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Impossible de mettre à jour la console');
+      appendUploadError(
+        e instanceof Error ? e.message : 'Impossible de mettre à jour la console'
+      );
     } finally {
       setResolvingId(null);
     }
@@ -506,25 +800,85 @@ export const ImportView: React.FC<Props> = ({
   const handleCommitAllReady = async () => {
     if (!canCommit) return;
     setCommitting(true);
-    setError(null);
     try {
       await api.commitImportJobs(readyJobs.map((j) => j.id));
       await Promise.resolve(onJobsChanged());
+      fetchStagingStatus();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Erreur lors de la validation de l'import");
+      appendUploadError(
+        e instanceof Error ? e.message : "Erreur lors de la validation de l'import"
+      );
     } finally {
       setCommitting(false);
     }
   };
 
   const handleDeleteJob = async (id: string) => {
-    await api.deleteImportJob(id);
-    onJobsChanged();
+    setDeletingJobId(id);
+    try {
+      await api.deleteImportJob(id);
+      await Promise.resolve(onJobsChanged());
+      fetchStagingStatus();
+    } catch (e) {
+      appendUploadError(
+        e instanceof Error ? e.message : 'Impossible de supprimer cette tâche'
+      );
+    } finally {
+      setDeletingJobId(null);
+    }
   };
 
   const handleClearFinished = async () => {
-    await api.clearFinishedJobs();
-    onJobsChanged();
+    try {
+      await api.clearFinishedJobs();
+      await Promise.resolve(onJobsChanged());
+      fetchStagingStatus();
+    } catch (e) {
+      appendUploadError(
+        e instanceof Error ? e.message : 'Impossible de nettoyer l’historique'
+      );
+    }
+  };
+
+  const handleCleanupStaging = async () => {
+    if (cleaningStaging) return;
+    setCleaningStaging(true);
+    setStagingNotice(null);
+    try {
+      const report = await api.cleanupStaging();
+      setStagingStatus(report.status);
+      if (
+        report.freed_bytes > 0 ||
+        report.cleaned_jobs > 0 ||
+        report.removed_orphan_dirs > 0
+      ) {
+        const details: string[] = [];
+        if (report.cleaned_jobs > 0) {
+          details.push(
+            `${report.cleaned_jobs} tâche${report.cleaned_jobs > 1 ? 's' : ''}`
+          );
+        }
+        if (report.removed_orphan_dirs > 0) {
+          details.push(
+            `${report.removed_orphan_dirs} orphelin${report.removed_orphan_dirs > 1 ? 's' : ''}`
+          );
+        }
+        setStagingNotice(
+          `${formatBytes(report.freed_bytes)} libérés${
+            details.length > 0 ? ` (${details.join(', ')})` : ''
+          }`
+        );
+      } else {
+        setStagingNotice('Zone tampon déjà propre (0 o à libérer)');
+      }
+      await Promise.resolve(onJobsChanged());
+    } catch (e) {
+      appendUploadError(
+        e instanceof Error ? e.message : 'Échec du nettoyage de la zone tampon'
+      );
+    } finally {
+      setCleaningStaging(false);
+    }
   };
 
   // Phase stepper states
@@ -702,6 +1056,110 @@ export const ImportView: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* Compact Staging Zone (Zone tampon) Health & Cleanup Bar */}
+      {stagingStatus && (
+        <div
+          className={`rounded-2xl px-4 py-3 border flex flex-col lg:flex-row lg:items-center justify-between gap-3 transition ${
+            hasStagingResiduals
+              ? 'bg-amber-500/[0.09] border-amber-400/40'
+              : 'glass-card border-white/10'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2.5 text-xs min-w-0">
+            <div
+              className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 ${
+                hasStagingResiduals
+                  ? 'bg-amber-500/20 border-amber-400/45 text-amber-300'
+                  : 'bg-slate-900/90 border-white/10 text-slate-300'
+              }`}
+            >
+              {hasStagingResiduals ? (
+                <ShieldAlert className="w-4 h-4" />
+              ) : (
+                <HardDrive className="w-4 h-4" />
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="font-bold text-white">Zone tampon (Staging)</span>
+              <span className="px-2 py-0.5 rounded-lg bg-slate-950/75 border border-white/10 font-mono text-[11px] text-slate-200">
+                {stagingStatus.files_count} fichier{stagingStatus.files_count > 1 ? 's' : ''} •{' '}
+                {formatBytes(stagingStatus.total_bytes)}
+              </span>
+
+              {stagingStatus.stale_uploads_count > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/45 text-amber-200 text-[11px] font-semibold">
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  {stagingStatus.stale_uploads_count} upload
+                  {stagingStatus.stale_uploads_count > 1 ? 's' : ''} interrompu
+                  {stagingStatus.stale_uploads_count > 1 ? 's' : ''}
+                </span>
+              )}
+
+              {stagingStatus.orphan_dirs_count > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/45 text-amber-200 text-[11px] font-semibold">
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  {stagingStatus.orphan_dirs_count} orphelin
+                  {stagingStatus.orphan_dirs_count > 1 ? 's' : ''} (
+                  {formatBytes(stagingStatus.orphan_bytes)})
+                </span>
+              )}
+
+              {stagingStatus.failed_with_staging_count > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/20 border border-rose-400/40 text-rose-200 text-[11px] font-semibold">
+                  {stagingStatus.failed_with_staging_count} résidu
+                  {stagingStatus.failed_with_staging_count > 1 ? 's' : ''} en échec
+                </span>
+              )}
+
+              {!hasStagingResiduals && !stagingNotice && (
+                <span className="text-[11px] text-slate-400">
+                  Aucun résidu orphelin ou transfert expiré
+                </span>
+              )}
+
+              {stagingNotice && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[11px] font-medium">
+                  <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                  {stagingNotice}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={loadingStaging || cleaningStaging}
+              onClick={fetchStagingStatus}
+              className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white transition cursor-pointer disabled:opacity-40"
+              title="Actualiser l’état de la zone tampon"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingStaging ? 'animate-spin' : ''}`} />
+            </button>
+
+            <button
+              type="button"
+              disabled={cleaningStaging}
+              onClick={handleCleanupStaging}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                hasStagingResiduals
+                  ? 'bg-amber-500 hover:bg-amber-400 border-amber-400 text-slate-950 shadow-sm shadow-amber-500/20'
+                  : 'bg-white/5 hover:bg-white/10 border-white/12 text-slate-200 hover:text-white'
+              }`}
+              title="Supprimer les dossiers orphelins, résidus en échec et transferts expirés (> 15 min) sans toucher aux fichiers prêts"
+            >
+              {cleaningStaging ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5" />
+              )}
+              Nettoyer la zone tampon
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main 2-Panel Separation: Panel 1 (Upload) vs Panel 2 (Server Analysis, Pre-scraping & Validation) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* ================================================================ */}
@@ -799,10 +1257,10 @@ export const ImportView: React.FC<Props> = ({
             {/* Enhanced Visual Progress Bars during Active Upload */}
             {uploading && (
               <div className="rounded-2xl bg-gradient-to-b from-violet-500/12 to-slate-950/80 border border-violet-400/35 p-4 space-y-4">
-                {/* 1. Overall Batch Progress */}
+                {/* 1. Overall Batch Progress + Cancel Action */}
                 <div className="space-y-2">
-                  <div className="flex items-end justify-between gap-2">
-                    <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
                       <div className="text-[10px] font-mono uppercase tracking-wider text-violet-300 font-bold">
                         Progression globale du lot
                       </div>
@@ -814,8 +1272,25 @@ export const ImportView: React.FC<Props> = ({
                         </span>
                       </div>
                     </div>
-                    <div className="text-2xl font-display font-bold text-transparent bg-clip-text bg-gradient-to-r from-violet-300 via-cyan-300 to-emerald-300 leading-none">
-                      {overallPct}%
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={cancellingUpload}
+                        onClick={handleCancelUpload}
+                        className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                        title="Interrompre le transfert et supprimer le fichier partiel de la zone tampon"
+                      >
+                        {cancellingUpload ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <X className="w-3 h-3" />
+                        )}
+                        {cancellingUpload ? 'Annulation…' : 'Annuler l’envoi'}
+                      </button>
+                      <div className="text-2xl font-display font-bold text-transparent bg-clip-text bg-gradient-to-r from-violet-300 via-cyan-300 to-emerald-300 leading-none">
+                        {overallPct}%
+                      </div>
                     </div>
                   </div>
 
@@ -832,6 +1307,17 @@ export const ImportView: React.FC<Props> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Live Network Retry Banner */}
+                {retryInfo && (
+                  <div className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-200 text-[11px] flex items-center gap-2">
+                    <Wifi className="w-3.5 h-3.5 text-amber-300 animate-pulse shrink-0" />
+                    <span className="min-w-0 truncate">
+                      Reconnexion / nouvelle tentative {retryInfo.attempt}/{retryInfo.maxAttempts}…{' '}
+                      <span className="text-amber-300/80">({retryInfo.reason})</span>
+                    </span>
+                  </div>
+                )}
 
                 {/* 2. Current File Progress */}
                 {activeFileItem && (
@@ -901,6 +1387,8 @@ export const ImportView: React.FC<Props> = ({
                             <Loader2 className="w-4 h-4 text-cyan-400 animate-spin shrink-0" />
                           ) : item.status === 'error' ? (
                             <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                          ) : item.status === 'cancelled' ? (
+                            <X className="w-4 h-4 text-slate-400 shrink-0" />
                           ) : (
                             <Clock className="w-4 h-4 text-slate-500 shrink-0" />
                           )}
@@ -936,6 +1424,11 @@ export const ImportView: React.FC<Props> = ({
                               Erreur
                             </span>
                           )}
+                          {item.status === 'cancelled' && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-300 text-[10px] font-semibold">
+                              Annulé
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -948,8 +1441,14 @@ export const ImportView: React.FC<Props> = ({
                         </div>
                       )}
 
-                      {item.status === 'error' && item.error && (
-                        <div className="text-[11px] text-rose-300 pl-6">{item.error}</div>
+                      {(item.status === 'error' || item.status === 'cancelled') && item.error && (
+                        <div
+                          className={`text-[11px] pl-6 ${
+                            item.status === 'cancelled' ? 'text-slate-400' : 'text-rose-300'
+                          }`}
+                        >
+                          {item.error}
+                        </div>
                       )}
                     </div>
                   ))}
@@ -957,17 +1456,54 @@ export const ImportView: React.FC<Props> = ({
               </div>
             )}
 
-            {error && (
-              <div className="px-4 py-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-300 text-xs flex items-start gap-2">
-                <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                <span className="flex-1">{error}</span>
-                <button
-                  type="button"
-                  onClick={() => setError(null)}
-                  className="text-rose-300/70 hover:text-rose-200 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+            {/* Structured Categorized Errors Panel */}
+            {uploadErrors.length > 0 && (
+              <div className="rounded-2xl bg-rose-500/[0.08] border border-rose-500/35 overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b border-rose-500/20 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-rose-200">
+                    <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>
+                      Incidents d’envoi ({uploadErrors.length})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUploadErrors([])}
+                    className="px-2 py-0.5 rounded-lg hover:bg-rose-500/20 text-rose-200/80 hover:text-rose-100 text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer"
+                    title="Fermer les alertes d’envoi"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Fermer
+                  </button>
+                </div>
+
+                <div className="divide-y divide-rose-500/15 max-h-[200px] overflow-y-auto">
+                  {uploadErrors.map((errItem) => {
+                    const meta = UPLOAD_ERROR_CATEGORY_META[errItem.category];
+                    return (
+                      <div key={errItem.id} className="px-3.5 py-2.5 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wide shrink-0 ${meta.badgeClass}`}
+                          >
+                            {meta.label}
+                          </span>
+                          {errItem.filename && (
+                            <span
+                              className="text-xs font-semibold text-white truncate"
+                              title={errItem.filename}
+                            >
+                              {errItem.filename}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-rose-200/90 leading-relaxed">
+                          {errItem.message}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
@@ -1103,9 +1639,24 @@ export const ImportView: React.FC<Props> = ({
                                 </div>
                               </div>
 
-                              <span className="text-sm font-mono font-bold text-cyan-300 shrink-0">
-                                {pct}%
-                              </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-sm font-mono font-bold text-cyan-300">
+                                  {pct}%
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={deletingJobId === job.id}
+                                  onClick={() => handleDeleteJob(job.id)}
+                                  className="p-1 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition cursor-pointer disabled:opacity-40"
+                                  title="Annuler cette tâche et libérer la zone tampon"
+                                >
+                                  {deletingJobId === job.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <X className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
                             </div>
 
                             {/* Individual Visual Progress Bar */}

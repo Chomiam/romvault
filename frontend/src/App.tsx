@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Gamepad2,
+  HardDrive,
   Home,
   Library,
   LogOut,
@@ -14,6 +15,7 @@ import {
 import { api } from './api';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { AuthScreen } from './components/AuthScreen';
+import { CompressionFloatingWidget } from './components/CompressionFloatingWidget';
 import { DashboardView } from './components/DashboardView';
 import { GameDetailModal } from './components/GameDetailModal';
 import { ImportView } from './components/ImportView';
@@ -22,7 +24,10 @@ import { ProfileView } from './components/ProfileView';
 import { ScrapeFloatingWidget } from './components/ScrapeFloatingWidget';
 import { ScrapingView } from './components/ScrapingView';
 import { SettingsView } from './components/SettingsView';
+import { StorageView } from './components/StorageView';
+import { UpdateFloatingWidget } from './components/UpdateFloatingWidget';
 import type {
+  CompressionBatchState,
   ConsoleSummary,
   DashboardStats,
   ImportJob,
@@ -30,7 +35,15 @@ import type {
   User,
 } from './types';
 
-type Tab = 'dashboard' | 'library' | 'import' | 'scraping' | 'profile' | 'admin' | 'settings';
+type Tab =
+  | 'dashboard'
+  | 'library'
+  | 'import'
+  | 'scraping'
+  | 'storage'
+  | 'profile'
+  | 'admin'
+  | 'settings';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -45,6 +58,7 @@ export default function App() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [jobs, setJobs] = useState<ImportJob[]>([]);
   const [scrapeBatch, setScrapeBatch] = useState<ScrapeBatchState | null>(null);
+  const [compressBatch, setCompressBatch] = useState<CompressionBatchState | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
   const refreshAuth = useCallback(async () => {
@@ -100,6 +114,10 @@ export default function App() {
         .getScrapeStatus()
         .then(setScrapeBatch)
         .catch(() => {});
+      api
+        .getCompressionStatus()
+        .then(setCompressBatch)
+        .catch(() => {});
     }
   }, [user, refreshData]);
 
@@ -138,6 +156,42 @@ export default function App() {
     }
     prevScrapeStatus.current = st;
   }, [scrapeBatch?.status, refreshData]);
+
+  // Global live polling for the bottom-right Compression Floating Dock & Storage tab
+  const compressActive =
+    compressBatch?.status === 'running' || compressBatch?.status === 'paused';
+  const prevCompressStatus = React.useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!user || !compressActive) return;
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      try {
+        const next = await api.getCompressionStatus();
+        if (!cancelled) {
+          setCompressBatch(next);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [user, compressActive]);
+
+  useEffect(() => {
+    const st = compressBatch?.status;
+    if (
+      prevCompressStatus.current &&
+      (prevCompressStatus.current === 'running' || prevCompressStatus.current === 'paused') &&
+      (st === 'completed' || st === 'cancelled')
+    ) {
+      refreshData();
+    }
+    prevCompressStatus.current = st;
+  }, [compressBatch?.status, refreshData]);
 
   const handleLogout = async () => {
     await api.logout();
@@ -205,6 +259,21 @@ export default function App() {
         ? 'bg-cyan-500 text-slate-950 animate-pulse'
         : 'bg-rose-500 text-white',
       visible: canScrape,
+    },
+    {
+      id: 'storage',
+      label: 'Stockage',
+      icon: <HardDrive className="w-4 h-4" />,
+      badge:
+        compressActive && compressBatch
+          ? `${compressBatch.processed}/${compressBatch.total}`
+          : compressBatch && compressBatch.failed > 0 && compressBatch.status !== 'idle'
+          ? compressBatch.failed
+          : undefined,
+      badgeColor: compressActive
+        ? 'bg-emerald-500 text-slate-950 animate-pulse'
+        : 'bg-rose-500 text-white',
+      visible: true,
     },
     {
       id: 'profile',
@@ -385,6 +454,16 @@ export default function App() {
           />
         )}
 
+        {tab === 'storage' && (
+          <StorageView
+            isAdmin={isAdmin}
+            batchState={compressBatch}
+            onBatchStateChange={setCompressBatch}
+            onOpenGame={(id) => setSelectedGameId(id)}
+            onLibraryChanged={refreshData}
+          />
+        )}
+
         {tab === 'profile' && (
           <ProfileView
             onProfileChanged={(p) =>
@@ -412,6 +491,18 @@ export default function App() {
           <SettingsView currentUser={user} onLibraryChanged={refreshData} />
         )}
       </main>
+
+      {/* Persistent Bottom-Left Admin Docker Update Floating Pill & Modal */}
+      <UpdateFloatingWidget isAdmin={isAdmin} />
+
+      {/* Persistent Bottom-Right Collapsible Compression Progress Dock (stacks above Scrape dock) */}
+      <CompressionFloatingWidget
+        batch={compressBatch}
+        canControl={isAdmin}
+        stackAboveScrape={Boolean(scrapeBatch && scrapeBatch.status !== 'idle')}
+        onBatchChange={setCompressBatch}
+        onOpenStorageTab={() => setTab('storage')}
+      />
 
       {/* Persistent Bottom-Right Collapsible Scraping Progress Dock */}
       <ScrapeFloatingWidget

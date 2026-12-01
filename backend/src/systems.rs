@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -82,7 +83,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2001,
         category: "console",
         accent_color: "#6366f1",
-        extensions: &["gcm", "gcz", "rvz", "ciso", "iso", "wia", "dol", "m3u"],
+        extensions: &["gcm", "gcz", "rvz", "ciso", "iso", "wia", "dol", "m3u", "7z", "zip"],
         unique_extensions: &["gcm", "gcz"],
         screenscraper_id: Some(13),
         ra_console_id: Some(16),
@@ -95,7 +96,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2006,
         category: "console",
         accent_color: "#38bdf8",
-        extensions: &["wbfs", "rvz", "iso", "ciso", "wia", "wad", "m3u"],
+        extensions: &["wbfs", "rvz", "iso", "ciso", "wia", "wad", "m3u", "7z", "zip"],
         unique_extensions: &["wbfs", "wad"],
         screenscraper_id: Some(16),
         ra_console_id: Some(19),
@@ -108,7 +109,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2012,
         category: "console",
         accent_color: "#0284c7",
-        extensions: &["wua", "wux", "wud", "rpx"],
+        extensions: &["wua", "wux", "wud", "rpx", "7z", "zip"],
         unique_extensions: &["wua", "wux", "wud", "rpx"],
         screenscraper_id: Some(18),
         ra_console_id: None,
@@ -187,7 +188,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2011,
         category: "handheld",
         accent_color: "#f43f5e",
-        extensions: &["3ds", "cci", "cxi", "cia", "3dsx"],
+        extensions: &["3ds", "cci", "cxi", "cia", "3dsx", "7z", "zip"],
         unique_extensions: &["3ds", "cci", "cxi", "cia", "3dsx"],
         screenscraper_id: Some(17),
         ra_console_id: Some(62),
@@ -240,7 +241,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 1991,
         category: "console",
         accent_color: "#0ea5e9",
-        extensions: &["chd", "cue", "bin", "iso", "m3u"],
+        extensions: &["chd", "cue", "bin", "iso", "m3u", "7z", "zip"],
         unique_extensions: &[],
         screenscraper_id: Some(20),
         ra_console_id: Some(9),
@@ -266,7 +267,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 1994,
         category: "console",
         accent_color: "#3b82f6",
-        extensions: &["chd", "cue", "bin", "iso", "mdf", "m3u"],
+        extensions: &["chd", "cue", "bin", "iso", "mdf", "m3u", "7z", "zip"],
         unique_extensions: &[],
         screenscraper_id: Some(22),
         ra_console_id: Some(39),
@@ -279,7 +280,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 1998,
         category: "console",
         accent_color: "#f97316",
-        extensions: &["cdi", "gdi", "chd", "cue", "m3u"],
+        extensions: &["cdi", "gdi", "chd", "cue", "m3u", "7z", "zip"],
         unique_extensions: &["cdi", "gdi"],
         screenscraper_id: Some(23),
         ra_console_id: Some(40),
@@ -306,7 +307,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 1994,
         category: "console",
         accent_color: "#64748b",
-        extensions: &["chd", "pbp", "cue", "bin", "iso", "img", "m3u", "ccd"],
+        extensions: &["chd", "pbp", "cue", "bin", "iso", "img", "m3u", "ccd", "7z", "zip"],
         unique_extensions: &["pbp"],
         screenscraper_id: Some(57),
         ra_console_id: Some(12),
@@ -319,7 +320,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2000,
         category: "console",
         accent_color: "#2563eb",
-        extensions: &["chd", "iso", "cso", "bin", "gz", "m3u"],
+        extensions: &["chd", "iso", "cso", "bin", "gz", "m3u", "7z", "zip"],
         unique_extensions: &[],
         screenscraper_id: Some(58),
         ra_console_id: Some(21),
@@ -332,7 +333,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2006,
         category: "console",
         accent_color: "#475569",
-        extensions: &["iso", "pkg", "ps3"],
+        extensions: &["iso", "pkg", "ps3", "7z", "zip"],
         unique_extensions: &["ps3"],
         screenscraper_id: Some(59),
         ra_console_id: None,
@@ -345,7 +346,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2004,
         category: "handheld",
         accent_color: "#0ea5e9",
-        extensions: &["iso", "cso", "chd", "pbp"],
+        extensions: &["iso", "cso", "chd", "pbp", "7z", "zip"],
         unique_extensions: &["cso"],
         screenscraper_id: Some(61),
         ra_console_id: Some(41),
@@ -358,7 +359,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2011,
         category: "handheld",
         accent_color: "#0284c7",
-        extensions: &["vpk", "zip"],
+        extensions: &["vpk", "zip", "7z"],
         unique_extensions: &["vpk"],
         screenscraper_id: Some(62),
         ra_console_id: None,
@@ -372,7 +373,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2001,
         category: "console",
         accent_color: "#22c55e",
-        extensions: &["xiso", "iso"],
+        extensions: &["xiso", "iso", "7z", "zip"],
         unique_extensions: &["xiso"],
         screenscraper_id: Some(32),
         ra_console_id: None,
@@ -385,7 +386,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 2005,
         category: "console",
         accent_color: "#16a34a",
-        extensions: &["iso", "xex", "zar"],
+        extensions: &["iso", "xex", "zar", "7z", "zip"],
         unique_extensions: &["xex", "zar"],
         screenscraper_id: Some(33),
         ra_console_id: None,
@@ -412,7 +413,7 @@ pub const ESDE_SYSTEMS: &[SystemDef] = &[
         release_year: 1988,
         category: "console",
         accent_color: "#ea580c",
-        extensions: &["chd", "cue", "ccd", "m3u"],
+        extensions: &["chd", "cue", "ccd", "m3u", "7z", "zip"],
         unique_extensions: &[],
         screenscraper_id: Some(114),
         ra_console_id: Some(76),
@@ -694,7 +695,372 @@ pub struct ArchiveEntryInfo {
     pub crc32: Option<String>,
 }
 
-fn sevenzip_bin() -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionStrategy {
+    ChdCd,
+    ChdDvd,
+    Rvz,
+    ZipUltra,
+    SevenZipMax,
+    SwitchNszOr7z,
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompressionPolicy {
+    #[allow(dead_code)]
+    pub system_id: &'static str,
+    pub strategy: CompressionStrategy,
+    pub target_ext: &'static str,
+    pub playable_directly: bool,
+    pub is_arcade_set: bool,
+    pub estimated_ratio: f64,
+    pub optimal_extensions: &'static [&'static str],
+    pub skip_extensions: &'static [&'static str],
+    pub profile_id: &'static str,
+}
+
+/// Exhaustive compression policy for all 46 ES-DE systems.
+pub fn compression_policy_for_system(id: &str) -> Option<CompressionPolicy> {
+    let lower = id.to_ascii_lowercase();
+    let policy = match lower.as_str() {
+        // Category A — Optical CD/DVD -> CHD (7 consoles)
+        "psx" => CompressionPolicy {
+            system_id: "psx",
+            strategy: CompressionStrategy::ChdCd,
+            target_ext: "chd",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.42,
+            optimal_extensions: &["chd", "pbp"],
+            skip_extensions: &["m3u"],
+            profile_id: "chd-cd-v5",
+        },
+        "segacd" => CompressionPolicy {
+            system_id: "segacd",
+            strategy: CompressionStrategy::ChdCd,
+            target_ext: "chd",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.45,
+            optimal_extensions: &["chd"],
+            skip_extensions: &["m3u"],
+            profile_id: "chd-cd-v5",
+        },
+        "saturn" => CompressionPolicy {
+            system_id: "saturn",
+            strategy: CompressionStrategy::ChdCd,
+            target_ext: "chd",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.44,
+            optimal_extensions: &["chd"],
+            skip_extensions: &["m3u"],
+            profile_id: "chd-cd-v5",
+        },
+        "dreamcast" => CompressionPolicy {
+            system_id: "dreamcast",
+            strategy: CompressionStrategy::ChdCd,
+            target_ext: "chd",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.48,
+            optimal_extensions: &["chd"],
+            skip_extensions: &["m3u"],
+            profile_id: "chd-cd-v5",
+        },
+        "pcenginecd" => CompressionPolicy {
+            system_id: "pcenginecd",
+            strategy: CompressionStrategy::ChdCd,
+            target_ext: "chd",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.46,
+            optimal_extensions: &["chd"],
+            skip_extensions: &["m3u"],
+            profile_id: "chd-cd-v5",
+        },
+        "ps2" => CompressionPolicy {
+            system_id: "ps2",
+            strategy: CompressionStrategy::ChdDvd,
+            target_ext: "chd",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.38,
+            optimal_extensions: &["chd"],
+            skip_extensions: &["m3u"],
+            profile_id: "chd-dvd-v5",
+        },
+        "psp" => CompressionPolicy {
+            system_id: "psp",
+            strategy: CompressionStrategy::ChdDvd,
+            target_ext: "chd",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.35,
+            optimal_extensions: &["chd", "pbp"],
+            skip_extensions: &["m3u"],
+            profile_id: "chd-dvd-v5",
+        },
+
+        // Category B — GameCube & Wii -> RVZ (2 consoles)
+        "gc" => CompressionPolicy {
+            system_id: "gc",
+            strategy: CompressionStrategy::Rvz,
+            target_ext: "rvz",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.42,
+            optimal_extensions: &["rvz"],
+            skip_extensions: &["m3u", "dol"],
+            profile_id: "rvz-zstd5-v1",
+        },
+        "wii" => CompressionPolicy {
+            system_id: "wii",
+            strategy: CompressionStrategy::Rvz,
+            target_ext: "rvz",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.48,
+            optimal_extensions: &["rvz"],
+            skip_extensions: &["m3u", "wad"],
+            profile_id: "rvz-zstd5-v1",
+        },
+
+        // Category C — Cartridges, Handhelds, Arcade & Computers -> ZIP Deflate Ultra (29 consoles)
+        // Nintendo (9)
+        "nes" | "fds" | "snes" | "n64" | "gb" | "gbc" | "gba" | "nds" | "virtualboy" => {
+            let static_id = match lower.as_str() {
+                "nes" => "nes",
+                "fds" => "fds",
+                "snes" => "snes",
+                "n64" => "n64",
+                "gb" => "gb",
+                "gbc" => "gbc",
+                "gba" => "gba",
+                "nds" => "nds",
+                _ => "virtualboy",
+            };
+            CompressionPolicy {
+                system_id: static_id,
+                strategy: CompressionStrategy::ZipUltra,
+                target_ext: "zip",
+                playable_directly: true,
+                is_arcade_set: false,
+                estimated_ratio: 0.38,
+                optimal_extensions: &["7z"],
+                skip_extensions: &[],
+                profile_id: "zip-ultra-v1",
+            }
+        }
+        // Sega (4)
+        "mastersystem" | "megadrive" | "sega32x" | "gamegear" => {
+            let static_id = match lower.as_str() {
+                "mastersystem" => "mastersystem",
+                "megadrive" => "megadrive",
+                "sega32x" => "sega32x",
+                _ => "gamegear",
+            };
+            CompressionPolicy {
+                system_id: static_id,
+                strategy: CompressionStrategy::ZipUltra,
+                target_ext: "zip",
+                playable_directly: true,
+                is_arcade_set: false,
+                estimated_ratio: 0.36,
+                optimal_extensions: &["7z"],
+                skip_extensions: &[],
+                profile_id: "zip-ultra-v1",
+            }
+        }
+        // NEC / SNK / Bandai (5)
+        "pcengine" | "ngp" | "ngpc" | "wonderswan" | "wonderswancolor" => {
+            let static_id = match lower.as_str() {
+                "pcengine" => "pcengine",
+                "ngp" => "ngp",
+                "ngpc" => "ngpc",
+                "wonderswan" => "wonderswan",
+                _ => "wonderswancolor",
+            };
+            CompressionPolicy {
+                system_id: static_id,
+                strategy: CompressionStrategy::ZipUltra,
+                target_ext: "zip",
+                playable_directly: true,
+                is_arcade_set: false,
+                estimated_ratio: 0.36,
+                optimal_extensions: &["7z"],
+                skip_extensions: &[],
+                profile_id: "zip-ultra-v1",
+            }
+        }
+        // Atari (4)
+        "atari2600" | "atari7800" | "atarilynx" | "atarijaguar" => {
+            let static_id = match lower.as_str() {
+                "atari2600" => "atari2600",
+                "atari7800" => "atari7800",
+                "atarilynx" => "atarilynx",
+                _ => "atarijaguar",
+            };
+            CompressionPolicy {
+                system_id: static_id,
+                strategy: CompressionStrategy::ZipUltra,
+                target_ext: "zip",
+                playable_directly: true,
+                is_arcade_set: false,
+                estimated_ratio: 0.35,
+                optimal_extensions: &["7z"],
+                skip_extensions: &[],
+                profile_id: "zip-ultra-v1",
+            }
+        }
+        // Arcade sets (4) — existing Deflate zips excluded by default, .chd strictly ignored
+        "arcade" | "fbneo" | "mame" | "neogeo" => {
+            let static_id = match lower.as_str() {
+                "arcade" => "arcade",
+                "fbneo" => "fbneo",
+                "mame" => "mame",
+                _ => "neogeo",
+            };
+            CompressionPolicy {
+                system_id: static_id,
+                strategy: CompressionStrategy::ZipUltra,
+                target_ext: "zip",
+                playable_directly: true,
+                is_arcade_set: true,
+                estimated_ratio: 0.25,
+                optimal_extensions: &["7z"],
+                skip_extensions: &["chd"],
+                profile_id: "zip-ultra-v1",
+            }
+        }
+        // Computers (3)
+        "amiga" => CompressionPolicy {
+            system_id: "amiga",
+            strategy: CompressionStrategy::ZipUltra,
+            target_ext: "zip",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.45,
+            optimal_extensions: &["7z", "lha", "adz", "dms"],
+            skip_extensions: &["lha", "adz", "dms"],
+            profile_id: "zip-ultra-v1",
+        },
+        "c64" | "msx" => {
+            let static_id = if lower == "c64" { "c64" } else { "msx" };
+            CompressionPolicy {
+                system_id: static_id,
+                strategy: CompressionStrategy::ZipUltra,
+                target_ext: "zip",
+                playable_directly: true,
+                is_arcade_set: false,
+                estimated_ratio: 0.40,
+                optimal_extensions: &["7z"],
+                skip_extensions: &[],
+                profile_id: "zip-ultra-v1",
+            }
+        }
+
+        // Category D — Modern consoles not playable in .zip -> 7z LZMA2 max or native (7 consoles)
+        "switch" => CompressionPolicy {
+            system_id: "switch",
+            strategy: CompressionStrategy::SwitchNszOr7z,
+            target_ext: "7z",
+            playable_directly: false,
+            is_arcade_set: false,
+            estimated_ratio: 0.28,
+            optimal_extensions: &["nsz", "xcz", "7z"],
+            skip_extensions: &["nro"],
+            profile_id: "7z-lzma2-ultra-v1",
+        },
+        "wiiu" => CompressionPolicy {
+            system_id: "wiiu",
+            strategy: CompressionStrategy::SevenZipMax,
+            target_ext: "7z",
+            playable_directly: false,
+            is_arcade_set: false,
+            estimated_ratio: 0.32,
+            optimal_extensions: &["wua", "7z"],
+            skip_extensions: &[],
+            profile_id: "7z-lzma2-ultra-v1",
+        },
+        "n3ds" => CompressionPolicy {
+            system_id: "n3ds",
+            strategy: CompressionStrategy::SevenZipMax,
+            target_ext: "7z",
+            playable_directly: false,
+            is_arcade_set: false,
+            estimated_ratio: 0.35,
+            optimal_extensions: &["7z"],
+            skip_extensions: &["3dsx"],
+            profile_id: "7z-lzma2-ultra-v1",
+        },
+        "ps3" => CompressionPolicy {
+            system_id: "ps3",
+            strategy: CompressionStrategy::SevenZipMax,
+            target_ext: "7z",
+            playable_directly: false,
+            is_arcade_set: false,
+            estimated_ratio: 0.28,
+            optimal_extensions: &["7z"],
+            skip_extensions: &[],
+            profile_id: "7z-lzma2-ultra-v1",
+        },
+        "psvita" => CompressionPolicy {
+            system_id: "psvita",
+            strategy: CompressionStrategy::SevenZipMax,
+            target_ext: "7z",
+            playable_directly: false,
+            is_arcade_set: false,
+            estimated_ratio: 0.22,
+            optimal_extensions: &["7z"],
+            // .vpk is kept intact by default (directly installable on Vita3K), opt-in via include_vita_vpk
+            skip_extensions: &["vpk"],
+            profile_id: "7z-lzma2-ultra-v1",
+        },
+        "xbox" => CompressionPolicy {
+            system_id: "xbox",
+            strategy: CompressionStrategy::SevenZipMax,
+            target_ext: "7z",
+            playable_directly: false,
+            is_arcade_set: false,
+            estimated_ratio: 0.34,
+            optimal_extensions: &["7z"],
+            skip_extensions: &[],
+            profile_id: "7z-lzma2-ultra-v1",
+        },
+        "xbox360" => CompressionPolicy {
+            system_id: "xbox360",
+            strategy: CompressionStrategy::SevenZipMax,
+            target_ext: "7z",
+            playable_directly: false,
+            is_arcade_set: false,
+            estimated_ratio: 0.30,
+            optimal_extensions: &["zar", "7z"],
+            skip_extensions: &[],
+            profile_id: "7z-lzma2-ultra-v1",
+        },
+
+        // Category E — Excluded (1 console)
+        "pico8" => CompressionPolicy {
+            system_id: "pico8",
+            strategy: CompressionStrategy::Skip,
+            target_ext: "",
+            playable_directly: true,
+            is_arcade_set: false,
+            estimated_ratio: 0.0,
+            optimal_extensions: &["p8", "png"],
+            skip_extensions: &["p8", "png"],
+            profile_id: "skip",
+        },
+
+        _ => return None,
+    };
+    Some(policy)
+}
+
+pub(crate) fn sevenzip_bin() -> &'static str {
     if Path::new("/usr/bin/7zz").exists() {
         "7zz"
     } else {
@@ -702,31 +1068,77 @@ fn sevenzip_bin() -> &'static str {
     }
 }
 
-/// Inspect `.zip`, `.7z`, `.rar` contents via `7zz`/`7z l -slt` without extracting the archive.
-/// Returns list of files inside (with their uncompressed CRC32!).
-pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
-    let output = match Command::new(sevenzip_bin())
+/// Inspect `.zip`, `.7z`, `.rar` contents via `7zz`/`7z l -slt` without extracting the archive,
+/// returning a detailed French error if the archive is empty, password-protected, corrupted or truncated.
+pub fn inspect_archive_checked(archive_path: &Path) -> Result<Vec<ArchiveEntryInfo>, String> {
+    let meta = std::fs::metadata(archive_path)
+        .map_err(|e| format!("Impossible de lire l'archive : {}", e))?;
+    if meta.len() == 0 {
+        return Err("Archive vide (0 octet)".to_string());
+    }
+
+    let output = Command::new(sevenzip_bin())
         .arg("l")
         .arg("-slt")
-        .arg("-ba")
+        .arg("-p")
         .arg(archive_path)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
+        .map_err(|e| format!("Impossible d'exécuter l'inspecteur d'archive (7z/7zz) : {}", e))?;
 
-    let text = String::from_utf8_lossy(&output.stdout);
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    let combined_lower = format!("{}\n{}", stderr_text, stdout_text).to_lowercase();
+
+    // Detect password-protected archives first (7z may exit non-zero with header encryption, or 0 with Encrypted = +)
+    if combined_lower.contains("wrong password")
+        || combined_lower.contains("enter password")
+        || combined_lower.contains("cannot open encrypted archive")
+        || combined_lower.contains("can not open encrypted archive")
+    {
+        return Err("Archive protégée par mot de passe (non prise en charge)".to_string());
+    }
+
+    // Detect truncation, corruption, or non-archive files from stdout/stderr or exit code
+    if combined_lower.contains("unexpected end") {
+        return Err("Archive tronquée ou incomplète (fin de fichier inattendue)".to_string());
+    }
+    if combined_lower.contains("can not open the file as archive")
+        || combined_lower.contains("cannot open the file as")
+        || combined_lower.contains("is not archive")
+    {
+        return Err("Fichier non reconnu comme une archive valide ou en-tête corrompu".to_string());
+    }
+    if combined_lower.contains("headers error") {
+        return Err("Archive corrompue (erreur d'en-têtes)".to_string());
+    }
+    if combined_lower.contains("data error") || combined_lower.contains("crc failed") {
+        return Err("Archive corrompue (erreur de données ou CRC invalide)".to_string());
+    }
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        return Err(format!("Archive corrompue ou illisible (code de sortie {})", code));
+    }
+
+    // Parse entries section (after the "----------" separator line)
+    let mut in_entries = false;
     let mut entries = Vec::new();
     let mut cur_path: Option<String> = None;
     let mut cur_size: u64 = 0;
     let mut cur_crc: Option<String> = None;
     let mut is_folder = false;
+    let mut any_encrypted = false;
 
-    for line in text.lines() {
+    for line in stdout_text.lines() {
         let trimmed = line.trim();
+        if !in_entries {
+            if trimmed == "----------" {
+                in_entries = true;
+            }
+            continue;
+        }
         if trimmed.is_empty() {
             if let Some(p) = cur_path.take() {
                 if !is_folder && !p.is_empty() {
@@ -752,7 +1164,18 @@ pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
                 cur_crc = Some(c);
             }
         } else if let Some(v) = trimmed.strip_prefix("Folder = ") {
-            is_folder = v == "+";
+            if v == "+" {
+                is_folder = true;
+            }
+        } else if let Some(v) = trimmed.strip_prefix("Attributes = ") {
+            // In .7z archives, 7z/7zz omits "Folder = +" and signals directories via "Attributes = D..."
+            if v.starts_with('D') || v.starts_with('d') {
+                is_folder = true;
+            }
+        } else if let Some(v) = trimmed.strip_prefix("Encrypted = ") {
+            if v.trim() == "+" {
+                any_encrypted = true;
+            }
         }
     }
     if let Some(p) = cur_path {
@@ -764,7 +1187,21 @@ pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
             });
         }
     }
-    entries
+
+    if any_encrypted {
+        return Err("Archive protégée par mot de passe (fichiers chiffrés)".to_string());
+    }
+    if entries.is_empty() {
+        return Err("Archive vide (aucun fichier trouvé à l'intérieur)".to_string());
+    }
+
+    Ok(entries)
+}
+
+/// Inspect `.zip`, `.7z`, `.rar` contents via `7zz`/`7z l -slt` without extracting the archive.
+/// Returns list of files inside (with their uncompressed CRC32!).
+pub fn inspect_archive_entries(archive_path: &Path) -> Vec<ArchiveEntryInfo> {
+    inspect_archive_checked(archive_path).unwrap_or_default()
 }
 
 /// Extract only the first `max_bytes` of a specific file inside an archive into memory using `7z e -so`.
@@ -1310,4 +1747,132 @@ pub fn detect_system_local(
     }
 
     (None, candidates, inner_crc32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_inspect_archive_checked_valid_corrupt_truncated_empty() {
+        let base = std::env::temp_dir().join(format!("romvault_test_arch_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Valid ZIP created via zip crate
+        let valid_zip = base.join("valid.zip");
+        {
+            let f = std::fs::File::create(&valid_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("mario.nes", opts).unwrap();
+            let mut payload = b"NES\x1a".to_vec();
+            payload.extend_from_slice(&vec![0xAB; 256]);
+            zw.write_all(&payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let entries = inspect_archive_checked(&valid_zip).expect("valid zip should pass");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "mario.nes");
+        assert_eq!(entries[0].size, 260);
+        assert!(entries[0].crc32.is_some());
+
+        // 2. Truncated ZIP (cut in half)
+        let truncated_zip = base.join("truncated.zip");
+        let full_bytes = std::fs::read(&valid_zip).unwrap();
+        std::fs::write(&truncated_zip, &full_bytes[..full_bytes.len() / 2]).unwrap();
+        let trunc_err = inspect_archive_checked(&truncated_zip)
+            .expect_err("truncated zip must fail integrity check");
+        assert!(
+            trunc_err.to_lowercase().contains("tronqu")
+                || trunc_err.to_lowercase().contains("corromp")
+                || trunc_err.to_lowercase().contains("incompl"),
+            "unexpected truncated error: {}",
+            trunc_err
+        );
+
+        // 3. Corrupt / non-archive .zip and .7z
+        let corrupt_zip = base.join("corrupt.zip");
+        std::fs::write(&corrupt_zip, b"not a zip archive at all 1234567890").unwrap();
+        assert!(inspect_archive_checked(&corrupt_zip).is_err());
+
+        let corrupt_7z = base.join("corrupt.7z");
+        std::fs::write(&corrupt_7z, b"7z\xbc\xaf\x27\x1cCORRUPTED_HEADER_BYTES").unwrap();
+        assert!(inspect_archive_checked(&corrupt_7z).is_err());
+
+        // 4. Empty ZIP (0 files inside)
+        let empty_zip = base.join("empty.zip");
+        {
+            let f = std::fs::File::create(&empty_zip).unwrap();
+            let zw = zip::ZipWriter::new(f);
+            zw.finish().unwrap();
+        }
+        let empty_err =
+            inspect_archive_checked(&empty_zip).expect_err("empty zip must be rejected");
+        assert!(empty_err.to_lowercase().contains("vide"), "got: {}", empty_err);
+
+        // 5. Zero-byte file
+        let zero_zip = base.join("zero.zip");
+        std::fs::write(&zero_zip, b"").unwrap();
+        assert!(inspect_archive_checked(&zero_zip).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_all_46_systems_have_explicit_compression_policy() {
+        assert_eq!(ESDE_SYSTEMS.len(), 46, "Expected 46 ES-DE systems");
+
+        let mut chd_cd = 0;
+        let mut chd_dvd = 0;
+        let mut rvz = 0;
+        let mut zip_ultra = 0;
+        let mut sevenzip_max = 0;
+        let mut switch_nsz = 0;
+        let mut skip = 0;
+
+        for sys in ESDE_SYSTEMS {
+            let policy = compression_policy_for_system(sys.id)
+                .unwrap_or_else(|| panic!("Missing compression policy for system '{}'", sys.id));
+            assert_eq!(policy.system_id, sys.id);
+            match policy.strategy {
+                CompressionStrategy::ChdCd => chd_cd += 1,
+                CompressionStrategy::ChdDvd => chd_dvd += 1,
+                CompressionStrategy::Rvz => rvz += 1,
+                CompressionStrategy::ZipUltra => zip_ultra += 1,
+                CompressionStrategy::SevenZipMax => sevenzip_max += 1,
+                CompressionStrategy::SwitchNszOr7z => switch_nsz += 1,
+                CompressionStrategy::Skip => skip += 1,
+            }
+            // unique_extensions must never contain generic archive formats
+            assert!(
+                !sys.unique_extensions.contains(&"zip") && !sys.unique_extensions.contains(&"7z"),
+                "System '{}' must not have zip/7z in unique_extensions",
+                sys.id
+            );
+        }
+
+        assert_eq!(chd_cd, 5);
+        assert_eq!(chd_dvd, 2);
+        assert_eq!(rvz, 2);
+        assert_eq!(zip_ultra, 29);
+        assert_eq!(sevenzip_max, 6);
+        assert_eq!(switch_nsz, 1);
+        assert_eq!(skip, 1);
+        assert_eq!(
+            chd_cd + chd_dvd + rvz + zip_ultra + sevenzip_max + switch_nsz + skip,
+            46
+        );
+
+        // Verify modern & optical consoles accept zip and 7z in extensions
+        for id in [
+            "wiiu", "n3ds", "ps3", "psvita", "xbox", "xbox360", "gc", "wii", "segacd", "saturn",
+            "dreamcast", "psx", "ps2", "psp", "pcenginecd",
+        ] {
+            let sys = find_system(id).unwrap();
+            assert!(sys.extensions.contains(&"7z"), "{} should include 7z", id);
+            assert!(sys.extensions.contains(&"zip"), "{} should include zip", id);
+        }
+    }
 }

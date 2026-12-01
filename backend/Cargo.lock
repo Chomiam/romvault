@@ -1788,6 +1788,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonwebtoken",
+ "libc",
  "md-5",
  "mime_guess",
  "qrcode",

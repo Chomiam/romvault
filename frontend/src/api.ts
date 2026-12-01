@@ -1,10 +1,16 @@
 import type {
   AdminOverview,
+  AnalyzeRequest,
+  AnalyzeResponse,
   AppSettings,
   AuditLogEntry,
   AuthStatus,
+  CandidatesResponse,
+  CompressionBatchState,
+  CompressionToolsStatus,
   ConsoleSummary,
   DashboardStats,
+  DockerUpdateStatus,
   FsStatus,
   Game,
   GameDetailResponse,
@@ -18,6 +24,10 @@ import type {
   ScrapeMode,
   ScrapeOverviewResponse,
   ScreenScraperTestResult,
+  StagingCleanupReport,
+  StagingStatus,
+  StartCompressionRequest,
+  StorageOverviewResponse,
   TotpSetupResponse,
   TotpVerifyResponse,
   UpdateSettingsPayload,
@@ -56,6 +66,47 @@ export function formatBytes(bytes: number): string {
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const val = bytes / Math.pow(1024, i);
   return `${val.toFixed(i === 0 ? 0 : val >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+export interface UploadChunkOptions {
+  signal?: AbortSignal;
+  onRetry?: (attempt: number, maxAttempts: number, reason: string) => void;
+  onJobCreated?: (jobId: string) => void;
+  chunkTimeoutMs?: number;
+}
+
+class ChunkHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ChunkHttpError';
+    this.status = status;
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Envoi annulé par l’utilisateur', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Envoi annulé par l’utilisateur', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export const api = {
@@ -298,16 +349,31 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/import/jobs/${id}`, { method: 'DELETE' }),
   clearFinishedJobs: () =>
     apiFetch<{ ok: boolean }>('/api/import/jobs/clear', { method: 'POST' }),
+  getStagingStatus: () => apiFetch<StagingStatus>('/api/import/staging/status'),
+  cleanupStaging: () =>
+    apiFetch<StagingCleanupReport>('/api/import/staging/cleanup', { method: 'POST' }),
 
   uploadFileChunked: async (
     file: File,
     systemId: string | null,
-    onProgress: (loaded: number, total: number) => void
+    onProgress: (loaded: number, total: number) => void,
+    options?: UploadChunkOptions
   ): Promise<ImportJob> => {
+    if (!file || file.size <= 0) {
+      throw new Error('Fichier vide (0 octet) — transfert refusé');
+    }
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw new DOMException('Envoi annulé par l’utilisateur', 'AbortError');
+    }
+
     const CHUNK_SIZE = 32 * 1024 * 1024; // 32 MiB per chunk (no 4GB browser/proxy limit!)
+    const MAX_ATTEMPTS = 3;
+    const chunkTimeoutMs = options?.chunkTimeoutMs ?? 120_000;
 
     const initRes = await apiFetch<{ job_id: string }>('/api/import/chunk/init', {
       method: 'POST',
+      signal,
       body: JSON.stringify({
         filename: file.name,
         total_size: file.size,
@@ -316,53 +382,123 @@ export const api = {
     });
 
     const jobId = initRes.job_id;
+    options?.onJobCreated?.(jobId);
+
     let offset = 0;
+    let completed = false;
 
-    while (offset < file.size) {
-      const end = Math.min(offset + CHUNK_SIZE, file.size);
-      const blob = file.slice(offset, end);
-
-      let attempt = 0;
-      let sent = false;
-      while (!sent) {
-        try {
-          await new Promise<void>((resolve, reject) => {
-            const xhr = new XMLHttpRequest();
-            xhr.upload.onprogress = (ev) => {
-              if (ev.lengthComputable) {
-                onProgress(Math.min(offset + ev.loaded, file.size), file.size);
-              }
-            };
-            xhr.onload = () => {
-              if (xhr.status >= 200 && xhr.status < 300) {
-                resolve();
-              } else {
-                reject(new Error(`Erreur bloc (${xhr.status})`));
-              }
-            };
-            xhr.onerror = () => reject(new Error('Erreur réseau sur le bloc'));
-            xhr.open('PUT', `/api/import/chunk/${jobId}`);
-            xhr.withCredentials = true;
-            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-            xhr.send(blob);
-          });
-          sent = true;
-        } catch (err) {
-          attempt += 1;
-          if (attempt >= 3) {
-            throw err;
-          }
-          await new Promise((r) => setTimeout(r, 800 * attempt));
+    try {
+      while (offset < file.size) {
+        if (signal?.aborted) {
+          throw new DOMException('Envoi annulé par l’utilisateur', 'AbortError');
         }
+        const end = Math.min(offset + CHUNK_SIZE, file.size);
+        const blob = file.slice(offset, end);
+
+        let attempt = 0;
+        let sent = false;
+        while (!sent) {
+          try {
+            await new Promise<void>((resolve, reject) => {
+              if (signal?.aborted) {
+                reject(new DOMException('Envoi annulé par l’utilisateur', 'AbortError'));
+                return;
+              }
+              const xhr = new XMLHttpRequest();
+              xhr.timeout = chunkTimeoutMs;
+
+              const onAbort = () => {
+                xhr.abort();
+              };
+              const cleanup = () => {
+                signal?.removeEventListener('abort', onAbort);
+              };
+              signal?.addEventListener('abort', onAbort, { once: true });
+
+              xhr.upload.onprogress = (ev) => {
+                if (ev.lengthComputable) {
+                  onProgress(Math.min(offset + ev.loaded, file.size), file.size);
+                }
+              };
+              xhr.onload = () => {
+                cleanup();
+                if (xhr.status >= 200 && xhr.status < 300) {
+                  resolve();
+                } else {
+                  let msg = `Erreur bloc (HTTP ${xhr.status})`;
+                  try {
+                    const parsed = JSON.parse(xhr.responseText);
+                    if (parsed?.error) msg = parsed.error;
+                  } catch {
+                    // ignore JSON parse failure
+                  }
+                  reject(new ChunkHttpError(msg, xhr.status));
+                }
+              };
+              xhr.onerror = () => {
+                cleanup();
+                reject(new Error('Erreur réseau sur le bloc'));
+              };
+              xhr.ontimeout = () => {
+                cleanup();
+                reject(new Error('Délai dépassé sur le bloc (120s)'));
+              };
+              xhr.onabort = () => {
+                cleanup();
+                reject(new DOMException('Envoi annulé par l’utilisateur', 'AbortError'));
+              };
+              xhr.open('PUT', `/api/import/chunk/${jobId}?offset=${offset}`);
+              xhr.withCredentials = true;
+              xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+              xhr.send(blob);
+            });
+            sent = true;
+          } catch (err) {
+            if (isAbortError(err)) {
+              throw err;
+            }
+            // Do not retry non-transient client/storage errors (e.g. 400, 403, 404, 409, 507)
+            if (
+              err instanceof ChunkHttpError &&
+              (err.status === 400 ||
+                err.status === 401 ||
+                err.status === 403 ||
+                err.status === 404 ||
+                err.status === 409 ||
+                err.status === 507)
+            ) {
+              throw err;
+            }
+            attempt += 1;
+            if (attempt >= MAX_ATTEMPTS) {
+              throw err;
+            }
+            const reason = err instanceof Error ? err.message : 'Connexion interrompue';
+            options?.onRetry?.(attempt + 1, MAX_ATTEMPTS, reason);
+            await sleepWithSignal(1000 * attempt, signal);
+          }
+        }
+
+        offset = end;
+        onProgress(offset, file.size);
       }
 
-      offset = end;
-      onProgress(offset, file.size);
+      const finalJob = await apiFetch<ImportJob>(`/api/import/chunk/${jobId}/complete`, {
+        method: 'POST',
+        signal,
+      });
+      completed = true;
+      return finalJob;
+    } catch (err) {
+      if (!completed && jobId) {
+        // Best-effort server cleanup so partial files NEVER remain in /data/staging
+        fetch(`/api/import/jobs/${jobId}`, {
+          method: 'DELETE',
+          credentials: 'include',
+        }).catch(() => {});
+      }
+      throw err;
     }
-
-    return apiFetch<ImportJob>(`/api/import/chunk/${jobId}/complete`, {
-      method: 'POST',
-    });
   },
 
   // Settings & Config
@@ -434,4 +570,72 @@ export const api = {
     ),
   dismissScrapeBatch: () =>
     apiFetch<ScrapeBatchState>('/api/scraper/dismiss', { method: 'POST' }),
+
+  // System Docker Updater (Admin only)
+  getUpdateStatus: () => apiFetch<DockerUpdateStatus>('/api/system/update/status'),
+  checkForUpdate: () =>
+    apiFetch<DockerUpdateStatus>('/api/system/update/check', { method: 'POST' }),
+  applyDockerUpdate: () =>
+    apiFetch<DockerUpdateStatus>('/api/system/update/apply', { method: 'POST' }),
+
+  // Storage & Smart Compression
+  getStorageOverview: (refresh?: boolean) =>
+    apiFetch<StorageOverviewResponse>(`/api/storage/overview${refresh ? '?refresh=1' : ''}`),
+  getStorageTools: (refresh?: boolean) =>
+    apiFetch<CompressionToolsStatus>(`/api/storage/tools${refresh ? '?refresh=1' : ''}`),
+  getStorageCandidates: (params?: {
+    system?: string;
+    status?: string;
+    kind?: string;
+    reason?: string;
+    include_deflate_recompress?: boolean;
+    include_arcade_recompress?: boolean;
+    include_vita_vpk?: boolean;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.system && params.system !== 'all') qs.set('system', params.system);
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.kind && params.kind !== 'all') qs.set('kind', params.kind);
+    if (params?.reason && params.reason !== 'all') qs.set('reason', params.reason);
+    if (params?.include_deflate_recompress !== undefined) {
+      qs.set('include_deflate_recompress', String(params.include_deflate_recompress));
+    }
+    if (params?.include_arcade_recompress !== undefined) {
+      qs.set('include_arcade_recompress', String(params.include_arcade_recompress));
+    }
+    if (params?.include_vita_vpk !== undefined) {
+      qs.set('include_vita_vpk', String(params.include_vita_vpk));
+    }
+    if (params?.search && params.search.trim().length > 0) {
+      qs.set('search', params.search.trim());
+    }
+    const query = qs.toString();
+    return apiFetch<CandidatesResponse>(`/api/storage/candidates${query ? `?${query}` : ''}`);
+  },
+  analyzeStorage: (payload?: AnalyzeRequest) =>
+    apiFetch<AnalyzeResponse>('/api/storage/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  getCompressionStatus: () => apiFetch<CompressionBatchState>('/api/compression/status'),
+  startCompressionBatch: (payload: StartCompressionRequest) =>
+    apiFetch<{ ok: boolean; queued: number; message?: string; state?: CompressionBatchState }>(
+      '/api/compression/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  togglePauseCompression: () =>
+    apiFetch<CompressionBatchState>('/api/compression/pause', { method: 'POST' }),
+  cancelCompressionBatch: () =>
+    apiFetch<CompressionBatchState>('/api/compression/cancel', { method: 'POST' }),
+  retryCompressionErrors: () =>
+    apiFetch<{ ok: boolean; queued: number; message?: string; state?: CompressionBatchState }>(
+      '/api/compression/retry-errors',
+      { method: 'POST' }
+    ),
+  dismissCompressionBatch: () =>
+    apiFetch<CompressionBatchState>('/api/compression/dismiss', { method: 'POST' }),
 };
