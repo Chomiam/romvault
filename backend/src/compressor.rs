@@ -3370,8 +3370,8 @@ pub async fn compress_single_candidate(
                 "-f".to_string(),
             ];
             if tools.chdman.supports_createdvd {
-                // MAME >= 0.255 supports `-j <threads>` to cap CPU usage
-                args.push("-j".to_string());
+                // MAME chdman uses `-np` (`--numprocessors`) to cap CPU threads
+                args.push("-np".to_string());
                 args.push(cpu_cfg.max_threads.to_string());
             }
             if use_dvd && candidate.system_id == "psp" {
