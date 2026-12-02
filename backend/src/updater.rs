@@ -351,6 +351,7 @@ pub fn parse_www_authenticate_bearer(header: &str) -> Option<BearerChallenge> {
 pub fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pos = 0;
+    let mut saw_terminator = false;
 
     while pos < raw.len() {
         let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
@@ -364,7 +365,8 @@ pub fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         pos += crlf_rel + 2;
 
         if chunk_size == 0 {
-            return Ok(out);
+            saw_terminator = true;
+            break;
         }
 
         if pos + chunk_size > raw.len() {
@@ -380,6 +382,10 @@ pub fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         } else {
             return Err("Encodage chunked invalide : CRLF manquant après bloc".to_string());
         }
+    }
+
+    if !saw_terminator {
+        return Err("Encodage chunked tronqué : bloc terminal manquant".to_string());
     }
 
     Ok(out)
@@ -501,6 +507,7 @@ async fn read_body_complete(
 
     if hdrs.chunked {
         let mut raw = Vec::new();
+        let mut saw_terminator = false;
         loop {
             let mut size_line = String::new();
             let n = reader
@@ -520,6 +527,7 @@ async fn read_body_complete(
             raw.extend_from_slice(trimmed.as_bytes());
             raw.extend_from_slice(b"\r\n");
             if chunk_size == 0 {
+                saw_terminator = true;
                 raw.extend_from_slice(b"\r\n");
                 break;
             }
@@ -533,6 +541,9 @@ async fn read_body_complete(
             // Consume trailing CRLF after chunk payload
             let mut crlf = String::new();
             let _ = reader.read_line(&mut crlf).await;
+        }
+        if !saw_terminator {
+            return Err("Réponse HTTP chunked Docker tronquée avant le bloc terminal".to_string());
         }
         return decode_chunked_body(&raw);
     }
@@ -967,6 +978,7 @@ where
     };
 
     if hdrs.chunked {
+        let mut saw_terminator = false;
         loop {
             let mut size_line = String::new();
             let n = tokio::time::timeout(
@@ -988,6 +1000,7 @@ where
             let mut remaining = usize::from_str_radix(size_hex, 16)
                 .map_err(|e| format!("Taille chunk Docker pull invalide '{}': {}", size_hex, e))?;
             if remaining == 0 {
+                saw_terminator = true;
                 break;
             }
 
@@ -1012,6 +1025,12 @@ where
             // Consume trailing CRLF after chunk payload
             let mut crlf = String::new();
             let _ = reader.read_line(&mut crlf).await;
+        }
+        if !saw_terminator {
+            return Err(
+                "Flux Docker pull interrompu prématurément (fin de flux chunked manquante)"
+                    .to_string(),
+            );
         }
     } else {
         let mut tmp = [0u8; 4096];
@@ -1632,6 +1651,13 @@ pub async fn check_for_updates(state: Arc<AppState>) -> UpdateState {
 // Container recreation payload builder & self-update helper
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraNetworkAttachment {
+    pub name: String,
+    #[serde(default)]
+    pub endpoint_config: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingUpdatePlan {
     pub old_container_id: String,
@@ -1640,7 +1666,35 @@ pub struct PendingUpdatePlan {
     pub remote_digest: Option<String>,
     pub create_payload: serde_json::Value,
     #[serde(default)]
-    pub extra_networks: Vec<String>,
+    pub extra_networks: Vec<ExtraNetworkAttachment>,
+}
+
+fn build_endpoint_config(
+    net_val: &serde_json::Value,
+    old_id: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut ep = serde_json::Map::new();
+    if let Some(ipam) = net_val.get("IPAMConfig").filter(|v| !v.is_null()) {
+        ep.insert("IPAMConfig".to_string(), ipam.clone());
+    }
+    if let Some(links) = net_val.get("Links").filter(|v| !v.is_null()) {
+        ep.insert("Links".to_string(), links.clone());
+    }
+    if let Some(aliases) = net_val.get("Aliases").and_then(|v| v.as_array()) {
+        let filtered: Vec<serde_json::Value> = aliases
+            .iter()
+            .filter(|a| {
+                a.as_str()
+                    .map(|s| old_id.is_empty() || !old_id.starts_with(s))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            ep.insert("Aliases".to_string(), serde_json::Value::Array(filtered));
+        }
+    }
+    ep
 }
 
 /// Builds a Docker Engine `POST /containers/create` JSON payload preserving the container's
@@ -1650,7 +1704,7 @@ pub struct PendingUpdatePlan {
 pub fn build_recreate_payload(
     container_json: &serde_json::Value,
     new_image: &str,
-) -> Result<(serde_json::Value, Vec<String>), String> {
+) -> Result<(serde_json::Value, Vec<ExtraNetworkAttachment>), String> {
     let old_id = container_json
         .get("Id")
         .and_then(|v| v.as_str())
@@ -1666,6 +1720,18 @@ pub fn build_recreate_payload(
         "Image".to_string(),
         serde_json::Value::String(new_image.to_string()),
     );
+
+    // Strip image build metadata env vars so the recreated container inherits the new image's values
+    if let Some(env_arr) = payload.get_mut("Env").and_then(|v| v.as_array_mut()) {
+        env_arr.retain(|entry| {
+            let Some(s) = entry.as_str() else {
+                return true;
+            };
+            !s.starts_with("ROMVAULT_VERSION=")
+                && !s.starts_with("ROMVAULT_GIT_SHA=")
+                && !s.starts_with("ROMVAULT_BUILD_TIME=")
+        });
+    }
 
     // If Hostname is Docker's auto-generated short container ID, drop it so the new container gets its own ID
     if let Some(hostname) = payload.get("Hostname").and_then(|v| v.as_str()) {
@@ -1686,7 +1752,7 @@ pub fn build_recreate_payload(
     }
 
     // Preserve attached networks cleanly (filtering ephemeral IP/MAC/old-ID aliases)
-    let mut extra_networks: Vec<String> = Vec::new();
+    let mut extra_networks: Vec<ExtraNetworkAttachment> = Vec::new();
     if let Some(nets) = container_json
         .pointer("/NetworkSettings/Networks")
         .and_then(|v| v.as_object())
@@ -1700,31 +1766,14 @@ pub fn build_recreate_payload(
 
             let mut endpoints = serde_json::Map::new();
             for (net_name, net_val) in nets {
+                let ep = build_endpoint_config(net_val, old_id);
                 if net_name == &primary_key {
-                    let mut ep = serde_json::Map::new();
-                    if let Some(ipam) = net_val.get("IPAMConfig").filter(|v| !v.is_null()) {
-                        ep.insert("IPAMConfig".to_string(), ipam.clone());
-                    }
-                    if let Some(links) = net_val.get("Links").filter(|v| !v.is_null()) {
-                        ep.insert("Links".to_string(), links.clone());
-                    }
-                    if let Some(aliases) = net_val.get("Aliases").and_then(|v| v.as_array()) {
-                        let filtered: Vec<serde_json::Value> = aliases
-                            .iter()
-                            .filter(|a| {
-                                a.as_str()
-                                    .map(|s| old_id.is_empty() || !old_id.starts_with(s))
-                                    .unwrap_or(false)
-                            })
-                            .cloned()
-                            .collect();
-                        if !filtered.is_empty() {
-                            ep.insert("Aliases".to_string(), serde_json::Value::Array(filtered));
-                        }
-                    }
                     endpoints.insert(net_name.clone(), serde_json::Value::Object(ep));
                 } else {
-                    extra_networks.push(net_name.clone());
+                    extra_networks.push(ExtraNetworkAttachment {
+                        name: net_name.clone(),
+                        endpoint_config: serde_json::Value::Object(ep),
+                    });
                 }
             }
 
@@ -2069,13 +2118,25 @@ pub async fn run_self_update_helper() -> Result<(), String> {
         "/containers/{}/stop?t=15",
         urlencoding::encode(&plan.old_container_id)
     );
-    let (stop_status, stop_body) = docker_request(&docker_socket, "POST", &stop_path, None, &[]).await?;
+    let (stop_status, stop_body) =
+        match docker_request(&docker_socket, "POST", &stop_path, None, &[]).await {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("Échec requête arrêt ancien conteneur : {}", e);
+                let _ = std::fs::write(data_dir.join("last_update_error.txt"), &msg);
+                let _ = std::fs::remove_file(&pending_path);
+                return Err(msg);
+            }
+        };
     if stop_status != 204 && stop_status != 304 && stop_status != 200 {
-        return Err(format!(
+        let msg = format!(
             "Échec arrêt ancien conteneur (HTTP {}) : {}",
             stop_status,
             stop_body.trim()
-        ));
+        );
+        let _ = std::fs::write(data_dir.join("last_update_error.txt"), &msg);
+        let _ = std::fs::remove_file(&pending_path);
+        return Err(msg);
     }
 
     // 2. Rename old container to backup
@@ -2197,10 +2258,18 @@ pub async fn run_self_update_helper() -> Result<(), String> {
 
     // Re-attach any additional networks if the original container belonged to multiple networks
     for net in &plan.extra_networks {
-        let conn_path = format!("/networks/{}/connect", urlencoding::encode(net));
-        let conn_body = serde_json::json!({ "Container": new_id }).to_string();
+        let conn_path = format!("/networks/{}/connect", urlencoding::encode(&net.name));
+        let mut body = serde_json::json!({ "Container": new_id });
+        if net
+            .endpoint_config
+            .as_object()
+            .map_or(false, |m| !m.is_empty())
+        {
+            body["EndpointConfig"] = net.endpoint_config.clone();
+        }
+        let conn_body = body.to_string();
         if let Err(e) = docker_request(&docker_socket, "POST", &conn_path, Some(&conn_body), &[]).await {
-            warn!("Could not attach extra network '{}': {}", net, e);
+            warn!("Could not attach extra network '{}': {}", net.name, e);
         }
     }
 
@@ -2328,8 +2397,45 @@ pub async fn run_self_update_helper() -> Result<(), String> {
 // Axum HTTP handlers (AdminUser only)
 // ---------------------------------------------------------------------------
 
-pub async fn get_update_status(_admin: AdminUser) -> impl IntoResponse {
+pub async fn get_update_status(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
     let shared = get_shared_state();
+    let needs_recovery_check = {
+        let st = shared.read().await;
+        st.status == "restarting"
+    };
+    if needs_recovery_check {
+        let err_file = state.config.data_dir.join("last_update_error.txt");
+        let file_err = std::fs::read_to_string(&err_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut st = shared.write().await;
+        if st.status == "restarting" {
+            if let Some(err_msg) = file_err {
+                let _ = std::fs::remove_file(&err_file);
+                st.status = "error".to_string();
+                st.error = Some(err_msg);
+                st.stage_detail = "Échec de la mise à jour Docker".to_string();
+            } else if let Some(ref started_at) = st.started_at {
+                if let Ok(started_dt) = chrono::DateTime::parse_from_rfc3339(started_at) {
+                    let elapsed = Utc::now().signed_duration_since(started_dt.with_timezone(&Utc));
+                    if elapsed.num_seconds() > 120 {
+                        st.status = "error".to_string();
+                        st.error = Some(
+                            "Le redémarrage du conteneur Docker n'a pas abouti après 120 s"
+                                .to_string(),
+                        );
+                        st.stage_detail = "Échec de la mise à jour Docker".to_string();
+                    }
+                }
+            }
+        }
+        return Json(st.clone()).into_response();
+    }
     let st = shared.read().await.clone();
     Json(st).into_response()
 }
@@ -2375,6 +2481,15 @@ pub async fn apply_update_handler(
 
     let remote_digest = {
         let mut st = shared.write().await;
+        if st.status == "pulling" || st.status == "restarting" {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Une mise à jour Docker est déjà en cours"
+                })),
+            )
+                .into_response();
+        }
         st.docker_available = true;
         st.docker_error = None;
         st.status = "pulling".to_string();
@@ -2553,6 +2668,9 @@ mod tests {
 
         // Truncated chunk should fail
         assert!(decode_chunked_body(b"10\r\nshort").is_err());
+
+        // Stream missing terminating 0-length chunk must fail
+        assert!(decode_chunked_body(b"4\r\nWiki\r\n").is_err());
     }
 
     #[test]
@@ -2563,7 +2681,14 @@ mod tests {
             "Config": {
                 "Hostname": "abcdef123456",
                 "User": "1000:1000",
-                "Env": ["PORT=4567", "DATA_DIR=/data", "ROMS_DIR=/roms"],
+                "Env": [
+                    "PORT=4567",
+                    "DATA_DIR=/data",
+                    "ROMS_DIR=/roms",
+                    "ROMVAULT_VERSION=0.1.0",
+                    "ROMVAULT_GIT_SHA=deadbeef",
+                    "ROMVAULT_BUILD_TIME=2025-01-01T00:00:00Z"
+                ],
                 "ExposedPorts": { "4567/tcp": {} },
                 "WorkingDir": "/app",
                 "Image": "romvault:old",
@@ -2590,7 +2715,8 @@ mod tests {
                         "MacAddress": "02:42:ac:14:00:02"
                     },
                     "proxy_net": {
-                        "Aliases": ["romvault"]
+                        "Aliases": ["romvault", "abcdef123456"],
+                        "IPAMConfig": { "IPv4Address": "172.25.0.10" }
                     }
                 }
             }
@@ -2604,7 +2730,11 @@ mod tests {
         assert!(payload.get("Hostname").is_none());
         assert_eq!(payload["User"], "1000:1000");
         assert_eq!(payload["WorkingDir"], "/app");
-        assert_eq!(payload["Env"], serde_json::json!(["PORT=4567", "DATA_DIR=/data", "ROMS_DIR=/roms"]));
+        // Image build metadata env vars must be stripped while user config env vars are preserved
+        assert_eq!(
+            payload["Env"],
+            serde_json::json!(["PORT=4567", "DATA_DIR=/data", "ROMS_DIR=/roms"])
+        );
         assert_eq!(payload["HostConfig"]["GroupAdd"], serde_json::json!(["108"]));
         assert_eq!(
             payload["HostConfig"]["RestartPolicy"]["Name"],
@@ -2629,6 +2759,15 @@ mod tests {
                 .get("IPAddress")
                 .is_none()
         );
-        assert_eq!(extra_nets, vec!["proxy_net".to_string()]);
+        assert_eq!(extra_nets.len(), 1);
+        assert_eq!(extra_nets[0].name, "proxy_net");
+        assert_eq!(
+            extra_nets[0].endpoint_config["Aliases"],
+            serde_json::json!(["romvault"])
+        );
+        assert_eq!(
+            extra_nets[0].endpoint_config["IPAMConfig"]["IPv4Address"],
+            "172.25.0.10"
+        );
     }
 }

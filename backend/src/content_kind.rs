@@ -108,7 +108,10 @@ pub fn extract_switch_title_id_from_pfs0_bytes(data: &[u8]) -> Option<String> {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if (lower.ends_with(".tik") || lower.ends_with(".cert")) && lower.len() >= 16 {
+        if (lower.ends_with(".tik") || lower.ends_with(".cert"))
+            && lower.len() >= 16
+            && lower.is_char_boundary(16)
+        {
             let prefix = &lower[0..16];
             if prefix.starts_with("0100") && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Some(prefix.to_uppercase());
@@ -311,13 +314,14 @@ pub fn normalize_for_matching(s: &str) -> String {
 /// and DLCs increment the 13th hex digit by +1 (odd) with suffix `001`..`FFF`.
 fn switch_base_title_id(tid: &str) -> String {
     let bytes = tid.as_bytes();
-    if bytes.len() == 16 {
+    if bytes.len() == 16 && tid.is_ascii() {
         if let Some(d12) = (bytes[12] as char).to_digit(16) {
             let base_nibble = d12 & 0xE; // clear LSB: 7->6, 5->4, 1->0, etc.
             return format!("{}{:X}000", &tid[0..12], base_nibble);
         }
     }
-    format!("{}000", &tid[0..13.min(tid.len())])
+    let prefix: String = tid.chars().take(13).collect();
+    format!("{}000", prefix)
 }
 
 fn compute_clean_title_and_label(
@@ -356,7 +360,15 @@ fn compute_clean_title_and_label(
                     "DLC".to_string()
                 }
             } else if let Some(id) = tid {
-                format!("DLC [{}]", &id[id.len().saturating_sub(4)..])
+                let tail: String = id
+                    .chars()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("DLC [{}]", tail)
             } else {
                 "DLC".to_string()
             }
@@ -610,7 +622,7 @@ pub fn find_matching_base_game(
         }
 
         // 2. Switch 12-char TitleID prefix match (covers DLCs with incremented 13th hex digit)
-        if btid.len() == 16 && btid.starts_with("0100") {
+        if btid.len() == 16 && btid.is_ascii() && btid.starts_with("0100") {
             let prefix = format!("{}%", &btid[0..12]);
             if let Ok(found) = conn.query_row(
                 "SELECT id, title FROM games
@@ -1143,5 +1155,36 @@ mod tests {
             "The Legend of Zelda Breath of the Wild (NSP)(Base Game).7z",
         );
         assert_eq!(botw_base.kind, ContentKind::Base);
+    }
+
+    #[test]
+    fn utf8_multibyte_strings_never_panic_on_byte_slicing() {
+        // 1. PFS0 entry name with multi-byte UTF-8 / emoji / CJK around byte 16
+        let names = "🎮ポケモン日本語テスト.tik\0🔥éééééééé.cert\0".as_bytes();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PFS0");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.resize(16 + 2 * 24, 0);
+        buf.extend_from_slice(names);
+        assert_eq!(extract_switch_title_id_from_pfs0_bytes(&buf), None);
+
+        // 2. switch_base_title_id with multi-byte UTF-8 (including exact 16-byte non-ASCII string)
+        let utf8_16_bytes = "0100éééééé"; // 4 + 6*2 = 16 bytes
+        assert_eq!(utf8_16_bytes.len(), 16);
+        let _ = switch_base_title_id(utf8_16_bytes);
+        let _ = switch_base_title_id("🎮🎮🎮🎮🎮");
+        let _ = switch_base_title_id("日本語タイトル");
+
+        // 3. find_matching_base_game with 16-byte non-ASCII base_title_id starting with "0100"
+        let conn = setup_test_db();
+        let res = find_matching_base_game(&conn, "switch", Some(utf8_16_bytes), "🎮 ポケットモンスター");
+        assert!(res.is_none());
+
+        // 4. classify_rom_content & strip_extra_markers with emoji & CJK
+        let c1 = classify_rom_content("switch", "🎮 ポケットモンスター DLC 001.nsp");
+        assert_eq!(c1.kind, ContentKind::Dlc);
+        let _ = strip_extra_markers("🔥 ゼルダの伝説 - Update v1.2.0");
     }
 }

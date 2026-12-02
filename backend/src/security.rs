@@ -334,6 +334,283 @@ pub fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Returns true only if `ip` is a globally routable public IP address (rejects loopback,
+/// RFC1918 private, link-local, CGNAT, ULA, multicast, unspecified, documentation, and
+/// IPv4-mapped private IPv6 addresses).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+            {
+                return false;
+            }
+            // 0.0.0.0/8 ("this network")
+            if o[0] == 0 {
+                return false;
+            }
+            // CGNAT 100.64.0.0/10
+            if o[0] == 100 && (o[1] & 0b1100_0000) == 64 {
+                return false;
+            }
+            // Benchmarking 198.18.0.0/15
+            if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                return false;
+            }
+            // Reserved / Class E 240.0.0.0/4
+            if o[0] >= 240 {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg = v6.segments();
+            // ULA fc00::/7
+            if (seg[0] & 0xfe00) == 0xfc00 {
+                return false;
+            }
+            // Link-local fe80::/10
+            if (seg[0] & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            // Deprecated site-local fec0::/10
+            if (seg[0] & 0xffc0) == 0xfec0 {
+                return false;
+            }
+            // Documentation 2001:db8::/32
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Validates that a user-supplied URL is syntactically safe for outbound HTTP(S) image fetches
+/// (http/https only, no embedded credentials, no localhost/private IP literals).
+pub fn validate_public_url(raw_url: &str) -> Result<Url, (StatusCode, String)> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "URL distante invalide".to_string()))?;
+
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Seuls les protocoles http:// et https:// sont autorisés".to_string(),
+        ));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Les identifiants intégrés dans l'URL sont interdits".to_string(),
+        ));
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err((StatusCode::BAD_REQUEST, "Hôte manquant dans l'URL".to_string()));
+    };
+
+    match host {
+        url::Host::Ipv4(v4) => {
+            if !is_public_ip(std::net::IpAddr::V4(v4)) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Adresse IP privée ou locale interdite".to_string(),
+                ));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if !is_public_ip(std::net::IpAddr::V6(v6)) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Adresse IPv6 privée ou locale interdite".to_string(),
+                ));
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Nom d'hôte local ou privé interdit".to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Downloads an image from a public HTTP(S) URL with SSRF protection (DNS validation on every hop,
+/// max 3 redirects) and bounded streaming reads (never allocates more than `max_bytes`).
+pub async fn download_public_image_bytes(
+    url: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>), (StatusCode, String)> {
+    const MAX_REDIRECTS: usize = 3;
+    let mut current_url = url.trim().to_string();
+
+    for redirect_count in 0..=MAX_REDIRECTS {
+        let parsed = validate_public_url(&current_url)?;
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let host_str = parsed
+            .host_str()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Hôte manquant dans l'URL".to_string()))?;
+
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str, port))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Résolution DNS impossible : {}", e),
+                )
+            })?
+            .collect();
+
+        if addrs.is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Aucune adresse IP trouvée pour l'hôte distant".to_string(),
+            ));
+        }
+
+        for addr in &addrs {
+            if !is_public_ip(addr.ip()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "L'hôte résout vers une adresse réseau privée ou interdite".to_string(),
+                ));
+            }
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(StdDuration::from_secs(20));
+
+        if let Some(url::Host::Domain(domain)) = parsed.host() {
+            builder = builder.resolve(domain, addrs[0]);
+        }
+
+        let client = builder.build().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Erreur client HTTP : {}", e),
+            )
+        })?;
+
+        let mut resp = client.get(parsed.clone()).send().await.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Téléchargement impossible : {}", e),
+            )
+        })?;
+
+        if resp.status().is_redirection() {
+            if redirect_count >= MAX_REDIRECTS {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Trop de redirections HTTP".to_string(),
+                ));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "Redirection HTTP sans en-tête Location".to_string(),
+                    )
+                })?;
+            let next_url = parsed.join(loc).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "URL de redirection invalide".to_string(),
+                )
+            })?;
+            current_url = next_url.to_string();
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Le serveur distant a répondu HTTP {}",
+                    resp.status().as_u16()
+                ),
+            ));
+        }
+
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Image distante trop volumineuse (max {} Mo)",
+                        max_bytes / (1024 * 1024)
+                    ),
+                ));
+            }
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+
+        let initial_cap = resp
+            .content_length()
+            .map(|l| (l as usize).min(max_bytes))
+            .unwrap_or(0)
+            .min(256 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Erreur lors de la lecture de l'image : {}", e),
+            )
+        })? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Image distante trop volumineuse (max {} Mo)",
+                        max_bytes / (1024 * 1024)
+                    ),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        return Ok((buf, content_type));
+    }
+
+    Err((
+        StatusCode::BAD_REQUEST,
+        "Trop de redirections HTTP".to_string(),
+    ))
+}
+
 fn tier_for_thresholds(value: i64, bronze: i64, silver: i64, gold: i64, platinum: i64) -> (&'static str, bool, i64) {
     if value >= platinum {
         ("platinum", true, platinum)
@@ -1763,69 +2040,12 @@ async fn handle_profile_media_from_url(
             }
         }
     } else if url.starts_with("https://") || url.starts_with("http://") {
-        if Url::parse(url).is_err() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "URL distante invalide" })),
-            )
-                .into_response();
-        }
-        let resp = match state
-            .http
-            .get(url)
-            .timeout(StdDuration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": format!("Téléchargement impossible : {}", e) })),
-                )
-                    .into_response()
-            }
-        };
-        if !resp.status().is_success() {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format!("Le serveur distant a répondu HTTP {}", resp.status().as_u16())
-                })),
-            )
-                .into_response();
-        }
-        if let Some(len) = resp.content_length() {
-            if len > max_bytes as u64 {
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(serde_json::json!({
-                        "error": format!("Image distante trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
-                    })),
-                )
-                    .into_response();
+        match download_public_image_bytes(url, max_bytes).await {
+            Ok((b, _ct)) => b,
+            Err((status, msg)) => {
+                return (status, Json(serde_json::json!({ "error": msg }))).into_response();
             }
         }
-        let downloaded = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": format!("Erreur lors de la lecture de l'image : {}", e) })),
-                )
-                    .into_response()
-            }
-        };
-        if downloaded.len() > max_bytes {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({
-                    "error": format!("Image distante trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
-                })),
-            )
-                .into_response();
-        }
-        downloaded.to_vec()
     } else {
         return (
             StatusCode::BAD_REQUEST,
@@ -3237,5 +3457,69 @@ mod tests {
         assert!(resolve_local_media_path(&tmp_dir, "/media/snes/does_not_exist.jpg").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssrf_ip_and_url_validation() {
+        use std::net::IpAddr;
+
+        // Private / loopback / link-local / ULA / CGNAT / IPv4-mapped private IPs MUST be rejected
+        for blocked_ip in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.15",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.5",
+        ] {
+            let ip: IpAddr = blocked_ip.parse().unwrap();
+            assert!(!is_public_ip(ip), "expected IP {} to be rejected", blocked_ip);
+        }
+
+        // Public IPs MUST be accepted
+        for allowed_ip in ["93.184.216.34", "1.1.1.1", "8.8.8.8", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip: IpAddr = allowed_ip.parse().unwrap();
+            assert!(is_public_ip(ip), "expected IP {} to be accepted", allowed_ip);
+        }
+
+        // Blocked URLs
+        for blocked_url in [
+            "file:///etc/passwd",
+            "ftp://example.com/img.png",
+            "http://user:pass@example.com/img.png",
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/secret.png",
+            "http://192.168.1.15/img.png",
+            "http://[::1]/img.png",
+            "http://[fc00::1]/img.png",
+            "http://localhost:8080/img.png",
+        ] {
+            assert!(
+                validate_public_url(blocked_url).is_err(),
+                "expected URL {} to be rejected",
+                blocked_url
+            );
+        }
+
+        // Allowed URLs
+        for allowed_url in [
+            "https://93.184.216.34/cover.png",
+            "https://example.com/art.jpg",
+            "http://cdn.example.org/box.webp",
+        ] {
+            assert!(
+                validate_public_url(allowed_url).is_ok(),
+                "expected URL {} to be accepted",
+                allowed_url
+            );
+        }
     }
 }

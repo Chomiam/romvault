@@ -429,6 +429,9 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
     }
   }, [avatarTab, bannerTab, ensureMediaLibrary]);
 
+  const onProfileChangedRef = useRef(onProfileChanged);
+  onProfileChangedRef.current = onProfileChanged;
+
   const loadAll = useCallback(async () => {
     setGlobalError(null);
     try {
@@ -436,13 +439,13 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
       setProfile(p);
       setPasskeys(keys);
       syncFormFromProfile(p);
-      onProfileChanged?.(p);
+      onProfileChangedRef.current?.(p);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : 'Erreur de chargement du profil');
     } finally {
       setLoading(false);
     }
-  }, [onProfileChanged, syncFormFromProfile]);
+  }, [syncFormFromProfile]);
 
   useEffect(() => {
     loadAll();
@@ -736,7 +739,9 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
       canvas.width = W;
       canvas.height = H;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) {
+        throw new Error('Contexte graphique 2D indisponible');
+      }
 
       const accent = profile.accent_color || '#7c3aed';
       const bannerMeta = findBannerPreset(profile.banner_url);
@@ -973,6 +978,13 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
       link.download = `romvault-gamer-card-${profile.username}.png`;
       link.href = dataUrl;
       link.click();
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: `Impossible d'exporter la Gamer Card : ${
+          err instanceof Error ? err.message : 'erreur inconnue'
+        }`,
+      });
     } finally {
       setExportingCard(false);
     }

@@ -327,10 +327,10 @@ pub async fn start_batch_scrape(
         _ => "missing_only".to_string(),
     };
 
-    // Reject if a run is already active
-    {
-        let guard = batch_state().lock().await;
-        if guard.status == "running" || guard.status == "paused" {
+    // Reject if a run is already active or starting (atomic guard under mutex to prevent TOCTOU)
+    let prev_status = {
+        let mut guard = batch_state().lock().await;
+        if guard.status == "running" || guard.status == "paused" || guard.status == "starting" {
             return (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
@@ -339,74 +339,93 @@ pub async fn start_batch_scrape(
             )
                 .into_response();
         }
-    }
+        let prev = guard.status.clone();
+        guard.status = "starting".to_string();
+        prev
+    };
 
-    let targets: Vec<(i64, String, String, String, Option<String>)> = {
-        let conn = match state.db.get() {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-                    .into_response()
-            }
-        };
+    let db_result: Result<Vec<(i64, String, String, String, Option<String>)>, (StatusCode, String)> =
+        (|| {
+            let conn = state
+                .db
+                .get()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        let mut sql =
-            "SELECT id, title, system_id, filename, box_art_url FROM games WHERE 1=1".to_string();
+            let mut sql =
+                "SELECT id, title, system_id, filename, box_art_url FROM games WHERE 1=1"
+                    .to_string();
+            let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
 
-        if let Some(ref ids) = req.game_ids {
-            if ids.is_empty() {
-                return Json(serde_json::json!({
-                    "ok": true,
-                    "queued": 0,
-                    "message": "Aucun jeu sélectionné."
-                }))
-                .into_response();
-            }
-            let list = ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            sql.push_str(&format!(" AND id IN ({})", list));
-        } else {
-            if mode == "missing_only" {
-                sql.push_str(
-                    " AND (scraped = 0 OR box_art_url IS NULL OR box_art_url = '' OR description IS NULL OR description = '' OR fanart_url IS NULL OR fanart_url = '')",
-                );
-            }
-            if let Some(ref sys) = req.system_id {
-                if !sys.is_empty() && sys != "all" && find_system(sys).is_some() {
-                    sql.push_str(&format!(" AND system_id = '{}'", sys));
+            if let Some(ref ids) = req.game_ids {
+                if ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let placeholders: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        bind_params.push(rusqlite::types::Value::Integer(*id));
+                        format!("?{}", bind_params.len())
+                    })
+                    .collect();
+                sql.push_str(&format!(" AND id IN ({})", placeholders.join(",")));
+            } else {
+                if mode == "missing_only" {
+                    sql.push_str(
+                        " AND (scraped = 0 OR box_art_url IS NULL OR box_art_url = '' OR description IS NULL OR description = '' OR fanart_url IS NULL OR fanart_url = '')",
+                    );
+                }
+                if let Some(ref sys) = req.system_id {
+                    if !sys.is_empty() && sys != "all" {
+                        if let Some(sys_def) = find_system(sys) {
+                            bind_params.push(rusqlite::types::Value::Text(sys_def.id.to_string()));
+                            sql.push_str(&format!(" AND system_id = ?{}", bind_params.len()));
+                        }
+                    }
                 }
             }
-        }
-        sql.push_str(" ORDER BY system_id ASC, title COLLATE NOCASE ASC");
+            sql.push_str(" ORDER BY system_id ASC, title COLLATE NOCASE ASC");
 
-        let mut stmt = match conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-                    .into_response()
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let param_refs: Vec<&dyn rusqlite::ToSql> = bind_params
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = stmt
+                .query_map(param_refs.as_slice(), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map(|iter| iter.filter_map(|x| x.ok()).collect())
+                .unwrap_or_default();
+            Ok(rows)
+        })();
+
+    let targets = match db_result {
+        Ok(t) => t,
+        Err((status, msg)) => {
+            let mut guard = batch_state().lock().await;
+            if guard.status == "starting" {
+                guard.status = prev_status;
             }
-        };
-        stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
-        .map(|iter| iter.filter_map(|x| x.ok()).collect())
-        .unwrap_or_default()
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
     };
 
     if targets.is_empty() {
+        let mut guard = batch_state().lock().await;
+        if guard.status == "starting" {
+            guard.status = prev_status;
+        }
+        let msg = if req.game_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+            "Aucun jeu sélectionné."
+        } else {
+            "Tous les jeux correspondants sont déjà complets !"
+        };
         return Json(serde_json::json!({
             "ok": true,
             "queued": 0,
-            "message": "Tous les jeux correspondants sont déjà complets !"
+            "message": msg
         }))
         .into_response();
     }
@@ -539,12 +558,15 @@ pub async fn cancel_batch_scrape(auth: AuthUser) -> impl IntoResponse {
     Json(guard.clone()).into_response()
 }
 
-pub async fn dismiss_batch_scrape(_auth: AuthUser) -> impl IntoResponse {
+pub async fn dismiss_batch_scrape(auth: AuthUser) -> impl IntoResponse {
+    if let Err(resp) = require_scrape_permission(&auth) {
+        return resp.into_response();
+    }
     let mut guard = batch_state().lock().await;
-    if guard.status != "running" && guard.status != "paused" {
+    if guard.status != "running" && guard.status != "paused" && guard.status != "starting" {
         *guard = ScrapeBatchState::default();
     }
-    Json(guard.clone())
+    Json(guard.clone()).into_response()
 }
 
 fn spawn_batch_worker(

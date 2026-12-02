@@ -457,10 +457,17 @@ pub async fn scrape_game(
 }
 
 pub async fn check_game_ra(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(game_id): AxumPath<i64>,
 ) -> impl IntoResponse {
+    if !auth.can_edit_metadata && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de modification des métadonnées requise" })),
+        )
+            .into_response();
+    }
     match check_game_retroachievements(&state.http, &state.db, &state.config.jwt_secret, game_id).await {
         Ok((ra_id, count, points)) => Json(serde_json::json!({
             "matched": ra_id.is_some(),
@@ -688,11 +695,18 @@ pub struct SetMediaUrlRequest {
 }
 
 pub async fn set_game_media_from_url(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath((game_id, kind)): AxumPath<(i64, String)>,
     Json(req): Json<SetMediaUrlRequest>,
 ) -> impl IntoResponse {
+    if !auth.can_edit_metadata && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de modification des métadonnées requise" })),
+        )
+            .into_response();
+    }
     let Some(col) = media_col_for_kind(&kind) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -737,56 +751,32 @@ pub async fn set_game_media_from_url(
         }
     };
 
-    let resp = match state
-        .http
-        .get(url)
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("Impossible de télécharger l'image (HTTP {})", r.status().as_u16())
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("Erreur téléchargement : {}", e) })),
-            )
-                .into_response()
+    const MAX_GAME_MEDIA_BYTES: usize = 15 * 1024 * 1024;
+    let (bytes, ct_opt) = match crate::security::download_public_image_bytes(url, MAX_GAME_MEDIA_BYTES).await {
+        Ok(res) => res,
+        Err((status, msg)) => {
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
         }
     };
 
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/png")
-        .to_lowercase();
-    let ext = if ct.contains("jpeg") || ct.contains("jpg") {
-        "jpg"
-    } else if ct.contains("webp") {
-        "webp"
-    } else {
-        "png"
-    };
+    if bytes.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Image vide ou invalide" })),
+        )
+            .into_response();
+    }
 
-    let bytes = match resp.bytes().await {
-        Ok(b) if !b.is_empty() => b,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Image vide ou invalide" })),
-            )
-                .into_response()
+    let ct = ct_opt.unwrap_or_else(|| "image/png".to_string()).to_lowercase();
+    let ext = crate::security::detect_image_magic(&bytes).unwrap_or_else(|| {
+        if ct.contains("jpeg") || ct.contains("jpg") {
+            "jpg"
+        } else if ct.contains("webp") {
+            "webp"
+        } else {
+            "png"
         }
-    };
+    });
 
     let sys_dir = state.config.media_dir().join(&system_id);
     let _ = std::fs::create_dir_all(&sys_dir);
@@ -887,10 +877,17 @@ pub async fn get_game_media_candidates(
 }
 
 pub async fn delete_game_media(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath((game_id, kind)): AxumPath<(i64, String)>,
 ) -> impl IntoResponse {
+    if !auth.can_edit_metadata && !auth.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission de modification des métadonnées requise" })),
+        )
+            .into_response();
+    }
     let Some(col) = media_col_for_kind(&kind) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -935,7 +932,17 @@ pub async fn convert_game_to_extra(
         )
             .into_response();
     }
-    let kind = if req.kind == "dlc" { "dlc" } else { "update" };
+    let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
+        "dlc" => "dlc",
+        "update" => "update",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Type d'extra invalide (attendu : 'update' ou 'dlc')" })),
+            )
+                .into_response();
+        }
+    };
 
     let conn = match state.db.get() {
         Ok(c) => c,
@@ -947,6 +954,21 @@ pub async fn convert_game_to_extra(
                 .into_response()
         }
     };
+
+    let target_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM games WHERE id = ?1)",
+            params![req.target_game_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !target_exists {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Jeu cible introuvable" })),
+        )
+            .into_response();
+    }
 
     let src: Option<(String, String, String, i64, Option<String>, String, Option<String>)> = conn
         .query_row(
@@ -1057,31 +1079,58 @@ pub async fn reassign_extra(
         )
         .ok();
 
+    let Some(old_id) = old_game_id else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Extra introuvable" })),
+        )
+            .into_response();
+    };
+
+    let target_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM games WHERE id = ?1)",
+            params![req.target_game_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !target_exists {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Jeu cible introuvable" })),
+        )
+            .into_response();
+    }
+
+    if old_id == req.target_game_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "L'extra est déjà rattaché à ce jeu" })),
+        )
+            .into_response();
+    }
+
     let _ = conn.execute(
         "UPDATE game_extras SET game_id = ?1 WHERE id = ?2",
         params![req.target_game_id, extra_id],
     );
 
     // Clean up old parent if it was an empty pending:// shell
-    if let Some(old_id) = old_game_id {
-        if old_id != req.target_game_id {
-            if let Ok(fp) = conn.query_row(
-                "SELECT file_path FROM games WHERE id = ?1",
-                params![old_id],
-                |r| r.get::<_, String>(0),
-            ) {
-                if fp.starts_with("pending://") {
-                    let left: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM game_extras WHERE game_id = ?1",
-                            params![old_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    if left == 0 {
-                        let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![old_id]);
-                    }
-                }
+    if let Ok(fp) = conn.query_row(
+        "SELECT file_path FROM games WHERE id = ?1",
+        params![old_id],
+        |r| r.get::<_, String>(0),
+    ) {
+        if fp.starts_with("pending://") {
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM game_extras WHERE game_id = ?1",
+                    params![old_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if left == 0 {
+                let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![old_id]);
             }
         }
     }
@@ -1159,7 +1208,8 @@ pub async fn delete_game(
 
     // Clean up local cached media files
     for media_url in [box_art, screenshot, fanart, wheel].into_iter().flatten() {
-        if let Some(rel) = media_url.strip_prefix("/media/") {
+        let clean_path = media_url.split('?').next().unwrap_or(&media_url);
+        if let Some(rel) = clean_path.strip_prefix("/media/") {
             let media_path = state.config.media_dir().join(rel);
             let _ = std::fs::remove_file(media_path);
         }
@@ -1592,20 +1642,28 @@ pub async fn batch_scrape_handler(
         };
 
         let mut sql = "SELECT id FROM games WHERE 1=1".to_string();
+        let mut bind_vals: Vec<String> = Vec::new();
         if only_unscraped {
             sql.push_str(" AND scraped = 0");
         }
         if let Some(ref sys) = req.system_id {
-            if !sys.is_empty() && find_system(sys).is_some() {
-                sql.push_str(&format!(" AND system_id = '{}'", sys));
+            if !sys.is_empty() {
+                if let Some(sys_def) = find_system(sys) {
+                    bind_vals.push(sys_def.id.to_string());
+                    sql.push_str(&format!(" AND system_id = ?{}", bind_vals.len()));
+                }
             }
         }
         sql.push_str(" LIMIT 200");
 
+        let param_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
         conn.prepare(&sql)
             .ok()
             .and_then(|mut s| {
-                s.query_map([], |r| r.get::<_, i64>(0))
+                s.query_map(param_refs.as_slice(), |r| r.get::<_, i64>(0))
                     .ok()
                     .map(|iter| iter.filter_map(|x| x.ok()).collect())
             })

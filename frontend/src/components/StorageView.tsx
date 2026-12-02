@@ -490,7 +490,11 @@ export const StorageView: React.FC<Props> = ({
     try {
       const res = await api.startCompressionBatch({
         system_id: payloadOverride?.system_id ?? (candSystem === 'all' ? null : candSystem),
-        item_keys: payloadOverride?.item_keys ?? Array.from(selectedKeys),
+        item_keys: payloadOverride
+          ? payloadOverride.item_keys
+          : selectedKeys.size > 0
+          ? Array.from(selectedKeys)
+          : undefined,
         cpu_profile: cpuProfile,
         include_deflate_recompress: includeDeflate,
         include_arcade_recompress: includeArcade,

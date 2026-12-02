@@ -748,7 +748,7 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
         .filter_map(|x| x.ok())
         .collect();
     for (eid, efp) in all_extras {
-        if !found_extra_paths.contains(&efp) && !Path::new(&efp).exists() {
+        if found_paths.contains(&efp) || (!found_extra_paths.contains(&efp) && !Path::new(&efp).exists()) {
             let _ = conn.execute("DELETE FROM game_extras WHERE id = ?1", params![eid]);
         }
     }
@@ -773,7 +773,7 @@ pub fn scan_library(pool: &DbPool, roms_dir: &str, media_dir: Option<&Path>) -> 
             }
             continue;
         }
-        if !found_paths.contains(&fp) && !Path::new(&fp).exists() {
+        if found_extra_paths.contains(&fp) || (!found_paths.contains(&fp) && !Path::new(&fp).exists()) {
             let _ = conn.execute("DELETE FROM games WHERE id = ?1", params![id]);
             removed_games += 1;
         }

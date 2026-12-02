@@ -101,7 +101,7 @@ export const ScrapeFloatingWidget: React.FC<Props> = ({
     const c = 2 * Math.PI * r;
     const offset = c * (1 - pct / 100);
     return (
-      <div className="fixed bottom-5 right-5 z-40">
+      <div className="pointer-events-auto">
         <button
           type="button"
           onClick={() => toggleMin(false)}
@@ -176,7 +176,7 @@ export const ScrapeFloatingWidget: React.FC<Props> = ({
 
   // Expanded floating progress dock (bottom-right)
   return (
-    <div className="fixed bottom-5 right-5 z-40 w-[340px] sm:w-[370px] max-w-[calc(100vw-2rem)]">
+    <div className="pointer-events-auto w-[340px] sm:w-[370px] max-w-[calc(100vw-2rem)]">
       <div
         className={`relative rounded-2xl bg-[#0b1020]/95 backdrop-blur-2xl border shadow-2xl overflow-hidden transition-all ${
           isRunning

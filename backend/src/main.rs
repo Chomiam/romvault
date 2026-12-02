@@ -303,7 +303,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/bios/overview", get(bios::get_bios_overview))
         .route(
             "/bios/upload",
-            post(bios::upload_bios).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+            post(bios::upload_bios).layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
         )
         .route("/bios/files/{id}/download", get(bios::download_bios_file))
         .route("/bios/files/{id}", delete(bios::delete_bios_file))

@@ -20,7 +20,6 @@ import type { CompressionBatchState } from '../types';
 interface Props {
   batch: CompressionBatchState | null;
   canControl: boolean;
-  stackAboveScrape?: boolean;
   onBatchChange: (s: CompressionBatchState) => void;
   onOpenStorageTab: () => void;
 }
@@ -58,7 +57,6 @@ function stageLabelFr(stage: string): string {
 export const CompressionFloatingWidget: React.FC<Props> = ({
   batch,
   canControl,
-  stackAboveScrape = false,
   onBatchChange,
   onOpenStorageTab,
 }) => {
@@ -92,8 +90,6 @@ export const CompressionFloatingWidget: React.FC<Props> = ({
   const itemPct = batch.current_item
     ? Math.max(0, Math.min(100, Math.round(batch.current_item.progress_pct)))
     : 0;
-
-  const positionClass = stackAboveScrape ? 'bottom-24 right-5' : 'bottom-4 right-5';
 
   const handlePause = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -140,7 +136,7 @@ export const CompressionFloatingWidget: React.FC<Props> = ({
     const c = 2 * Math.PI * r;
     const offset = c * (1 - pct / 100);
     return (
-      <div className={`fixed ${positionClass} z-40 transition-all duration-300`}>
+      <div className="pointer-events-auto transition-all duration-300">
         <button
           type="button"
           onClick={() => toggleCollapsed(false)}
@@ -220,9 +216,7 @@ export const CompressionFloatingWidget: React.FC<Props> = ({
 
   // Expanded floating progress dock
   return (
-    <div
-      className={`fixed ${positionClass} z-40 w-[345px] sm:w-[380px] max-w-[calc(100vw-2rem)] transition-all duration-300`}
-    >
+    <div className="pointer-events-auto w-[345px] sm:w-[380px] max-w-[calc(100vw-2rem)] transition-all duration-300">
       <div
         className={`relative rounded-2xl bg-[#0b1020]/95 backdrop-blur-2xl border shadow-2xl overflow-hidden transition-all ${
           isRunning

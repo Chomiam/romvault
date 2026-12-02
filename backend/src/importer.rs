@@ -551,55 +551,57 @@ pub fn find_duplicate_match(
             }
         }
     }
-    if let Some(crc) = input.crc32.filter(|s| !s.is_empty()) {
-        if let Ok((gid, sys, title, fname, fpath)) = conn.query_row(
-            "SELECT id, system_id, title, filename, file_path FROM games
-             WHERE UPPER(crc32) = UPPER(?1) AND file_size = ?2 AND file_path NOT LIKE 'pending://%' LIMIT 1",
-            params![crc, input.file_size],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        ) {
-            if is_existing_file_active(input.roms_dir, &fpath) {
-                return Some(DuplicateMatch {
-                    existing_game_id: Some(gid),
-                    message: format!(
-                        "Doublon détecté : fichier identique (CRC32 {}) au jeu « {} » ({}) déjà présent dans {}/ — fichier supprimé de la zone tampon",
-                        crc, title, fname, sys
-                    ),
-                });
+    if input.file_size <= FULL_HASH_MAX_BYTES as i64 {
+        if let Some(crc) = input.crc32.filter(|s| !s.is_empty()) {
+            if let Ok((gid, sys, title, fname, fpath)) = conn.query_row(
+                "SELECT id, system_id, title, filename, file_path FROM games
+                 WHERE UPPER(crc32) = UPPER(?1) AND file_size = ?2 AND file_path NOT LIKE 'pending://%' LIMIT 1",
+                params![crc, input.file_size],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            ) {
+                if is_existing_file_active(input.roms_dir, &fpath) {
+                    return Some(DuplicateMatch {
+                        existing_game_id: Some(gid),
+                        message: format!(
+                            "Doublon détecté : fichier identique (CRC32 {}) au jeu « {} » ({}) déjà présent dans {}/ — fichier supprimé de la zone tampon",
+                            crc, title, fname, sys
+                        ),
+                    });
+                }
             }
-        }
-        if let Ok((gid, gtitle, kind, etitle, efname, epath)) = conn.query_row(
-            "SELECT e.game_id, g.title, e.kind, e.title, e.filename, e.file_path
-             FROM game_extras e JOIN games g ON g.id = e.game_id
-             WHERE UPPER(e.crc32) = UPPER(?1) AND e.file_size = ?2 LIMIT 1",
-            params![crc, input.file_size],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            },
-        ) {
-            if is_existing_file_active(input.roms_dir, &epath) {
-                return Some(DuplicateMatch {
-                    existing_game_id: Some(gid),
-                    message: format!(
-                        "Doublon détecté : fichier identique (CRC32 {}) à {} « {} » ({}) déjà rattaché(e) à « {} » — fichier supprimé de la zone tampon",
-                        crc, format_extra_kind_fr(&kind), etitle, efname, gtitle
-                    ),
-                });
+            if let Ok((gid, gtitle, kind, etitle, efname, epath)) = conn.query_row(
+                "SELECT e.game_id, g.title, e.kind, e.title, e.filename, e.file_path
+                 FROM game_extras e JOIN games g ON g.id = e.game_id
+                 WHERE UPPER(e.crc32) = UPPER(?1) AND e.file_size = ?2 LIMIT 1",
+                params![crc, input.file_size],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            ) {
+                if is_existing_file_active(input.roms_dir, &epath) {
+                    return Some(DuplicateMatch {
+                        existing_game_id: Some(gid),
+                        message: format!(
+                            "Doublon détecté : fichier identique (CRC32 {}) à {} « {} » ({}) déjà rattaché(e) à « {} » — fichier supprimé de la zone tampon",
+                            crc, format_extra_kind_fr(&kind), etitle, efname, gtitle
+                        ),
+                    });
+                }
             }
         }
     }
@@ -871,7 +873,32 @@ pub struct StagingCleanupReport {
 #[derive(Debug)]
 pub enum ChunkWriteError {
     OffsetMismatch { expected_max: u64, got: u64 },
+    ExceedsFileSize { max_size: u64, got: u64 },
     Io(std::io::Error),
+}
+
+/// Validates that `job_id` is a strict UUID and resolves its staging directory strictly inside `staging_root`.
+pub fn safe_staging_job_dir(staging_root: &Path, job_id: &str) -> Result<PathBuf, &'static str> {
+    let parsed = Uuid::parse_str(job_id.trim()).map_err(|_| "Identifiant de job invalide")?;
+    let canonical_id = parsed.to_string();
+    let job_dir = staging_root.join(&canonical_id);
+
+    if job_dir.exists() {
+        let canon_root = fs::canonicalize(staging_root)
+            .map_err(|_| "Dossier staging introuvable")?;
+        let canon_job = fs::canonicalize(&job_dir)
+            .map_err(|_| "Dossier de job introuvable")?;
+        if !canon_job.starts_with(&canon_root) || canon_job == canon_root {
+            return Err("Chemin de job hors de la zone tampon");
+        }
+        return Ok(canon_job);
+    }
+
+    if !job_dir.starts_with(staging_root) || job_dir == staging_root {
+        return Err("Chemin de job hors de la zone tampon");
+    }
+
+    Ok(job_dir)
 }
 
 impl From<std::io::Error> for ChunkWriteError {
@@ -995,13 +1022,23 @@ pub fn validate_nsp_header(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Writes a chunk idempotently at `offset` (when provided) so network retries never duplicate bytes.
+/// Writes a chunk idempotently at `offset` (when provided) so network retries never duplicate or truncate bytes.
 pub async fn write_chunk_at_offset(
     path: &Path,
     data: &[u8],
     offset: Option<u64>,
+    max_file_size: Option<u64>,
 ) -> Result<u64, ChunkWriteError> {
     if let Some(off) = offset {
+        let new_end = off.saturating_add(data.len() as u64);
+        if let Some(max_sz) = max_file_size {
+            if new_end > max_sz {
+                return Err(ChunkWriteError::ExceedsFileSize {
+                    max_size: max_sz,
+                    got: new_end,
+                });
+            }
+        }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -1016,16 +1053,30 @@ pub async fn write_chunk_at_offset(
         }
         file.seek(SeekFrom::Start(off)).await?;
         file.write_all(data).await?;
-        let new_end = off.saturating_add(data.len() as u64);
-        file.set_len(new_end).await?;
+        let final_len = if new_end > current_len {
+            file.set_len(new_end).await?;
+            new_end
+        } else {
+            current_len
+        };
         file.flush().await?;
-        Ok(new_end)
+        Ok(final_len)
     } else {
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .await?;
+        let current_len = file.metadata().await?.len();
+        let new_end = current_len.saturating_add(data.len() as u64);
+        if let Some(max_sz) = max_file_size {
+            if new_end > max_sz {
+                return Err(ChunkWriteError::ExceedsFileSize {
+                    max_size: max_sz,
+                    got: new_end,
+                });
+            }
+        }
         file.write_all(data).await?;
         file.flush().await?;
         Ok(file.metadata().await?.len())
@@ -1542,7 +1593,13 @@ pub async fn append_chunk(
             .into_response();
     }
 
-    match write_chunk_at_offset(Path::new(&job.staged_path), &body, query.offset).await {
+    let max_size = if job.file_size > 0 {
+        Some(job.file_size as u64)
+    } else {
+        None
+    };
+
+    match write_chunk_at_offset(Path::new(&job.staged_path), &body, query.offset, max_size).await {
         Ok(current_size) => {
             if let Ok(conn) = state.db.get() {
                 let _ = conn.execute(
@@ -1560,6 +1617,16 @@ pub async fn append_chunk(
                     got, expected_max
                 ),
                 "received": expected_max
+            })),
+        )
+            .into_response(),
+        Err(ChunkWriteError::ExceedsFileSize { max_size, got }) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Bloc trop volumineux : dépasse la taille déclarée ({} > {} octets)",
+                    got, max_size
+                )
             })),
         )
             .into_response(),
@@ -1603,6 +1670,15 @@ pub async fn complete_chunk_upload(
         )
             .into_response();
     };
+    if job.status != "uploading" {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("Session d'upload déjà finalisée ou non active (statut : {})", job.status)
+            })),
+        )
+            .into_response();
+    }
 
     let actual_size = fs::metadata(&job.staged_path)
         .map(|m| m.len() as i64)
@@ -1636,13 +1712,31 @@ pub async fn complete_chunk_upload(
             .into_response();
     }
 
-    update_job_stage(
-        &state.db,
-        &job_id,
-        "queued",
-        12,
-        "Fichier complet reçu, analyse en cours...",
-    );
+    // Atomically transition uploading -> queued so concurrent /complete calls cannot double-enqueue
+    let transitioned = match state.db.get() {
+        Ok(conn) => conn
+            .execute(
+                "UPDATE import_jobs
+                 SET status = 'queued', progress = 12, stage_detail = 'Fichier complet reçu, analyse en cours...', updated_at = ?1
+                 WHERE id = ?2 AND status = 'uploading'",
+                params![Utc::now().to_rfc3339(), job_id],
+            )
+            .unwrap_or(0),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if transitioned == 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Session d'upload déjà finalisée" })),
+        )
+            .into_response();
+    }
 
     log_event(
         &state.db,
@@ -1840,11 +1934,25 @@ pub async fn commit_ready_jobs(
             .into_response();
     }
 
+    // Atomically claim each `ready` job in SQLite so concurrent commits cannot double-commit the same job
     let mut ready_jobs: Vec<ImportJob> = Vec::new();
-    for jid in &req.job_ids {
-        if let Some(job) = load_job(&state.db, jid) {
-            if job.status == "ready" && job.detected_system.is_some() {
-                ready_jobs.push(job);
+    let now = Utc::now().to_rfc3339();
+    if let Ok(conn) = state.db.get() {
+        for jid in &req.job_ids {
+            let claimed = conn
+                .execute(
+                    "UPDATE import_jobs
+                     SET status = 'committing', progress = 80, stage_detail = 'Validé — en attente de placement ES-DE...', updated_at = ?1
+                     WHERE id = ?2 AND status = 'ready' AND detected_system IS NOT NULL",
+                    params![now, jid],
+                )
+                .unwrap_or(0);
+            if claimed > 0 {
+                if let Some(job) = load_job(&state.db, jid) {
+                    if job.detected_system.is_some() {
+                        ready_jobs.push(job);
+                    }
+                }
             }
         }
     }
@@ -1863,16 +1971,6 @@ pub async fn commit_ready_jobs(
         "update" => 1,
         _ => 2,
     });
-
-    for j in &ready_jobs {
-        update_job_stage(
-            &state.db,
-            &j.id,
-            "moving",
-            80,
-            "Validé — en attente de placement ES-DE...",
-        );
-    }
 
     let count = ready_jobs.len();
     let state_clone = Arc::clone(&state);
@@ -1905,16 +2003,26 @@ pub async fn delete_import_job(
         )
             .into_response();
     }
+    if Uuid::parse_str(&job_id).is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Identifiant de job invalide" })),
+        )
+            .into_response();
+    }
     if let Some(job) = load_job(&state.db, &job_id) {
         cleanup_job_staging(&state.config.staging_dir(), &job.staged_path);
-    } else {
-        // Fallback: if job row was already removed, clean direct staging/<job_id> folder if present
-        let candidate_dir = state.config.staging_dir().join(&job_id);
-        if candidate_dir.starts_with(state.config.staging_dir())
-            && candidate_dir != state.config.staging_dir()
-            && candidate_dir.is_dir()
-        {
-            let _ = fs::remove_dir_all(&candidate_dir);
+    } else if let Ok(candidate_dir) = safe_staging_job_dir(&state.config.staging_dir(), &job_id) {
+        // Fallback: if job row was already removed, clean direct staging/<job_id> folder safely
+        if candidate_dir.is_dir() {
+            if let (Ok(canon_root), Ok(canon_dir)) = (
+                fs::canonicalize(state.config.staging_dir()),
+                fs::canonicalize(&candidate_dir),
+            ) {
+                if canon_dir.starts_with(&canon_root) && canon_dir != canon_root {
+                    let _ = fs::remove_dir_all(&canon_dir);
+                }
+            }
         }
     }
     if let Ok(conn) = state.db.get() {
@@ -2924,19 +3032,26 @@ async fn finalize_import_job(
     }
 
     // Try rename first (fast same-fs), fallback to copy + remove (cross-device between /data and /roms!)
-    let move_res = fs::rename(&staged_path, &dest_path).or_else(|_| {
-        match fs::copy(&staged_path, &dest_path) {
-            Ok(_) => {
-                let _ = fs::remove_file(&staged_path);
-                Ok(())
+    // Run heavy disk I/O inside spawn_blocking so we never block the Tokio executor or hold a DB connection.
+    let staged_for_move = staged_path.clone();
+    let dest_for_move = dest_path.clone();
+    let move_res = tokio::task::spawn_blocking(move || {
+        fs::rename(&staged_for_move, &dest_for_move).or_else(|_| {
+            match fs::copy(&staged_for_move, &dest_for_move) {
+                Ok(_) => {
+                    let _ = fs::remove_file(&staged_for_move);
+                    Ok(())
+                }
+                Err(copy_err) => {
+                    // Remove partially copied ROM in destination so no truncated file remains in the library
+                    let _ = fs::remove_file(&dest_for_move);
+                    Err(copy_err)
+                }
             }
-            Err(copy_err) => {
-                // Remove partially copied ROM in destination so no truncated file remains in the library
-                let _ = fs::remove_file(&dest_path);
-                Err(copy_err)
-            }
-        }
-    });
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())));
 
     if let Err(e) = move_res {
         let msg = if is_no_space_error(&e) {
@@ -2953,7 +3068,12 @@ async fn finalize_import_job(
     }
 
     // Clean staging parent dir
-    cleanup_job_staging(&state.config.staging_dir(), &job.staged_path);
+    let staging_root_clean = state.config.staging_dir();
+    let staged_path_clean = job.staged_path.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        cleanup_job_staging(&staging_root_clean, &staged_path_clean);
+    })
+    .await;
 
     let dest_str = dest_path.to_string_lossy().to_string();
     let title = if classification.kind == ContentKind::Base {
@@ -3119,11 +3239,14 @@ async fn finalize_import_job(
     }
 
     // Branch B: Base Game -> insert, update existing path, or upgrade a pending shell created by an earlier Update/DLC!
-    let reg_lang = crate::region_detect::detect_region_and_languages(
-        &system_id,
-        &job.original_filename,
-        Some(&dest_path),
-    );
+    let sys_for_reg = system_id.clone();
+    let fname_for_reg = job.original_filename.clone();
+    let dest_for_reg = dest_path.clone();
+    let reg_lang = tokio::task::spawn_blocking(move || {
+        crate::region_detect::detect_region_and_languages(&sys_for_reg, &fname_for_reg, Some(&dest_for_reg))
+    })
+    .await
+    .unwrap_or_else(|_| crate::region_detect::detect_region_and_languages(&system_id, &job.original_filename, None));
     let game_id: i64 = {
         let conn = match state.db.get() {
             Ok(c) => c,
@@ -3389,25 +3512,29 @@ mod tests {
 
         // Chunk 1: bytes 0..10
         let c1 = b"0123456789";
-        let sz1 = write_chunk_at_offset(&file_path, c1, Some(0)).await.unwrap();
+        let sz1 = write_chunk_at_offset(&file_path, c1, Some(0), Some(25)).await.unwrap();
         assert_eq!(sz1, 10);
 
         // Chunk 2: bytes 10..20
         let c2 = b"ABCDEFGHIJ";
-        let sz2 = write_chunk_at_offset(&file_path, c2, Some(10)).await.unwrap();
+        let sz2 = write_chunk_at_offset(&file_path, c2, Some(10), Some(25)).await.unwrap();
         assert_eq!(sz2, 20);
 
         // Simulated network retry of Chunk 2 at same offset 10 (must NOT duplicate bytes!)
-        let sz2_retry = write_chunk_at_offset(&file_path, c2, Some(10)).await.unwrap();
+        let sz2_retry = write_chunk_at_offset(&file_path, c2, Some(10), Some(25)).await.unwrap();
         assert_eq!(sz2_retry, 20);
 
         // Chunk 3: bytes 20..25
         let c3 = b"vwxyz";
-        let sz3 = write_chunk_at_offset(&file_path, c3, Some(20)).await.unwrap();
+        let sz3 = write_chunk_at_offset(&file_path, c3, Some(20), Some(25)).await.unwrap();
         assert_eq!(sz3, 25);
 
-        // Out-of-order offset beyond current length must fail with OffsetMismatch
-        let mismatch = write_chunk_at_offset(&file_path, b"zzz", Some(100)).await;
+        // Out-of-order retry of earlier Chunk 1 (offset 0..10) MUST NOT truncate the 25-byte file!
+        let sz1_late_retry = write_chunk_at_offset(&file_path, c1, Some(0), Some(25)).await.unwrap();
+        assert_eq!(sz1_late_retry, 25);
+
+        // Out-of-order offset beyond current length (within max_size) must fail with OffsetMismatch
+        let mismatch = write_chunk_at_offset(&file_path, b"zzz", Some(100), None).await;
         assert!(matches!(
             mismatch,
             Err(ChunkWriteError::OffsetMismatch {
@@ -3416,8 +3543,45 @@ mod tests {
             })
         ));
 
+        // Oversized chunk exceeding declared max_file_size must fail with ExceedsFileSize
+        let oversized = write_chunk_at_offset(&file_path, b"EXTRA!", Some(22), Some(25)).await;
+        assert!(matches!(
+            oversized,
+            Err(ChunkWriteError::ExceedsFileSize {
+                max_size: 25,
+                got: 28
+            })
+        ));
+
         let final_content = fs::read(&file_path).unwrap();
         assert_eq!(final_content, b"0123456789ABCDEFGHIJvwxyz");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safe_staging_job_dir_rejects_traversal_and_non_uuids() {
+        let dir = std::env::temp_dir().join(format!("romvault_staging_sec_{}", Uuid::new_v4()));
+        let staging_root = dir.join("staging");
+        let sibling_media = dir.join("media");
+        fs::create_dir_all(&staging_root).unwrap();
+        fs::create_dir_all(&sibling_media).unwrap();
+
+        // Path traversal & non-UUIDs must be rejected
+        assert!(safe_staging_job_dir(&staging_root, "../media").is_err());
+        assert!(safe_staging_job_dir(&staging_root, "..").is_err());
+        assert!(safe_staging_job_dir(&staging_root, "/etc").is_err());
+        assert!(safe_staging_job_dir(&staging_root, "not-a-uuid").is_err());
+        assert!(safe_staging_job_dir(&staging_root, "").is_err());
+
+        // Valid UUID succeeds (both before and after directory creation)
+        let valid_id = Uuid::new_v4().to_string();
+        let resolved_before = safe_staging_job_dir(&staging_root, &valid_id).unwrap();
+        assert_eq!(resolved_before, staging_root.join(&valid_id));
+
+        fs::create_dir_all(&resolved_before).unwrap();
+        let resolved_after = safe_staging_job_dir(&staging_root, &valid_id).unwrap();
+        assert_eq!(resolved_after, fs::canonicalize(&resolved_before).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }

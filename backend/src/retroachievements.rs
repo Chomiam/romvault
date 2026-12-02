@@ -468,6 +468,7 @@ pub async fn check_game_retroachievements(
     let mut ach_count = entry.num_achievements.unwrap_or(0);
     let mut total_points = entry.points.unwrap_or(0);
     let mut achievements: Vec<(i64, String, String, i64, Option<String>, i64)> = Vec::new();
+    let mut extended_ok = false;
 
     match http
         .get(&ext_url)
@@ -478,6 +479,7 @@ pub async fn check_game_retroachievements(
         Ok(resp) if resp.status().is_success() => {
             if let Ok(json) = resp.json::<Value>().await {
                 if let Some(ach_map) = json.get("Achievements").and_then(|v| v.as_object()) {
+                    extended_ok = true;
                     ach_count = ach_map.len() as i64;
                     total_points = 0;
                     for (_k, v) in ach_map {
@@ -505,7 +507,11 @@ pub async fn check_game_retroachievements(
             }
         }
         Err(e) => warn!("Failed to fetch RA extended details: {}", e),
-        _ => {}
+        Ok(resp) => warn!(
+            "RetroAchievements API_GetGameExtended HTTP {} for game {}",
+            resp.status(),
+            entry.id
+        ),
     }
 
     let conn = pool.get()?;
@@ -515,13 +521,15 @@ pub async fn check_game_retroachievements(
         params![entry.id, ach_count, total_points, now, game_id],
     )?;
 
-    conn.execute("DELETE FROM ra_achievements WHERE game_id = ?1", params![game_id])?;
-    for (ra_id, t, d, pts, badge, order) in achievements {
-        conn.execute(
-            "INSERT INTO ra_achievements (game_id, ra_id, title, description, points, badge_url, display_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![game_id, ra_id, t, d, pts, badge, order],
-        )?;
+    if extended_ok {
+        conn.execute("DELETE FROM ra_achievements WHERE game_id = ?1", params![game_id])?;
+        for (ra_id, t, d, pts, badge, order) in achievements {
+            conn.execute(
+                "INSERT INTO ra_achievements (game_id, ra_id, title, description, points, badge_url, display_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![game_id, ra_id, t, d, pts, badge, order],
+            )?;
+        }
     }
 
     info!(

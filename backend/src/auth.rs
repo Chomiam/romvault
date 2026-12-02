@@ -944,18 +944,11 @@ pub struct UpdatePasswordRequest {
 }
 
 pub async fn update_password(
-    auth: AuthUser,
+    AdminUser(auth): AdminUser,
     State(state): State<Arc<AppState>>,
     Path(target_id): Path<i64>,
     Json(req): Json<UpdatePasswordRequest>,
 ) -> impl IntoResponse {
-    if auth.role != "admin" && auth.id != target_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Non autorisé" })),
-        )
-            .into_response();
-    }
     if req.password.len() < 6 {
         return (
             StatusCode::BAD_REQUEST,

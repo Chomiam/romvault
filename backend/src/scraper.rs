@@ -1495,9 +1495,18 @@ pub async fn scrape_game_with_options(
     let mut used_igdb = false;
     let mut info_opt = if has_screenscraper_creds(&settings) && has_screenscraper_dev_creds(&settings) {
         let res = if let Some(q) = custom_query {
-            query_screenscraper_by_name(http, &settings, Some(&system_id), q).await?
+            match query_screenscraper_by_name(http, &settings, Some(&system_id), q).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        "ScreenScraper error for game {} (query '{}'): {} — falling back to IGDB/Free sources",
+                        game_id, q, e
+                    );
+                    None
+                }
+            }
         } else {
-            let by_rom = query_screenscraper_by_rom(
+            match query_screenscraper_by_rom(
                 http,
                 &settings,
                 Some(&system_id),
@@ -1507,13 +1516,30 @@ pub async fn scrape_game_with_options(
                 md5.as_deref(),
                 sha1.as_deref(),
             )
-            .await?;
-
-            if by_rom.is_some() {
-                by_rom
-            } else {
-                query_screenscraper_by_name(http, &settings, Some(&system_id), &current_title)
-                    .await?
+            .await
+            {
+                Ok(Some(by_rom)) => Some(by_rom),
+                Ok(None) => {
+                    match query_screenscraper_by_name(http, &settings, Some(&system_id), &current_title)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!(
+                                "ScreenScraper name search error for game {} ({}): {} — falling back to IGDB/Free sources",
+                                game_id, current_title, e
+                            );
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "ScreenScraper ROM lookup error for game {} ({}): {} — falling back to IGDB/Free sources",
+                        game_id, current_title, e
+                    );
+                    None
+                }
             }
         };
         if res.is_some() {

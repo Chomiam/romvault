@@ -931,6 +931,9 @@ fn parse_romver_slice(slice: &[u8]) -> Option<Ps2RomverInfo> {
 
 /// Inspect raw bytes (or a PS2 4 MiB BIOS dump) for a valid PS2 ROMVER string.
 pub fn inspect_ps2_romver_bytes(data: &[u8]) -> Option<Ps2RomverInfo> {
+    if data.len() < 14 {
+        return None;
+    }
     // 1. Fast path: look for explicit "ROMVER" tag nearby
     if let Some(pos) = data.windows(6).position(|w| w == b"ROMVER") {
         let search_start = pos.saturating_sub(64);
@@ -1173,8 +1176,6 @@ pub fn inspect_sony_pup_bytes(header: &[u8], filename: &str, file_size: u64) -> 
     if header.len() < 24 || &header[0..5] != b"SCEUF" {
         return None;
     }
-    let package_version = u64::from_be_bytes(header[8..16].try_into().ok()?);
-    let image_version = u64::from_be_bytes(header[16..24].try_into().ok()?);
     let lower = filename.to_ascii_lowercase();
 
     let (system_id, slot_id) = if lower.contains("psp2") || lower.contains("font") {
@@ -1185,6 +1186,18 @@ pub fn inspect_sony_pup_bytes(header: &[u8], filename: &str, file_size: u64) -> 
         ("ps3", "ps3_firmware")
     } else {
         ("psvita", "psvita_firmware")
+    };
+
+    let (package_version, image_version) = if system_id == "psvita" {
+        (
+            u64::from_le_bytes(header[8..16].try_into().ok()?),
+            u64::from_le_bytes(header[16..24].try_into().ok()?),
+        )
+    } else {
+        (
+            u64::from_be_bytes(header[8..16].try_into().ok()?),
+            u64::from_be_bytes(header[16..24].try_into().ok()?),
+        )
     };
 
     let version_hint = extract_semver_from_str(filename).or_else(|| {
@@ -1393,9 +1406,9 @@ pub fn identify_bios_file(
 
     // If targeted to a specific system/slot, use that slot as destination but still verify!
     if let (Some(tsys), Some(tslot)) = (target_system, target_slot) {
-        if let Some((_, slot_def)) = find_bios_slot(tsys, tslot) {
+        if let Some((sys_def, slot_def)) = find_bios_slot(tsys, tslot) {
             return Some(analyze_for_slot(
-                tsys,
+                sys_def.system_id,
                 slot_def,
                 filename,
                 path,
@@ -2005,11 +2018,12 @@ fn upsert_bios_record(
     stored_path: &Path,
     hashes: &FileHashes,
     uploaded_by: Option<&str>,
+    remove_replaced_file: bool,
 ) -> rusqlite::Result<BiosFileInfo> {
     let stored_str = stored_path.to_string_lossy().to_string();
     let now = Utc::now().to_rfc3339();
 
-    // Remove any previous DB row (and stale file if path differs) for the same (system_id, slot_id)
+    // Remove any previous DB row (and stale file if path differs and explicitly requested) for the same (system_id, slot_id)
     let existing: Vec<(i64, String)> = conn
         .prepare("SELECT id, stored_path FROM bios_files WHERE system_id = ?1 AND slot_id = ?2")?
         .query_map(params![ident.system_id, ident.slot_id], |r| {
@@ -2019,7 +2033,7 @@ fn upsert_bios_record(
         .collect();
 
     for (old_id, old_path) in existing {
-        if old_path != stored_str {
+        if remove_replaced_file && old_path != stored_str {
             let _ = fs::remove_file(&old_path);
         }
         let _ = conn.execute("DELETE FROM bios_files WHERE id = ?1", params![old_id]);
@@ -2244,22 +2258,59 @@ pub async fn upload_bios(
         .join(format!("bios_upload_{}", uuid::Uuid::new_v4()));
     let _ = fs::create_dir_all(&tmp_dir);
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                let status = e.status();
+                return (
+                    status,
+                    Json(serde_json::json!({
+                        "error": format!("Erreur lors de la réception du formulaire multipart : {}", e)
+                    })),
+                )
+                    .into_response();
+            }
+        };
         let name = field.name().unwrap_or("").to_string();
         if name == "system_id" {
-            if let Ok(val) = field.text().await {
-                let trimmed = val.trim().to_string();
-                if !trimmed.is_empty() {
-                    target_system = Some(trimmed);
+            match field.text().await {
+                Ok(val) => {
+                    let trimmed = val.trim().to_string();
+                    if !trimmed.is_empty() {
+                        target_system = Some(trimmed);
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let status = e.status();
+                    return (
+                        status,
+                        Json(serde_json::json!({ "error": format!("Champ system_id invalide : {}", e) })),
+                    )
+                        .into_response();
                 }
             }
             continue;
         }
         if name == "slot_id" {
-            if let Ok(val) = field.text().await {
-                let trimmed = val.trim().to_string();
-                if !trimmed.is_empty() {
-                    target_slot = Some(trimmed);
+            match field.text().await {
+                Ok(val) => {
+                    let trimmed = val.trim().to_string();
+                    if !trimmed.is_empty() {
+                        target_slot = Some(trimmed);
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let status = e.status();
+                    return (
+                        status,
+                        Json(serde_json::json!({ "error": format!("Champ slot_id invalide : {}", e) })),
+                    )
+                        .into_response();
                 }
             }
             continue;
@@ -2285,16 +2336,32 @@ pub async fn upload_bios(
         };
 
         let mut written = 0u64;
-        while let Ok(Some(chunk)) = field.chunk().await {
-            if let Err(e) = out.write_all(&chunk) {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("Erreur d'écriture : {}", e) })),
-                )
-                    .into_response();
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = out.write_all(&chunk) {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": format!("Erreur d'écriture : {}", e) })),
+                        )
+                            .into_response();
+                    }
+                    written += chunk.len() as u64;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let status = e.status();
+                    return (
+                        status,
+                        Json(serde_json::json!({
+                            "error": format!("Upload interrompu ou trop volumineux : {}", e)
+                        })),
+                    )
+                        .into_response();
+                }
             }
-            written += chunk.len() as u64;
         }
         let _ = out.flush();
 
@@ -2415,6 +2482,7 @@ pub async fn upload_bios(
                     &dest_path,
                     &hashes,
                     Some(&username),
+                    true,
                 ),
                 Err(e) => Err(rusqlite::Error::InvalidParameterName(e.to_string())),
             };
@@ -2702,7 +2770,9 @@ pub async fn scan_bios_dir(
                     hint_sys.as_deref(),
                     hint_slot.as_deref(),
                 ) {
-                    if upsert_bios_record(&conn, &ident, &filename, path, &hashes, None).is_ok() {
+                    if upsert_bios_record(&conn, &ident, &filename, path, &hashes, None, false)
+                        .is_ok()
+                    {
                         indexed_files += 1;
                         if ident.system_id == "switch" && ident.slot_id == "switch_prod_keys" {
                             sync_switch_prod_keys(&data_dir, path);
@@ -2933,28 +3003,136 @@ mod tests {
 
     #[test]
     fn test_sony_pup_inspector_ps3_and_vita() {
-        let mut header = [0u8; 32];
-        header[0..5].copy_from_slice(b"SCEUF");
-        header[8..16].copy_from_slice(&1u64.to_be_bytes());
-        header[16..24].copy_from_slice(&49100u64.to_be_bytes());
+        let mut ps3_header = [0u8; 32];
+        ps3_header[0..5].copy_from_slice(b"SCEUF");
+        ps3_header[8..16].copy_from_slice(&1u64.to_be_bytes());
+        ps3_header[16..24].copy_from_slice(&49100u64.to_be_bytes());
 
-        let ps3 = inspect_sony_pup_bytes(&header, "PS3UPDAT.PUP", 200 * 1024 * 1024)
+        let ps3 = inspect_sony_pup_bytes(&ps3_header, "PS3UPDAT.PUP", 200 * 1024 * 1024)
             .expect("PS3 PUP should be detected");
         assert_eq!(ps3.system_id, "ps3");
         assert_eq!(ps3.slot_id, "ps3_firmware");
         assert_eq!(ps3.package_version, 1);
         assert_eq!(ps3.image_version, 49100);
 
-        let vita = inspect_sony_pup_bytes(&header, "PSVUPDAT.PUP", 130 * 1024 * 1024)
+        let mut vita_header = [0u8; 32];
+        vita_header[0..5].copy_from_slice(b"SCEUF");
+        vita_header[8..16].copy_from_slice(&1u64.to_le_bytes());
+        vita_header[16..24].copy_from_slice(&0x0374_0011u64.to_le_bytes());
+
+        let vita = inspect_sony_pup_bytes(&vita_header, "PSVUPDAT.PUP", 130 * 1024 * 1024)
             .expect("PS Vita PUP should be detected");
         assert_eq!(vita.system_id, "psvita");
         assert_eq!(vita.slot_id, "psvita_firmware");
+        assert_eq!(vita.package_version, 1);
+        assert_eq!(vita.image_version, 0x0374_0011);
 
-        let font = inspect_sony_pup_bytes(&header, "PSP2UPDAT.PUP", 20 * 1024 * 1024)
+        let font = inspect_sony_pup_bytes(&vita_header, "PSP2UPDAT.PUP", 20 * 1024 * 1024)
             .expect("PS Vita font PUP should be detected");
         assert_eq!(font.system_id, "psvita");
         assert_eq!(font.slot_id, "psvita_font");
+        assert_eq!(font.package_version, 1);
+        assert_eq!(font.image_version, 0x0374_0011);
 
         assert!(inspect_sony_pup_bytes(b"NOT_A_PUP_HEADER_AT_ALL_1234", "PS3UPDAT.PUP", 100).is_none());
+    }
+
+    #[test]
+    fn test_ps2_romver_inspector_handles_empty_and_short_input() {
+        assert!(inspect_ps2_romver_bytes(&[]).is_none());
+        assert!(inspect_ps2_romver_bytes(b"short").is_none());
+        assert!(inspect_ps2_romver_bytes(b"1234567890123").is_none());
+    }
+
+    #[test]
+    fn test_identify_bios_file_normalizes_target_system_case() {
+        let tmp = std::env::temp_dir().join(format!(
+            "romvault_test_bios_case_{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&tmp, vec![0u8; 16384]).unwrap();
+        let hashes = compute_hashes_streaming(&tmp).unwrap();
+
+        let ident = identify_bios_file(
+            "gba_bios.bin",
+            &tmp,
+            &hashes,
+            Some("GBA"),
+            Some("gba_bios"),
+        )
+        .expect("Targeted BIOS upload with uppercase system_id should still match");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(ident.system_id, "gba");
+        assert_eq!(ident.slot_id, "gba_bios");
+    }
+
+    #[test]
+    fn test_scan_bios_dir_never_deletes_duplicate_slot_files() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "romvault_test_bios_scan_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let file1 = tmp_dir.join("gba_bios_a.bin");
+        let file2 = tmp_dir.join("gba_bios_b.bin");
+        fs::write(&file1, vec![1u8; 16384]).unwrap();
+        fs::write(&file2, vec![2u8; 16384]).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bios_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                system_id TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'bios',
+                filename TEXT NOT NULL,
+                stored_path TEXT NOT NULL UNIQUE,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                md5 TEXT NOT NULL DEFAULT '',
+                sha1 TEXT NOT NULL DEFAULT '',
+                crc32 TEXT NOT NULL DEFAULT '',
+                detected_name TEXT NOT NULL DEFAULT '',
+                detected_version TEXT,
+                detected_region TEXT,
+                detected_languages TEXT,
+                extra_info TEXT,
+                verification_status TEXT NOT NULL DEFAULT 'present',
+                uploaded_by TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let h1 = compute_hashes_streaming(&file1).unwrap();
+        let h2 = compute_hashes_streaming(&file2).unwrap();
+        let ident = IdentifiedBios {
+            system_id: "gba".to_string(),
+            slot_id: "gba_bios".to_string(),
+            kind: "bios".to_string(),
+            detected_name: "GBA BIOS".to_string(),
+            detected_version: None,
+            detected_region: None,
+            detected_languages: None,
+            extra_info: None,
+            verification_status: "present".to_string(),
+        };
+
+        // Scan mode: remove_replaced_file = false must NEVER delete file1 when indexing file2
+        upsert_bios_record(&conn, &ident, "gba_bios_a.bin", &file1, &h1, None, false).unwrap();
+        upsert_bios_record(&conn, &ident, "gba_bios_b.bin", &file2, &h2, None, false).unwrap();
+
+        assert!(
+            file1.exists(),
+            "scan mode must never delete existing BIOS file on disk"
+        );
+        assert!(
+            file2.exists(),
+            "second BIOS file must also remain on disk"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -10,15 +10,15 @@ use crate::models::{AppSettings, SafeSettingsResponse, UpdateSettingsRequest};
 pub type DbPool = Pool<SqliteConnectionManager>;
 
 pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
-    let manager = SqliteConnectionManager::file(db_path);
+    let manager = SqliteConnectionManager::file(db_path).with_init(|c| {
+        c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;")
+    });
     let pool = Pool::builder().max_size(24).build(manager)?;
     let conn = pool.get()?;
 
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
-        PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 10000;
 
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -530,4 +530,41 @@ pub fn save_igdb_creds(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_pool_sets_foreign_keys_and_busy_timeout_on_all_connections() {
+        let dir = std::env::temp_dir().join(format!(
+            "romvault_db_pool_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("pool_test.db");
+
+        let pool = init_pool(&db_path, "/tmp/roms").expect("init_pool should succeed");
+
+        // Hold multiple simultaneous connections so r2d2 must open distinct SQLite handles
+        let conns: Vec<_> = (0..4)
+            .map(|_| pool.get().expect("should acquire pool connection"))
+            .collect();
+
+        for (idx, conn) in conns.iter().enumerate() {
+            let fk: i64 = conn
+                .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+                .expect("PRAGMA foreign_keys should succeed");
+            let busy: i64 = conn
+                .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                .expect("PRAGMA busy_timeout should succeed");
+            assert_eq!(fk, 1, "connection {} must have foreign_keys = 1", idx);
+            assert_eq!(busy, 10000, "connection {} must have busy_timeout = 10000", idx);
+        }
+
+        drop(conns);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

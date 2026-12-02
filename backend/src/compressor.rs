@@ -708,9 +708,10 @@ fn parse_cue_companions(cue_path: &Path) -> Vec<PathBuf> {
     let Some(dir) = cue_path.parent() else {
         return Vec::new();
     };
-    let Ok(content) = fs::read_to_string(cue_path) else {
+    let Ok(bytes) = fs::read(cue_path) else {
         return Vec::new();
     };
+    let content = String::from_utf8_lossy(&bytes);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -745,9 +746,10 @@ fn parse_gdi_companions(gdi_path: &Path) -> Vec<PathBuf> {
     let Some(dir) = gdi_path.parent() else {
         return Vec::new();
     };
-    let Ok(content) = fs::read_to_string(gdi_path) else {
+    let Ok(bytes) = fs::read(gdi_path) else {
         return Vec::new();
     };
+    let content = String::from_utf8_lossy(&bytes);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -810,8 +812,23 @@ pub fn parse_optical_companions(master_path: &Path) -> Vec<PathBuf> {
     }
 }
 
+fn resolve_m3u_entry_dir(scan_dir: &Path, rel_dir: &str) -> PathBuf {
+    let mut resolved = scan_dir.to_path_buf();
+    for part in rel_dir.split(&['/', '\\'][..]) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
+    }
+    resolved
+}
+
 /// Atomically updates all `.m3u` playlists in `dir` (and its parent if nested inside a disc folder)
-/// that reference `old_filename`, replacing it with `new_filename`.
+/// that reference `old_filename` inside `dir`, replacing it with `new_filename`.
 pub fn update_m3u_playlists(dir: &Path, old_filename: &str, new_filename: &str) -> Result<usize> {
     if old_filename == new_filename {
         return Ok(0);
@@ -851,21 +868,19 @@ pub fn update_m3u_playlists(dir: &Path, old_filename: &str, new_filename: &str) 
 
             for line in content.lines() {
                 let trimmed = line.trim();
-                let normalized = trimmed.replace('\\', "/");
-                if trimmed == old_filename {
-                    new_lines.push(new_filename.to_string());
-                    changed = true;
-                } else if let Some(pos) = normalized.rfind('/') {
-                    let base = &normalized[pos + 1..];
-                    if base == old_filename {
-                        let sep = if trimmed.contains('\\') { '\\' } else { '/' };
-                        let orig_pos = trimmed.rfind(sep).unwrap_or(pos);
-                        let prefix = &trimmed[..=orig_pos];
+                if let Some(sep_pos) = trimmed.rfind(&['/', '\\'][..]) {
+                    let base = &trimmed[sep_pos + 1..];
+                    let rel_dir = &trimmed[..sep_pos];
+                    if base == old_filename && resolve_m3u_entry_dir(&scan_dir, rel_dir) == dir {
+                        let prefix = &trimmed[..=sep_pos];
                         new_lines.push(format!("{}{}", prefix, new_filename));
                         changed = true;
                     } else {
                         new_lines.push(line.to_string());
                     }
+                } else if trimmed == old_filename && scan_dir == dir {
+                    new_lines.push(new_filename.to_string());
+                    changed = true;
                 } else {
                     new_lines.push(line.to_string());
                 }
@@ -1923,6 +1938,8 @@ pub struct CompressionBatchState {
     pub recent_items: Vec<CompressionItemLog>,
     pub errors: Vec<CompressionItemLog>,
     pub recovery: Option<CompressionRecoveryInfo>,
+    #[serde(skip)]
+    pub cancel_token: Arc<AtomicBool>,
 }
 
 impl Default for CompressionBatchState {
@@ -1949,6 +1966,7 @@ impl Default for CompressionBatchState {
             recent_items: Vec::new(),
             errors: Vec::new(),
             recovery: current_recovery_info(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -2042,10 +2060,37 @@ pub enum SingleItemOutcome {
 
 static COMPRESS_BATCH_STATE: OnceLock<Mutex<CompressionBatchState>> = OnceLock::new();
 static COMPRESS_PAUSE_FLAG: AtomicBool = AtomicBool::new(false);
-static COMPRESS_CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
+static WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CANCEL_TOKEN: OnceLock<StdMutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 static ACTIVE_CHILD_PID: AtomicU32 = AtomicU32::new(0);
 static LAST_RUN_OPTIONS: OnceLock<StdMutex<CompressionRunOptions>> = OnceLock::new();
 static RECOVERY_INFO: OnceLock<StdMutex<Option<CompressionRecoveryInfo>>> = OnceLock::new();
+
+struct WorkerActiveGuard;
+
+impl Drop for WorkerActiveGuard {
+    fn drop(&mut self) {
+        WORKER_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn active_cancel_token_lock() -> &'static StdMutex<Option<Arc<AtomicBool>>> {
+    ACTIVE_CANCEL_TOKEN.get_or_init(|| StdMutex::new(None))
+}
+
+fn set_active_cancel_token(token: Arc<AtomicBool>) {
+    if let Ok(mut g) = active_cancel_token_lock().lock() {
+        *g = Some(token);
+    }
+}
+
+fn cancel_active_token() {
+    if let Ok(g) = active_cancel_token_lock().lock() {
+        if let Some(ref tok) = *g {
+            tok.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 fn compress_batch_state() -> &'static Mutex<CompressionBatchState> {
     COMPRESS_BATCH_STATE.get_or_init(|| Mutex::new(CompressionBatchState::default()))
@@ -2069,14 +2114,20 @@ fn kill_active_child() {
     let pid = ACTIVE_CHILD_PID.swap(0, Ordering::SeqCst);
     if pid > 0 {
         unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            let pgid = -(pid as libc::pid_t);
+            if libc::kill(pgid, libc::SIGKILL) != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
         }
     }
 }
 
 /// Triggered on SIGTERM/SIGINT so `docker stop` never leaves zombie tools or partial writes.
 pub fn request_graceful_cancel() {
-    COMPRESS_CANCEL_FLAG.store(true, Ordering::SeqCst);
+    cancel_active_token();
     COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
     kill_active_child();
 }
@@ -2250,21 +2301,10 @@ fn cleanup_roms_compression_artifacts(roms_dir: &Path) -> (usize, usize, u64) {
     (restored, cleaned_bak, freed_bytes)
 }
 
-/// Legacy filesystem-only cleanup helper (kept for compatibility and unit tests).
-pub fn cleanup_temp_compression_on_startup(roms_dir: &Path) {
-    let (restored, cleaned_bak, freed_bytes) = cleanup_roms_compression_artifacts(roms_dir);
-    if restored > 0 || cleaned_bak > 0 || freed_bytes > 0 {
-        info!(
-            "Compression startup cleanup: restored {} backup(s), removed {} stale backup(s), freed {} bytes",
-            restored, cleaned_bak, freed_bytes
-        );
-    }
-}
-
 /// Full crash-recovery executed on server startup:
 /// 1. Restores any `.romvault_bak` backups atomically (zero data loss).
 /// 2. Purges `<roms_dir>/.romvault_tmp/` and any journal-recorded `temp_dir`, measuring freed bytes.
-/// 3. Removes partial `target_path` orphans when `source_path` is still intact.
+/// 3. Preserves `target_path` and cleans up `source_path` when DB already committed; otherwise removes partial `target_path` orphans when `source_path` is still intact.
 /// 4. Marks all in-flight and pending items of interrupted runs as `interrupted`.
 /// 5. Populates `CompressionRecoveryInfo` exposed in `CompressionBatchState.recovery`.
 pub fn recover_interrupted_compression_on_startup(
@@ -2282,19 +2322,22 @@ pub fn recover_interrupted_compression_on_startup(
     let now = Utc::now().to_rfc3339();
     let mut affected_runs: HashSet<String> = HashSet::new();
 
-    // 3. Inspect any rows stuck in active stages
+    // 3. Inspect any rows stuck in active stages (including 'committed' where post-commit cleanup didn't finish)
     let active_rows: Vec<(
         i64,
         String,
         String,
+        i64,
+        String,
         Option<String>,
         Option<String>,
         Option<String>,
+        String,
     )> = conn
         .prepare(
-            "SELECT id, run_id, source_path, target_path, backup_path, temp_dir
+            "SELECT id, run_id, target_kind, target_id, source_path, target_path, backup_path, temp_dir, stage
              FROM compression_journal
-             WHERE stage IN ('checking', 'extracting', 'compressing', 'verifying', 'committing')",
+             WHERE stage IN ('checking', 'extracting', 'compressing', 'verifying', 'committing', 'committed')",
         )
         .and_then(|mut stmt| {
             let iter = stmt.query_map([], |r| {
@@ -2305,15 +2348,27 @@ pub fn recover_interrupted_compression_on_startup(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
                 ))
             })?;
             Ok(iter.filter_map(|r| r.ok()).collect())
         })
         .unwrap_or_default();
 
-    for (row_id, run_id, source_path, target_path, backup_path, temp_dir) in active_rows {
-        affected_runs.insert(run_id);
-
+    for (
+        row_id,
+        run_id,
+        target_kind,
+        target_id,
+        source_path,
+        target_path,
+        backup_path,
+        temp_dir,
+        stage,
+    ) in active_rows
+    {
         // Clean any recorded temp_dir that wasn't inside roms_dir/.romvault_tmp
         if let Some(ref td) = temp_dir {
             let td_path = Path::new(td);
@@ -2325,8 +2380,73 @@ pub fn recover_interrupted_compression_on_startup(
             }
         }
 
-        // Restore recorded backup_path if it still exists and source is missing/empty
         let src = Path::new(&source_path);
+        let db_already_points_to_target = target_path.as_ref().map_or(false, |tp| {
+            let sql = if target_kind == "game" {
+                "SELECT file_path FROM games WHERE id = ?1"
+            } else {
+                "SELECT file_path FROM game_extras WHERE id = ?1"
+            };
+            conn.query_row(sql, params![target_id], |r| r.get::<_, String>(0))
+                .map(|fp| fp == *tp)
+                .unwrap_or(false)
+        });
+        let is_committed = stage == "committed" || db_already_points_to_target;
+
+        if is_committed {
+            // DB transaction already committed to `target_path`!
+            // Preserve `target_path`, finish removing `source_path` (and optical companions / stale backup),
+            // and mark the journal row `completed`.
+            if let Some(ref bp) = backup_path {
+                let bak = Path::new(bp);
+                if bak.is_file() {
+                    let bak_len = fs::metadata(bak).map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(bak).is_ok() {
+                        freed_temp_bytes = freed_temp_bytes.saturating_add(bak_len);
+                    }
+                }
+            }
+
+            if let Some(ref tp) = target_path {
+                if tp != &source_path && Path::new(tp).is_file() {
+                    if src.is_file() {
+                        let companions = parse_optical_companions(src);
+                        for comp in companions {
+                            if comp.is_file() {
+                                let sz = fs::metadata(&comp).map(|m| m.len()).unwrap_or(0);
+                                if fs::remove_file(&comp).is_ok() {
+                                    freed_temp_bytes = freed_temp_bytes.saturating_add(sz);
+                                }
+                            }
+                        }
+                        let src_len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+                        if fs::remove_file(src).is_ok() {
+                            freed_temp_bytes = freed_temp_bytes.saturating_add(src_len);
+                        }
+                    }
+                    if let (Some(parent), Some(old_name), Some(new_name)) = (
+                        src.parent(),
+                        src.file_name().and_then(|s| s.to_str()),
+                        Path::new(tp).file_name().and_then(|s| s.to_str()),
+                    ) {
+                        let _ = update_m3u_playlists(parent, old_name, new_name);
+                    }
+                }
+            }
+
+            let _ = conn.execute(
+                "UPDATE compression_journal
+                 SET stage = 'completed',
+                     updated_at = ?1
+                 WHERE id = ?2",
+                params![now, row_id],
+            );
+            continue;
+        }
+
+        affected_runs.insert(run_id);
+
+        // Restore recorded backup_path if it still exists and source is missing/empty
         if let Some(ref bp) = backup_path {
             let bak = Path::new(bp);
             if bak.is_file() {
@@ -2490,8 +2610,9 @@ async fn run_command_with_progress(
     cpu_cfg: &CpuProfileConfig,
     watch_dir: Option<&Path>,
     progress_cb: Option<&(dyn Fn(f32) + Send + Sync)>,
+    cancel_token: &Arc<AtomicBool>,
 ) -> Result<String> {
-    if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+    if cancel_token.load(Ordering::SeqCst) {
         return Err(anyhow!("Compression annulée par l'utilisateur"));
     }
 
@@ -2521,10 +2642,12 @@ async fn run_command_with_progress(
         cmd.current_dir(dir);
     }
 
-    // Always lower OS CPU scheduling priority so NAS web UI, SMB, Jellyfin, etc. stay responsive
+    // Always lower OS CPU scheduling priority so NAS web UI, SMB, Jellyfin, etc. stay responsive,
+    // and place the child in its own process group so cancellation kills wrapped tools too.
     let nice_val = cpu_cfg.nice_val;
     unsafe {
         cmd.pre_exec(move || {
+            libc::setpgid(0, 0);
             libc::setpriority(libc::PRIO_PROCESS, 0, nice_val);
             Ok(())
         });
@@ -2609,7 +2732,7 @@ async fn run_command_with_progress(
                 }
             }
             _ = watchdog_tick.tick() => {
-                if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+                if cancel_token.load(Ordering::SeqCst) {
                     kill_active_child();
                     let _ = child.kill().await;
                     break;
@@ -2649,7 +2772,7 @@ async fn run_command_with_progress(
         ));
     }
 
-    if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+    if cancel_token.load(Ordering::SeqCst) {
         return Err(anyhow!("Compression annulée par l'utilisateur"));
     }
 
@@ -2737,6 +2860,7 @@ async fn update_stage(stage: &str, pct: f32) {
 }
 
 /// Executes the full 7-step atomic compression pipeline on a single candidate.
+#[allow(clippy::too_many_arguments)]
 pub async fn compress_single_candidate(
     pool: &DbPool,
     roms_dir: &Path,
@@ -2746,6 +2870,7 @@ pub async fn compress_single_candidate(
     opts: &CompressionRunOptions,
     run_id: &str,
     track_batch_ui: bool,
+    cancel_token: &Arc<AtomicBool>,
 ) -> Result<SingleItemOutcome> {
     let cpu_cfg = resolve_cpu_profile_from_env(Some(&opts.cpu_profile));
 
@@ -2945,6 +3070,7 @@ pub async fn compress_single_candidate(
             &cpu_cfg,
             Some(&tmp_dir),
             progress_cb_holder.as_deref(),
+            cancel_token,
         )
         .await
         {
@@ -3034,6 +3160,7 @@ pub async fn compress_single_candidate(
                     &cpu_cfg,
                     Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
+                    cancel_token,
                 )
                 .await
                 {
@@ -3062,6 +3189,7 @@ pub async fn compress_single_candidate(
                     &cpu_cfg,
                     Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
+                    cancel_token,
                 )
                 .await
                 {
@@ -3106,6 +3234,7 @@ pub async fn compress_single_candidate(
                     &cpu_cfg,
                     Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
+                    cancel_token,
                 )
                 .await
                 {
@@ -3135,6 +3264,7 @@ pub async fn compress_single_candidate(
                     &cpu_cfg,
                     Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
+                    cancel_token,
                 )
                 .await
                 {
@@ -3183,6 +3313,7 @@ pub async fn compress_single_candidate(
                     &cpu_cfg,
                     Some(&tmp_dir),
                     None,
+                    cancel_token,
                 )
                 .await
                 {
@@ -3255,6 +3386,7 @@ pub async fn compress_single_candidate(
                 &cpu_cfg,
                 Some(&tmp_dir),
                 progress_cb_holder.as_deref(),
+                cancel_token,
             )
             .await
             {
@@ -3318,6 +3450,7 @@ pub async fn compress_single_candidate(
                 &cpu_cfg,
                 Some(&tmp_dir),
                 progress_cb_holder.as_deref(),
+                cancel_token,
             )
             .await
             {
@@ -3382,6 +3515,7 @@ pub async fn compress_single_candidate(
                 &cpu_cfg,
                 Some(&tmp_dir),
                 progress_cb_holder.as_deref(),
+                cancel_token,
             )
             .await
             {
@@ -3444,6 +3578,7 @@ pub async fn compress_single_candidate(
                 &cpu_cfg,
                 Some(&tmp_dir),
                 None,
+                cancel_token,
             )
             .await
             {
@@ -3514,6 +3649,7 @@ pub async fn compress_single_candidate(
                 &cpu_cfg,
                 Some(&tmp_dir),
                 None,
+                cancel_token,
             )
             .await
             {
@@ -3539,6 +3675,7 @@ pub async fn compress_single_candidate(
                 &cpu_cfg,
                 Some(&tmp_dir),
                 None,
+                cancel_token,
             )
             .await
             {
@@ -3563,6 +3700,7 @@ pub async fn compress_single_candidate(
                 &cpu_cfg,
                 Some(&tmp_dir),
                 None,
+                cancel_token,
             )
             .await
             {
@@ -3826,6 +3964,13 @@ pub async fn compress_single_candidate(
             )?;
         }
 
+        let _ = tx.execute(
+            "UPDATE compression_journal
+             SET stage = 'committed', target_path = ?1, updated_at = ?2
+             WHERE run_id = ?3 AND item_key = ?4",
+            params![dest_path_str, now, run_id, candidate.item_key],
+        );
+
         tx.commit()?;
         Ok(())
     })();
@@ -3888,10 +4033,13 @@ pub async fn start_compression_batch(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartCompressionRequest>,
 ) -> impl IntoResponse {
-    // Reject if a batch is already active
+    // Reject if a batch is already active or previous worker is still winding down
     {
         let guard = compress_batch_state().lock().await;
-        if guard.status == "running" || guard.status == "paused" {
+        if guard.status == "running"
+            || guard.status == "paused"
+            || WORKER_ACTIVE.load(Ordering::SeqCst)
+        {
             return (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
@@ -3924,21 +4072,27 @@ pub async fn start_compression_batch(
         let mut set = HashSet::new();
         let mut has_explicit = false;
         if let Some(ref keys) = req.item_keys {
-            has_explicit = true;
-            for k in keys {
-                set.insert(k.clone());
+            if !keys.is_empty() {
+                has_explicit = true;
+                for k in keys {
+                    set.insert(k.clone());
+                }
             }
         }
         if let Some(ref gids) = req.game_ids {
-            has_explicit = true;
-            for id in gids {
-                set.insert(format!("game:{}", id));
+            if !gids.is_empty() {
+                has_explicit = true;
+                for id in gids {
+                    set.insert(format!("game:{}", id));
+                }
             }
         }
         if let Some(ref eids) = req.extra_ids {
-            has_explicit = true;
-            for id in eids {
-                set.insert(format!("extra:{}", id));
+            if !eids.is_empty() {
+                has_explicit = true;
+                for id in eids {
+                    set.insert(format!("extra:{}", id));
+                }
             }
         }
         if has_explicit {
@@ -4018,15 +4172,32 @@ pub async fn start_compression_batch(
         *guard = run_opts.clone();
     }
 
-    // Persist batch journal in SQLite before spawning so a hard crash is 100% recoverable
-    journal_insert_batch(&state.db, &run_id, &targets, &run_opts);
-
-    COMPRESS_CANCEL_FLAG.store(false, Ordering::SeqCst);
-    COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
-    ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
-
-    {
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    let worker_guard = {
         let mut guard = compress_batch_state().lock().await;
+        if guard.status == "running"
+            || guard.status == "paused"
+            || WORKER_ACTIVE
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Une compression groupée est déjà en cours ou en cours d'arrêt."
+                })),
+            )
+                .into_response();
+        }
+        let wg = WorkerActiveGuard;
+
+        // Persist batch journal in SQLite before spawning so a hard crash is 100% recoverable
+        journal_insert_batch(&state.db, &run_id, &targets, &run_opts);
+
+        set_active_cancel_token(cancel_token.clone());
+        COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
+        ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+
         *guard = CompressionBatchState {
             run_id: Some(run_id.clone()),
             status: "running".to_string(),
@@ -4048,8 +4219,10 @@ pub async fn start_compression_batch(
             recent_items: Vec::new(),
             errors: Vec::new(),
             recovery: current_recovery_info(),
+            cancel_token: cancel_token.clone(),
         };
-    }
+        wg
+    };
 
     log_event(
         &state.db,
@@ -4075,6 +4248,8 @@ pub async fn start_compression_batch(
         run_id,
         admin.0.id,
         admin.0.username,
+        cancel_token,
+        worker_guard,
     );
 
     let snapshot = compress_batch_state().lock().await.clone();
@@ -4103,11 +4278,12 @@ pub async fn cancel_compression_batch(
     _admin: AdminUser,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    COMPRESS_CANCEL_FLAG.store(true, Ordering::SeqCst);
+    cancel_active_token();
     COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
     kill_active_child();
 
     let mut guard = compress_batch_state().lock().await;
+    guard.cancel_token.store(true, Ordering::SeqCst);
     if let Some(ref rid) = guard.run_id {
         journal_mark_cancelled(&state.db, rid);
     }
@@ -4341,24 +4517,27 @@ fn spawn_compression_worker(
     run_id: String,
     user_id: i64,
     username: String,
+    cancel_token: Arc<AtomicBool>,
+    worker_guard: WorkerActiveGuard,
 ) {
     tokio::spawn(async move {
+        let _worker_guard = worker_guard;
         let data_dir = state.config.data_dir.clone();
         let total_source_bytes: i64 = targets.iter().map(|t| t.source_size).sum();
         let start_instant = Instant::now();
 
         for (idx, cand) in targets.into_iter().enumerate() {
             // Short cooperative pause between files so NAS I/O and web UI always breathe
-            if idx > 0 && !COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+            if idx > 0 && !cancel_token.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(INTER_FILE_COOPERATIVE_PAUSE_MS)).await;
             }
 
             while COMPRESS_PAUSE_FLAG.load(Ordering::SeqCst)
-                && !COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst)
+                && !cancel_token.load(Ordering::SeqCst)
             {
                 tokio::time::sleep(Duration::from_millis(350)).await;
             }
-            if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+            if cancel_token.load(Ordering::SeqCst) {
                 break;
             }
 
@@ -4388,10 +4567,11 @@ fn spawn_compression_worker(
                 &run_opts,
                 &run_id,
                 true,
+                &cancel_token,
             )
             .await;
 
-            if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+            if cancel_token.load(Ordering::SeqCst) {
                 break;
             }
 
@@ -4555,7 +4735,7 @@ fn spawn_compression_worker(
         let _ = fs::remove_dir_all(&run_tmp);
         invalidate_storage_cache();
 
-        let cancelled = COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst);
+        let cancelled = cancel_token.load(Ordering::SeqCst);
         if cancelled {
             journal_mark_cancelled(&state.db, &run_id);
         }
@@ -4850,6 +5030,7 @@ mod tests {
             &run_opts,
             "test-run-1",
             false,
+            &Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
@@ -4945,6 +5126,7 @@ mod tests {
             &run_opts,
             "test-run-2",
             false,
+            &Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
@@ -5010,6 +5192,7 @@ mod tests {
             &run_opts,
             "test-run-3",
             false,
+            &Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
@@ -5080,6 +5263,7 @@ mod tests {
             &run_opts,
             "test-run-4",
             false,
+            &Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
@@ -5254,7 +5438,7 @@ mod tests {
         let orphan_bak = PathBuf::from(format!("{}.romvault_bak", orphan_orig.display()));
         fs::write(&orphan_bak, b"original-bytes").unwrap();
 
-        cleanup_temp_compression_on_startup(&roms_dir);
+        let _ = cleanup_roms_compression_artifacts(&roms_dir);
         assert!(!roms_dir.join(".romvault_tmp").exists());
         assert!(!orphan_bak.exists());
         assert_eq!(fs::read(&orphan_orig).unwrap(), b"original-bytes");
@@ -5499,5 +5683,157 @@ mod tests {
             classify_compression_error("chdman a échoué (code 1) : invalid cue sheet"),
             "tool_error"
         );
+    }
+
+    #[test]
+    fn test_crash_recovery_preserves_committed_target_when_db_already_updated() {
+        let dir = make_temp_test_dir("crash_recovery_committed");
+        let data_dir = dir.join("data");
+        let roms_dir = dir.join("roms");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(roms_dir.join("psx")).unwrap();
+
+        let db_path = data_dir.join("romvault.db");
+        let pool = init_pool(&db_path, &roms_dir.to_string_lossy()).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let run_id = "run-crash-committed-001";
+
+        let src_cue = roms_dir.join("psx").join("FF7.cue");
+        let src_bin = roms_dir.join("psx").join("FF7.bin");
+        let tgt_chd = roms_dir.join("psx").join("FF7.chd");
+        fs::write(&src_cue, b"FILE \"FF7.bin\" BINARY\n  TRACK 01 MODE2/2352\n").unwrap();
+        fs::write(&src_bin, b"ORIGINAL_BIN_DATA").unwrap();
+        fs::write(&tgt_chd, b"COMMITTED_CHD_DATA").unwrap();
+
+        {
+            let conn = pool.get().unwrap();
+            let opts_json = serde_json::to_string(&CompressionRunOptions::default()).unwrap();
+
+            conn.execute(
+                "INSERT INTO games (id, system_id, filename, file_path, title, file_size, created_at, updated_at)
+                 VALUES (42, 'psx', 'FF7.chd', ?1, 'Final Fantasy VII', 18, ?2, ?2)",
+                params![tgt_chd.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO compression_journal (
+                    run_id, item_key, target_kind, target_id, system_id, title,
+                    source_path, target_path, stage, options_json, created_at, updated_at
+                 ) VALUES (?1, 'game:42', 'game', 42, 'psx', 'Final Fantasy VII', ?2, ?3, 'committed', ?4, ?5, ?5)",
+                params![
+                    run_id,
+                    src_cue.to_string_lossy().to_string(),
+                    tgt_chd.to_string_lossy().to_string(),
+                    opts_json,
+                    now
+                ],
+            )
+            .unwrap();
+        }
+
+        let _ = recover_interrupted_compression_on_startup(&pool, &roms_dir);
+
+        // Committed target MUST be preserved, source + companion MUST be removed, journal marked completed
+        assert!(tgt_chd.is_file(), "Committed target_path must be preserved");
+        assert_eq!(fs::read(&tgt_chd).unwrap(), b"COMMITTED_CHD_DATA");
+        assert!(!src_cue.exists(), "Old source_path should be cleaned up");
+        assert!(!src_bin.exists(), "Old optical companion should be cleaned up");
+
+        let conn = pool.get().unwrap();
+        let stage: String = conn
+            .query_row(
+                "SELECT stage FROM compression_journal WHERE run_id = ?1 AND item_key = 'game:42'",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stage, "completed");
+
+        set_recovery_info(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cancel_token_is_scoped_per_run() {
+        let token_run_a = Arc::new(AtomicBool::new(false));
+        set_active_cancel_token(token_run_a.clone());
+
+        // Cancel run A
+        cancel_active_token();
+        assert!(
+            token_run_a.load(Ordering::SeqCst),
+            "Run A token must be cancelled"
+        );
+
+        // Starting run B installs a brand-new token and must NOT reset run A's token
+        let token_run_b = Arc::new(AtomicBool::new(false));
+        set_active_cancel_token(token_run_b.clone());
+
+        assert!(
+            token_run_a.load(Ordering::SeqCst),
+            "Run A token must stay cancelled even after run B starts"
+        );
+        assert!(
+            !token_run_b.load(Ordering::SeqCst),
+            "Run B token must start un-cancelled"
+        );
+    }
+
+    #[test]
+    fn test_parse_cue_companions_handles_non_utf8_bytes() {
+        let dir = make_temp_test_dir("cue_non_utf8");
+        let cue_path = dir.join("game.cue");
+        let bin_path = dir.join("track01.bin");
+        fs::write(&bin_path, b"BIN_DATA").unwrap();
+
+        // Latin-1 / Shift-JIS comment bytes (0xE9 = é in ISO-8859-1, invalid UTF-8)
+        let mut cue_bytes = Vec::new();
+        cue_bytes.extend_from_slice(b"REM Caf\xE9 Edition\r\n");
+        cue_bytes.extend_from_slice(b"FILE \"track01.bin\" BINARY\r\n");
+        cue_bytes.extend_from_slice(b"  TRACK 01 MODE2/2352\r\n");
+        fs::write(&cue_path, &cue_bytes).unwrap();
+
+        let companions = parse_cue_companions(&cue_path);
+        assert_eq!(companions, vec![bin_path]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_m3u_does_not_rewrite_other_game_subfolder_and_handles_mixed_slashes() {
+        let dir = make_temp_test_dir("m3u_subfolders");
+        let ff7_dir = dir.join("FF7");
+        let mgs_dir = dir.join("MGS");
+        fs::create_dir_all(&ff7_dir).unwrap();
+        fs::create_dir_all(&mgs_dir).unwrap();
+
+        // M3U in parent referencing MGS/Disc 1.cue must NOT be touched when converting FF7/Disc 1.cue
+        let mgs_m3u = dir.join("MGS.m3u");
+        fs::write(&mgs_m3u, "MGS/Disc 1.cue\nMGS/Disc 2.cue\n").unwrap();
+
+        // M3U in parent referencing FF7 with mixed slashes (./FF7\Disc 1.cue and .\FF7/Disc 1.cue)
+        let ff7_m3u = dir.join("FF7.m3u");
+        fs::write(
+            &ff7_m3u,
+            "./FF7\\Disc 1.cue\n.\\FF7/Disc 1.cue\nFF7/Disc 2.cue\n",
+        )
+        .unwrap();
+
+        let updated = update_m3u_playlists(&ff7_dir, "Disc 1.cue", "Disc 1.chd").unwrap();
+        assert_eq!(updated, 1);
+
+        assert_eq!(
+            fs::read_to_string(&mgs_m3u).unwrap(),
+            "MGS/Disc 1.cue\nMGS/Disc 2.cue\n",
+            "Other game's M3U in parent dir must not be rewritten"
+        );
+        assert_eq!(
+            fs::read_to_string(&ff7_m3u).unwrap(),
+            "./FF7\\Disc 1.chd\n.\\FF7/Disc 1.chd\nFF7/Disc 2.cue\n",
+            "Target game's M3U with mixed slashes must preserve prefixes and update filename"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

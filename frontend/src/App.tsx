@@ -36,6 +36,7 @@ import type {
   ImportJob,
   ScrapeBatchState,
   User,
+  UserProfile,
 } from './types';
 
 type Tab =
@@ -107,12 +108,14 @@ export default function App() {
     }
   }, []);
 
+  const userId = user?.id ?? null;
+
   useEffect(() => {
     refreshAuth();
   }, [refreshAuth]);
 
   useEffect(() => {
-    if (user) {
+    if (userId !== null) {
       refreshData();
       api
         .getScrapeStatus()
@@ -123,7 +126,7 @@ export default function App() {
         .then(setCompressBatch)
         .catch(() => {});
     }
-  }, [user, refreshData]);
+  }, [userId, refreshData]);
 
   // Global live polling for the bottom-right Scrape Floating Dock & Scraping tab
   const scrapeActive =
@@ -131,7 +134,7 @@ export default function App() {
   const prevScrapeStatus = React.useRef<string | undefined>(undefined);
 
   useEffect(() => {
-    if (!user || !scrapeActive) return;
+    if (userId === null || !scrapeActive) return;
     let cancelled = false;
     const interval = setInterval(async () => {
       try {
@@ -147,7 +150,7 @@ export default function App() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [user, scrapeActive]);
+  }, [userId, scrapeActive]);
 
   useEffect(() => {
     const st = scrapeBatch?.status;
@@ -167,7 +170,7 @@ export default function App() {
   const prevCompressStatus = React.useRef<string | undefined>(undefined);
 
   useEffect(() => {
-    if (!user || !compressActive) return;
+    if (userId === null || !compressActive) return;
     let cancelled = false;
     const interval = setInterval(async () => {
       try {
@@ -183,7 +186,7 @@ export default function App() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [user, compressActive]);
+  }, [userId, compressActive]);
 
   useEffect(() => {
     const st = compressBatch?.status;
@@ -197,10 +200,45 @@ export default function App() {
     prevCompressStatus.current = st;
   }, [compressBatch?.status, refreshData]);
 
+  const handleProfileChanged = useCallback((p: UserProfile) => {
+    setUser((prev) => {
+      if (!prev) return prev;
+      if (
+        prev.display_name === p.display_name &&
+        prev.avatar_url === p.avatar_url &&
+        prev.accent_color === p.accent_color &&
+        prev.totp_enabled === p.totp_enabled
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        display_name: p.display_name,
+        avatar_url: p.avatar_url,
+        accent_color: p.accent_color,
+        totp_enabled: p.totp_enabled,
+      };
+    });
+  }, []);
+
   const handleLogout = async () => {
-    await api.logout();
-    setUser(null);
-    setTab('dashboard');
+    try {
+      await api.logout();
+    } catch {
+      // Ignore network/server errors and still clear local session state
+    } finally {
+      prevScrapeStatus.current = undefined;
+      prevCompressStatus.current = undefined;
+      setUser(null);
+      setConsoles([]);
+      setStats(null);
+      setJobs([]);
+      setScrapeBatch(null);
+      setCompressBatch(null);
+      setSelectedConsoleId(null);
+      setSelectedGameId(null);
+      setTab('dashboard');
+    }
   };
 
   if (booting) {
@@ -503,22 +541,7 @@ export default function App() {
         )}
 
         {tab === 'profile' && (
-          <ProfileView
-            consoles={consoles}
-            onProfileChanged={(p) =>
-              setUser((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      display_name: p.display_name,
-                      avatar_url: p.avatar_url,
-                      accent_color: p.accent_color,
-                      totp_enabled: p.totp_enabled,
-                    }
-                  : prev
-              )
-            }
-          />
+          <ProfileView consoles={consoles} onProfileChanged={handleProfileChanged} />
         )}
 
         {tab === 'admin' && isAdmin && (
@@ -536,26 +559,25 @@ export default function App() {
       {/* Persistent Bottom-Left Admin Docker Update Floating Pill & Modal */}
       <UpdateFloatingWidget isAdmin={isAdmin} />
 
-      {/* Persistent Bottom-Right Collapsible Compression Progress Dock (stacks above Scrape dock) */}
-      <CompressionFloatingWidget
-        batch={compressBatch}
-        canControl={isAdmin}
-        stackAboveScrape={Boolean(scrapeBatch && scrapeBatch.status !== 'idle')}
-        onBatchChange={setCompressBatch}
-        onOpenStorageTab={() => setTab('storage')}
-      />
-
-      {/* Persistent Bottom-Right Collapsible Scraping Progress Dock */}
-      <ScrapeFloatingWidget
-        batch={scrapeBatch}
-        canControl={canScrape}
-        onBatchChange={setScrapeBatch}
-        onOpenScrapingTab={() => {
-          if (canScrape) {
-            setTab('scraping');
-          }
-        }}
-      />
+      {/* Persistent Bottom-Right Floating Progress Docks (stacked cleanly without overlap) */}
+      <div className="fixed bottom-4 right-5 z-40 flex flex-col items-end gap-3 pointer-events-none">
+        <CompressionFloatingWidget
+          batch={compressBatch}
+          canControl={isAdmin}
+          onBatchChange={setCompressBatch}
+          onOpenStorageTab={() => setTab('storage')}
+        />
+        <ScrapeFloatingWidget
+          batch={scrapeBatch}
+          canControl={canScrape}
+          onBatchChange={setScrapeBatch}
+          onOpenScrapingTab={() => {
+            if (canScrape) {
+              setTab('scraping');
+            }
+          }}
+        />
+      </div>
 
       {/* Game Detail Modal */}
       {selectedGameId !== null && (
