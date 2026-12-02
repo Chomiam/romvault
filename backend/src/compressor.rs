@@ -39,6 +39,202 @@ use crate::AppState;
 
 pub const DEFAULT_SAFETY_MARGIN_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 const TOOLS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DEFAULT_WATCHDOG_SECS: u64 = 20 * 60; // 20 minutes without progress/disk activity
+const INTER_FILE_COOPERATIVE_PAUSE_MS: u64 = 150;
+
+// ============================================================================
+// 0. CPU / I/O Priority Profiles & Error Classification
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuProfileConfig {
+    /// "eco" | "balanced" | "performance"
+    pub profile: String,
+    pub max_threads: usize,
+    pub nice_val: i32,
+    /// true => ionice -c 3 (Idle), false => ionice -c 2 -n 7 (Best-Effort lowest)
+    pub ionice_idle: bool,
+    pub lzma2_dict: &'static str,
+}
+
+/// Computes bounded CPU thread count, nice value, I/O class, and LZMA2 dictionary size
+/// so compression never starves the NAS UI, SMB, Jellyfin, or Docker host.
+pub fn resolve_cpu_profile(
+    profile: Option<&str>,
+    available_cpus: usize,
+    env_override: Option<usize>,
+) -> CpuProfileConfig {
+    let cpus = available_cpus.max(1);
+    let normalized = match profile.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("eco") => "eco",
+        Some("performance") => "performance",
+        _ => "balanced",
+    };
+
+    let (default_threads, nice_val, ionice_idle, lzma2_dict) = match normalized {
+        "eco" => ((cpus / 4).max(1).min(2), 19, true, "32m"),
+        "performance" => (((cpus * 3) / 4).clamp(1, 6), 15, false, "64m"),
+        _ => ((cpus / 2).clamp(1, 4), 19, true, "32m"),
+    };
+
+    let max_threads = env_override
+        .filter(|&v| v > 0)
+        .unwrap_or(default_threads)
+        .max(1);
+
+    CpuProfileConfig {
+        profile: normalized.to_string(),
+        max_threads,
+        nice_val,
+        ionice_idle,
+        lzma2_dict,
+    }
+}
+
+pub fn resolve_cpu_profile_from_env(profile: Option<&str>) -> CpuProfileConfig {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let env_override = std::env::var("COMPRESS_MAX_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    resolve_cpu_profile(profile, cpus, env_override)
+}
+
+fn compression_watchdog_timeout() -> Duration {
+    std::env::var("COMPRESS_WATCHDOG_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s >= 30)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_WATCHDOG_SECS))
+}
+
+static IONICE_CACHE: OnceLock<Option<(String, bool)>> = OnceLock::new();
+
+/// Detects `/usr/bin/ionice` (or `ionice` in PATH) and checks whether `-t` (`--ignore`) is supported
+/// so restricted containers never fail on `ioprio_set`.
+fn detect_ionice() -> Option<(String, bool)> {
+    IONICE_CACHE
+        .get_or_init(|| {
+            let bin = find_binary_in_paths(&["/usr/bin/ionice", "ionice"])?;
+            let ok_t = StdCommand::new(&bin)
+                .args(["-t", "-c", "3", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok_t {
+                return Some((bin, true));
+            }
+            let ok_plain = StdCommand::new(&bin)
+                .args(["-c", "3", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok_plain {
+                return Some((bin, false));
+            }
+            None
+        })
+        .clone()
+}
+
+/// Classifies a compression error message into a stable UI/journal error category.
+pub fn classify_compression_error(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("enospc")
+        || lower.contains("no space left")
+        || lower.contains("espace disque insuffisant")
+        || lower.contains("disk full")
+        || lower.contains("not enough space")
+        || lower.contains("disque plein")
+    {
+        return "disk_full";
+    }
+    if lower.contains("timeout")
+        || lower.contains("watchdog")
+        || lower.contains("délai dépassé")
+        || lower.contains("inactivité")
+    {
+        return "timeout";
+    }
+    if lower.contains("interrompu")
+        || lower.contains("annulé")
+        || lower.contains("arrêt brutal")
+        || lower.contains("sigkill")
+        || lower.contains("sigterm")
+    {
+        return "interrupted";
+    }
+    if lower.contains("vérification")
+        || lower.contains("verify")
+        || lower.contains("empreinte")
+        || lower.contains("divergente")
+        || lower.contains("intégrité")
+        || lower.contains("vide (0 octet)")
+    {
+        return "verification_failed";
+    }
+    if lower.contains("introuvable")
+        || lower.contains("no such file")
+        || lower.contains("fichier source manquant")
+        || lower.contains("n'existe pas")
+    {
+        return "missing_file";
+    }
+    if lower.contains("corromp")
+        || lower.contains("wrong password")
+        || lower.contains("chiffré")
+        || lower.contains("encrypted")
+        || lower.contains("headers error")
+        || lower.contains("unexpected end of archive")
+        || lower.contains("data error")
+        || lower.contains("crc failed")
+        || lower.contains("cannot open the file as archive")
+        || lower.contains("is not archive")
+        || lower.contains("aucun fichier extrait")
+        || lower.contains("aucune image")
+        || lower.contains("aucun fichier .nsp/.xci")
+    {
+        return "corrupted_source";
+    }
+    if lower.contains("permission denied")
+        || lower.contains("accès refusé")
+        || lower.contains("read-only file system")
+        || lower.contains("input/output error")
+        || lower.contains("i/o error")
+        || lower.contains("échec rename")
+        || lower.contains("échec déplacement")
+        || lower.contains("échec sauvegarde")
+        || lower.contains("erreur sqlite")
+    {
+        return "io_error";
+    }
+    "tool_error"
+}
+
+fn dir_total_bytes(dir: &Path) -> u64 {
+    if !dir.exists() {
+        return 0;
+    }
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+        .sum()
+}
+
+fn is_enospc(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOSPC)
+}
 
 // ============================================================================
 // 1. CLI Tool Detection
@@ -1685,11 +1881,23 @@ pub struct CompressionItemLog {
     pub new_filename: Option<String>,
     /// "ok" | "skipped_no_gain" | "error"
     pub status: String,
+    pub error_category: Option<String>,
     pub source_size: i64,
     pub new_size: Option<i64>,
     pub saved_bytes: i64,
     pub message: String,
     pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressionRecoveryInfo {
+    pub has_interrupted_batch: bool,
+    pub run_id: String,
+    pub interrupted_count: usize,
+    pub restored_backups: usize,
+    pub freed_temp_bytes: u64,
+    pub interrupted_at: String,
+    pub items_preview: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1698,6 +1906,8 @@ pub struct CompressionBatchState {
     /// "idle" | "running" | "paused" | "completed" | "cancelled"
     pub status: String,
     pub system_filter: Option<String>,
+    pub cpu_profile: String,
+    pub max_threads: usize,
     pub total: usize,
     pub processed: usize,
     pub succeeded: usize,
@@ -1712,14 +1922,18 @@ pub struct CompressionBatchState {
     pub eta_seconds: Option<u64>,
     pub recent_items: Vec<CompressionItemLog>,
     pub errors: Vec<CompressionItemLog>,
+    pub recovery: Option<CompressionRecoveryInfo>,
 }
 
 impl Default for CompressionBatchState {
     fn default() -> Self {
+        let cfg = resolve_cpu_profile_from_env(None);
         Self {
             run_id: None,
             status: "idle".to_string(),
             system_filter: None,
+            cpu_profile: cfg.profile,
+            max_threads: cfg.max_threads,
             total: 0,
             processed: 0,
             succeeded: 0,
@@ -1734,8 +1948,17 @@ impl Default for CompressionBatchState {
             eta_seconds: None,
             recent_items: Vec::new(),
             errors: Vec::new(),
+            recovery: current_recovery_info(),
         }
     }
+}
+
+fn default_cpu_profile() -> String {
+    "balanced".to_string()
+}
+
+fn default_safety_margin_bytes() -> u64 {
+    DEFAULT_SAFETY_MARGIN_BYTES
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1744,6 +1967,7 @@ pub struct StartCompressionRequest {
     pub item_keys: Option<Vec<String>>,
     pub game_ids: Option<Vec<i64>>,
     pub extra_ids: Option<Vec<i64>>,
+    pub cpu_profile: Option<String>,
     #[serde(default = "default_true")]
     pub include_deflate_recompress: bool,
     #[serde(default)]
@@ -1760,13 +1984,26 @@ pub struct StartCompressionRequest {
     pub allow_format_conversion_even_if_small_gain: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompressionRunOptions {
+    #[serde(default)]
     pub rvz_max_compression: bool,
+    #[serde(default = "default_min_savings_pct")]
     pub min_savings_pct: f64,
+    #[serde(default = "default_min_savings_bytes")]
     pub min_savings_bytes: i64,
+    #[serde(default = "default_true")]
     pub allow_format_conversion_even_if_small_gain: bool,
+    #[serde(default = "default_safety_margin_bytes")]
     pub safety_margin_bytes: u64,
+    #[serde(default = "default_cpu_profile")]
+    pub cpu_profile: String,
+    #[serde(default = "default_true")]
+    pub include_deflate_recompress: bool,
+    #[serde(default)]
+    pub include_arcade_recompress: bool,
+    #[serde(default)]
+    pub include_vita_vpk: bool,
 }
 
 impl Default for CompressionRunOptions {
@@ -1777,6 +2014,10 @@ impl Default for CompressionRunOptions {
             min_savings_bytes: 65_536,
             allow_format_conversion_even_if_small_gain: true,
             safety_margin_bytes: DEFAULT_SAFETY_MARGIN_BYTES,
+            cpu_profile: default_cpu_profile(),
+            include_deflate_recompress: true,
+            include_arcade_recompress: false,
+            include_vita_vpk: false,
         }
     }
 }
@@ -1804,9 +2045,24 @@ static COMPRESS_PAUSE_FLAG: AtomicBool = AtomicBool::new(false);
 static COMPRESS_CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CHILD_PID: AtomicU32 = AtomicU32::new(0);
 static LAST_RUN_OPTIONS: OnceLock<StdMutex<CompressionRunOptions>> = OnceLock::new();
+static RECOVERY_INFO: OnceLock<StdMutex<Option<CompressionRecoveryInfo>>> = OnceLock::new();
 
 fn compress_batch_state() -> &'static Mutex<CompressionBatchState> {
     COMPRESS_BATCH_STATE.get_or_init(|| Mutex::new(CompressionBatchState::default()))
+}
+
+fn recovery_info_lock() -> &'static StdMutex<Option<CompressionRecoveryInfo>> {
+    RECOVERY_INFO.get_or_init(|| StdMutex::new(None))
+}
+
+pub fn current_recovery_info() -> Option<CompressionRecoveryInfo> {
+    recovery_info_lock().lock().ok().and_then(|g| g.clone())
+}
+
+fn set_recovery_info(info: Option<CompressionRecoveryInfo>) {
+    if let Ok(mut g) = recovery_info_lock().lock() {
+        *g = info;
+    }
 }
 
 fn kill_active_child() {
@@ -1818,15 +2074,137 @@ fn kill_active_child() {
     }
 }
 
-/// Startup recovery: restores any orphaned `.romvault_bak` files and purges `<roms_dir>/.romvault_tmp/`.
-pub fn cleanup_temp_compression_on_startup(roms_dir: &Path) {
-    if !roms_dir.exists() {
+/// Triggered on SIGTERM/SIGINT so `docker stop` never leaves zombie tools or partial writes.
+pub fn request_graceful_cancel() {
+    COMPRESS_CANCEL_FLAG.store(true, Ordering::SeqCst);
+    COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
+    kill_active_child();
+}
+
+// ---------------------------------------------------------------------------
+// Persistent SQLite Compression Journal Helpers
+// ---------------------------------------------------------------------------
+
+fn journal_insert_batch(
+    pool: &DbPool,
+    run_id: &str,
+    targets: &[CompressionCandidate],
+    opts: &CompressionRunOptions,
+) {
+    let Ok(mut conn) = pool.get() else {
         return;
+    };
+    let options_json = serde_json::to_string(opts).unwrap_or_else(|_| "{}".to_string());
+    let now = Utc::now().to_rfc3339();
+    let Ok(tx) = conn.transaction() else {
+        return;
+    };
+    for cand in targets {
+        let _ = tx.execute(
+            "INSERT INTO compression_journal (
+                run_id, item_key, target_kind, target_id, system_id, title,
+                source_path, stage, options_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9)",
+            params![
+                run_id,
+                cand.item_key,
+                cand.target_kind,
+                cand.id,
+                cand.system_id,
+                cand.title,
+                cand.file_path,
+                options_json,
+                now
+            ],
+        );
+    }
+    let _ = tx.commit();
+}
+
+fn journal_update_stage(
+    pool: &DbPool,
+    run_id: &str,
+    item_key: &str,
+    stage: &str,
+    target_path: Option<&Path>,
+    backup_path: Option<&Path>,
+    temp_dir: Option<&Path>,
+) {
+    let Ok(conn) = pool.get() else {
+        return;
+    };
+    let now = Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "UPDATE compression_journal
+         SET stage = ?1,
+             target_path = COALESCE(?2, target_path),
+             backup_path = COALESCE(?3, backup_path),
+             temp_dir = COALESCE(?4, temp_dir),
+             updated_at = ?5
+         WHERE run_id = ?6 AND item_key = ?7",
+        params![
+            stage,
+            target_path.map(|p| p.to_string_lossy().to_string()),
+            backup_path.map(|p| p.to_string_lossy().to_string()),
+            temp_dir.map(|p| p.to_string_lossy().to_string()),
+            now,
+            run_id,
+            item_key
+        ],
+    );
+}
+
+fn journal_finish_item(
+    pool: &DbPool,
+    run_id: &str,
+    item_key: &str,
+    stage: &str,
+    error_category: Option<&str>,
+    error_message: Option<&str>,
+) {
+    let Ok(conn) = pool.get() else {
+        return;
+    };
+    let now = Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "UPDATE compression_journal
+         SET stage = ?1,
+             error_category = ?2,
+             error_message = ?3,
+             updated_at = ?4
+         WHERE run_id = ?5 AND item_key = ?6",
+        params![stage, error_category, error_message, now, run_id, item_key],
+    );
+}
+
+fn journal_mark_cancelled(pool: &DbPool, run_id: &str) {
+    let Ok(conn) = pool.get() else {
+        return;
+    };
+    let now = Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "UPDATE compression_journal
+         SET stage = 'skipped',
+             error_category = 'interrupted',
+             error_message = 'Lot annulé manuellement par l''administrateur',
+             updated_at = ?1
+         WHERE run_id = ?2
+           AND stage IN ('pending', 'checking', 'extracting', 'compressing', 'verifying', 'committing')",
+        params![now, run_id],
+    );
+}
+
+/// Scans `<roms_dir>` for orphaned `.romvault_bak` / `.m3u.romvault_tmp` files and purges `<roms_dir>/.romvault_tmp/`.
+/// Returns `(restored_backups, cleaned_stale_backups, freed_temp_bytes)`.
+fn cleanup_roms_compression_artifacts(roms_dir: &Path) -> (usize, usize, u64) {
+    if !roms_dir.exists() {
+        return (0, 0, 0);
     }
 
     // 1. Restore any orphaned .romvault_bak files (interrupted atomic rename)
     let mut restored = 0usize;
     let mut cleaned_bak = 0usize;
+    let mut freed_bytes = 0u64;
     for entry in WalkDir::new(roms_dir)
         .max_depth(4)
         .into_iter()
@@ -1840,34 +2218,248 @@ pub fn cleanup_temp_compression_on_startup(roms_dir: &Path) {
         let name = path.to_string_lossy();
         if let Some(orig_str) = name.strip_suffix(".romvault_bak") {
             let orig = Path::new(orig_str);
-            if !orig.exists() {
+            let bak_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let orig_non_empty = fs::metadata(orig).map(|m| m.len() > 0).unwrap_or(false);
+            if !orig.exists() || (!orig_non_empty && bak_len > 0) {
                 if fs::rename(path, orig).is_ok() {
                     restored += 1;
                 }
-            } else if fs::metadata(orig).map(|m| m.len() > 0).unwrap_or(false) {
+            } else if orig_non_empty {
                 if fs::remove_file(path).is_ok() {
                     cleaned_bak += 1;
+                    freed_bytes = freed_bytes.saturating_add(bak_len);
                 }
             }
         } else if name.ends_with(".m3u.romvault_tmp") {
-            let _ = fs::remove_file(path);
+            let sz = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(path).is_ok() {
+                freed_bytes = freed_bytes.saturating_add(sz);
+            }
         }
     }
 
     // 2. Purge interrupted .romvault_tmp directory
     let tmp_root = roms_dir.join(".romvault_tmp");
-    let removed_tmp = if tmp_root.exists() {
-        fs::remove_dir_all(&tmp_root).is_ok()
-    } else {
-        false
-    };
+    if tmp_root.exists() {
+        let tmp_bytes = dir_total_bytes(&tmp_root);
+        if fs::remove_dir_all(&tmp_root).is_ok() {
+            freed_bytes = freed_bytes.saturating_add(tmp_bytes);
+        }
+    }
 
-    if restored > 0 || cleaned_bak > 0 || removed_tmp {
+    (restored, cleaned_bak, freed_bytes)
+}
+
+/// Legacy filesystem-only cleanup helper (kept for compatibility and unit tests).
+pub fn cleanup_temp_compression_on_startup(roms_dir: &Path) {
+    let (restored, cleaned_bak, freed_bytes) = cleanup_roms_compression_artifacts(roms_dir);
+    if restored > 0 || cleaned_bak > 0 || freed_bytes > 0 {
         info!(
-            "Compression startup cleanup: restored {} backup(s), removed {} stale backup(s), purged_tmp={}",
-            restored, cleaned_bak, removed_tmp
+            "Compression startup cleanup: restored {} backup(s), removed {} stale backup(s), freed {} bytes",
+            restored, cleaned_bak, freed_bytes
         );
     }
+}
+
+/// Full crash-recovery executed on server startup:
+/// 1. Restores any `.romvault_bak` backups atomically (zero data loss).
+/// 2. Purges `<roms_dir>/.romvault_tmp/` and any journal-recorded `temp_dir`, measuring freed bytes.
+/// 3. Removes partial `target_path` orphans when `source_path` is still intact.
+/// 4. Marks all in-flight and pending items of interrupted runs as `interrupted`.
+/// 5. Populates `CompressionRecoveryInfo` exposed in `CompressionBatchState.recovery`.
+pub fn recover_interrupted_compression_on_startup(
+    pool: &DbPool,
+    roms_dir: &Path,
+) -> Option<CompressionRecoveryInfo> {
+    let (mut restored_backups, cleaned_bak, mut freed_temp_bytes) =
+        cleanup_roms_compression_artifacts(roms_dir);
+
+    let Ok(conn) = pool.get() else {
+        set_recovery_info(None);
+        return None;
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let mut affected_runs: HashSet<String> = HashSet::new();
+
+    // 3. Inspect any rows stuck in active stages
+    let active_rows: Vec<(
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = conn
+        .prepare(
+            "SELECT id, run_id, source_path, target_path, backup_path, temp_dir
+             FROM compression_journal
+             WHERE stage IN ('checking', 'extracting', 'compressing', 'verifying', 'committing')",
+        )
+        .and_then(|mut stmt| {
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            Ok(iter.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+
+    for (row_id, run_id, source_path, target_path, backup_path, temp_dir) in active_rows {
+        affected_runs.insert(run_id);
+
+        // Clean any recorded temp_dir that wasn't inside roms_dir/.romvault_tmp
+        if let Some(ref td) = temp_dir {
+            let td_path = Path::new(td);
+            if td_path.exists() {
+                let sz = dir_total_bytes(td_path);
+                if fs::remove_dir_all(td_path).is_ok() {
+                    freed_temp_bytes = freed_temp_bytes.saturating_add(sz);
+                }
+            }
+        }
+
+        // Restore recorded backup_path if it still exists and source is missing/empty
+        let src = Path::new(&source_path);
+        if let Some(ref bp) = backup_path {
+            let bak = Path::new(bp);
+            if bak.is_file() {
+                let bak_len = fs::metadata(bak).map(|m| m.len()).unwrap_or(0);
+                let src_ok = fs::metadata(src).map(|m| m.len() > 0).unwrap_or(false);
+                if !src.exists() || (!src_ok && bak_len > 0) {
+                    if fs::rename(bak, src).is_ok() {
+                        restored_backups += 1;
+                    }
+                } else if src_ok && fs::remove_file(bak).is_ok() {
+                    freed_temp_bytes = freed_temp_bytes.saturating_add(bak_len);
+                }
+            }
+        }
+
+        // Remove partial target_path if different from source_path and source_path is still intact
+        if let Some(ref tp) = target_path {
+            if tp != &source_path {
+                let tgt = Path::new(tp);
+                if tgt.is_file() && src.is_file() {
+                    let tgt_len = fs::metadata(tgt).map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(tgt).is_ok() {
+                        freed_temp_bytes = freed_temp_bytes.saturating_add(tgt_len);
+                    }
+                }
+            }
+        }
+
+        let _ = conn.execute(
+            "UPDATE compression_journal
+             SET stage = 'interrupted',
+                 error_category = 'interrupted',
+                 error_message = 'Interrompu par un arrêt brutal du serveur — fichier original vérifié intact et espace temporaire nettoyé',
+                 updated_at = ?1
+             WHERE id = ?2",
+            params![now, row_id],
+        );
+    }
+
+    // Also catch any orphaned `pending` rows (e.g. crash right after inserting batch or between files)
+    let pending_runs: Vec<String> = conn
+        .prepare("SELECT DISTINCT run_id FROM compression_journal WHERE stage = 'pending'")
+        .and_then(|mut stmt| {
+            let iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(iter.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    for rid in pending_runs {
+        affected_runs.insert(rid);
+    }
+
+    for rid in &affected_runs {
+        let _ = conn.execute(
+            "UPDATE compression_journal
+             SET stage = 'interrupted',
+                 error_category = 'interrupted',
+                 error_message = 'En attente lors d''un arrêt brutal du serveur — prêt à être repris',
+                 updated_at = ?1
+             WHERE run_id = ?2 AND stage = 'pending'",
+            params![now, rid],
+        );
+    }
+
+    // 5. Build CompressionRecoveryInfo from the most recent run that still has unacknowledged interrupted items
+    let latest_interrupted_run: Option<(String, String)> = conn
+        .query_row(
+            "SELECT run_id, MAX(updated_at)
+             FROM compression_journal
+             WHERE stage = 'interrupted'
+             GROUP BY run_id
+             ORDER BY MAX(updated_at) DESC
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+
+    let recovery = if let Some((run_id, interrupted_at)) = latest_interrupted_run {
+        let interrupted_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM compression_journal WHERE run_id = ?1 AND stage = 'interrupted'",
+                params![run_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        let items_preview: Vec<String> = conn
+            .prepare(
+                "SELECT title FROM compression_journal
+                 WHERE run_id = ?1 AND stage = 'interrupted'
+                 ORDER BY id ASC
+                 LIMIT 5",
+            )
+            .and_then(|mut stmt| {
+                let iter = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+                Ok(iter.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default();
+
+        if interrupted_count > 0 {
+            let info = CompressionRecoveryInfo {
+                has_interrupted_batch: true,
+                run_id,
+                interrupted_count,
+                restored_backups,
+                freed_temp_bytes,
+                interrupted_at,
+                items_preview,
+            };
+            warn!(
+                "Compression crash recovery: run_id={}, interrupted_items={}, restored_backups={}, freed_temp_bytes={}",
+                info.run_id, info.interrupted_count, info.restored_backups, info.freed_temp_bytes
+            );
+            Some(info)
+        } else {
+            None
+        }
+    } else {
+        if restored_backups > 0 || cleaned_bak > 0 || freed_temp_bytes > 0 {
+            info!(
+                "Compression startup cleanup: restored {} backup(s), removed {} stale backup(s), freed {} bytes",
+                restored_backups, cleaned_bak, freed_temp_bytes
+            );
+        }
+        None
+    };
+
+    set_recovery_info(recovery.clone());
+    if let Ok(mut guard) = compress_batch_state().try_lock() {
+        guard.recovery = recovery.clone();
+    }
+    recovery
 }
 
 fn parse_progress_percentage(chunk: &str) -> Option<f32> {
@@ -1895,24 +2487,45 @@ async fn run_command_with_progress(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
+    cpu_cfg: &CpuProfileConfig,
+    watch_dir: Option<&Path>,
     progress_cb: Option<&(dyn Fn(f32) + Send + Sync)>,
 ) -> Result<String> {
     if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
         return Err(anyhow!("Compression annulée par l'utilisateur"));
     }
 
-    let mut cmd = TokioCommand::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    let mut cmd = if let Some((ionice_bin, supports_ignore)) = detect_ionice() {
+        let mut c = TokioCommand::new(&ionice_bin);
+        if supports_ignore {
+            c.arg("-t");
+        }
+        if cpu_cfg.ionice_idle {
+            c.args(["-c", "3"]);
+        } else {
+            c.args(["-c", "2", "-n", "7"]);
+        }
+        c.arg(program);
+        c.args(args);
+        c
+    } else {
+        let mut c = TokioCommand::new(program);
+        c.args(args);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    // Lower CPU priority so web UI / downloads stay snappy during compression
+
+    // Always lower OS CPU scheduling priority so NAS web UI, SMB, Jellyfin, etc. stay responsive
+    let nice_val = cpu_cfg.nice_val;
     unsafe {
-        cmd.pre_exec(|| {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        cmd.pre_exec(move || {
+            libc::setpriority(libc::PRIO_PROCESS, 0, nice_val);
             Ok(())
         });
     }
@@ -1961,21 +2574,65 @@ async fn run_command_with_progress(
     });
     drop(tx);
 
+    let watchdog_timeout = compression_watchdog_timeout();
+    let mut last_activity = Instant::now();
+    let mut last_dir_size = watch_dir.map(dir_total_bytes).unwrap_or(0);
+    let mut watchdog_tick = tokio::time::interval(Duration::from_secs(15));
+    watchdog_tick.tick().await; // skip immediate first tick
+    let mut timed_out = false;
+
     let mut combined_tail = String::new();
-    while let Some((_is_err, bytes)) = rx.recv().await {
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(cb) = progress_cb {
-            if let Some(pct) = parse_progress_percentage(&text) {
-                cb(pct);
+    loop {
+        tokio::select! {
+            maybe_chunk = rx.recv() => {
+                match maybe_chunk {
+                    Some((_is_err, bytes)) => {
+                        if !bytes.is_empty() {
+                            last_activity = Instant::now();
+                        }
+                        let text = String::from_utf8_lossy(&bytes);
+                        if let Some(cb) = progress_cb {
+                            if let Some(pct) = parse_progress_percentage(&text) {
+                                cb(pct);
+                            }
+                        }
+                        combined_tail.push_str(&text);
+                        if combined_tail.len() > 8192 {
+                            let mut safe_idx = combined_tail.len() - 4096;
+                            while safe_idx < combined_tail.len() && !combined_tail.is_char_boundary(safe_idx) {
+                                safe_idx += 1;
+                            }
+                            combined_tail.drain(..safe_idx);
+                        }
+                    }
+                    None => break,
+                }
             }
-        }
-        combined_tail.push_str(&text);
-        if combined_tail.len() > 8192 {
-            let mut safe_idx = combined_tail.len() - 4096;
-            while safe_idx < combined_tail.len() && !combined_tail.is_char_boundary(safe_idx) {
-                safe_idx += 1;
+            _ = watchdog_tick.tick() => {
+                if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+                    kill_active_child();
+                    let _ = child.kill().await;
+                    break;
+                }
+                if let Some(dir) = watch_dir {
+                    let cur_sz = dir_total_bytes(dir);
+                    if cur_sz != last_dir_size {
+                        last_dir_size = cur_sz;
+                        last_activity = Instant::now();
+                    }
+                }
+                if last_activity.elapsed() >= watchdog_timeout {
+                    timed_out = true;
+                    warn!(
+                        "Compression watchdog timeout: '{}' produced no progress or disk activity for {}s",
+                        program,
+                        watchdog_timeout.as_secs()
+                    );
+                    kill_active_child();
+                    let _ = child.kill().await;
+                    break;
+                }
             }
-            combined_tail.drain(..safe_idx);
         }
     }
 
@@ -1983,6 +2640,14 @@ async fn run_command_with_progress(
     let _ = err_task.await;
     let status = child.wait().await?;
     ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+
+    if timed_out {
+        return Err(anyhow!(
+            "Timeout watchdog : aucune progression ni activité disque pendant {} min ({})",
+            (watchdog_timeout.as_secs() / 60).max(1),
+            program
+        ));
+    }
 
     if COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
         return Err(anyhow!("Compression annulée par l'utilisateur"));
@@ -2082,9 +2747,12 @@ pub async fn compress_single_candidate(
     run_id: &str,
     track_batch_ui: bool,
 ) -> Result<SingleItemOutcome> {
+    let cpu_cfg = resolve_cpu_profile_from_env(Some(&opts.cpu_profile));
+
     if track_batch_ui {
         update_stage("checking", 0.0).await;
     }
+    journal_update_stage(pool, run_id, &candidate.item_key, "checking", None, None, None);
 
     let source_path = PathBuf::from(&candidate.file_path);
     if !source_path.is_file() {
@@ -2196,7 +2864,22 @@ pub async fn compress_single_candidate(
     if tmp_dir.exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
-    fs::create_dir_all(&tmp_dir)?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| {
+        if is_enospc(&e) {
+            anyhow!("ENOSPC — Espace disque insuffisant lors de la création du dossier temporaire : {}", e)
+        } else {
+            anyhow!("Impossible de créer le dossier temporaire : {}", e)
+        }
+    })?;
+    journal_update_stage(
+        pool,
+        run_id,
+        &candidate.item_key,
+        "checking",
+        None,
+        None,
+        Some(&tmp_dir),
+    );
 
     // Ensure tmp_dir is cleaned up on any early error return
     let cleanup_tmp = |dir: &Path| {
@@ -2234,12 +2917,22 @@ pub async fn compress_single_candidate(
         if track_batch_ui {
             update_stage("extracting", 0.0).await;
         }
+        journal_update_stage(
+            pool,
+            run_id,
+            &candidate.item_key,
+            "extracting",
+            None,
+            None,
+            Some(&tmp_dir),
+        );
         let ex_dir = tmp_dir.join("extracted");
         fs::create_dir_all(&ex_dir)?;
         let args = vec![
             "x".to_string(),
             "-p".to_string(),
             "-y".to_string(),
+            format!("-mmt={}", cpu_cfg.max_threads),
             "-bsp1".to_string(),
             format!("-o{}", ex_dir.display()),
             "--".to_string(),
@@ -2249,6 +2942,8 @@ pub async fn compress_single_candidate(
             &sz_bin,
             &args,
             None,
+            &cpu_cfg,
+            Some(&tmp_dir),
             progress_cb_holder.as_deref(),
         )
         .await
@@ -2288,6 +2983,15 @@ pub async fn compress_single_candidate(
     if track_batch_ui {
         update_stage("compressing", 0.0).await;
     }
+    journal_update_stage(
+        pool,
+        run_id,
+        &candidate.item_key,
+        "compressing",
+        None,
+        None,
+        Some(&tmp_dir),
+    );
 
     let target_ext: String;
     let effective_profile: String;
@@ -2316,7 +3020,7 @@ pub async fn compress_single_candidate(
                     "-mx=9".to_string(),
                     "-mfb=258".to_string(),
                     "-mpass=15".to_string(),
-                    "-mmt=on".to_string(),
+                    format!("-mmt={}", cpu_cfg.max_threads),
                     "-bsp1".to_string(),
                     "-y".to_string(),
                     "--".to_string(),
@@ -2327,6 +3031,8 @@ pub async fn compress_single_candidate(
                     &sz_bin,
                     &args,
                     Some(ex_dir),
+                    &cpu_cfg,
+                    Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
                 )
                 .await
@@ -2342,7 +3048,7 @@ pub async fn compress_single_candidate(
                     "-mx=9".to_string(),
                     "-mfb=258".to_string(),
                     "-mpass=15".to_string(),
-                    "-mmt=on".to_string(),
+                    format!("-mmt={}", cpu_cfg.max_threads),
                     "-bsp1".to_string(),
                     "-y".to_string(),
                     "--".to_string(),
@@ -2353,6 +3059,8 @@ pub async fn compress_single_candidate(
                     &sz_bin,
                     &args,
                     None,
+                    &cpu_cfg,
+                    Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
                 )
                 .await
@@ -2382,9 +3090,9 @@ pub async fn compress_single_candidate(
                     "-m0=lzma2".to_string(),
                     "-mx=9".to_string(),
                     "-mfb=64".to_string(),
-                    "-md=64m".to_string(),
+                    format!("-md={}", cpu_cfg.lzma2_dict),
                     "-ms=on".to_string(),
-                    "-mmt=on".to_string(),
+                    format!("-mmt={}", cpu_cfg.max_threads),
                     "-bsp1".to_string(),
                     "-y".to_string(),
                     "--".to_string(),
@@ -2395,6 +3103,8 @@ pub async fn compress_single_candidate(
                     &sz_bin,
                     &args,
                     Some(ex_dir),
+                    &cpu_cfg,
+                    Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
                 )
                 .await
@@ -2409,9 +3119,9 @@ pub async fn compress_single_candidate(
                     "-m0=lzma2".to_string(),
                     "-mx=9".to_string(),
                     "-mfb=64".to_string(),
-                    "-md=64m".to_string(),
+                    format!("-md={}", cpu_cfg.lzma2_dict),
                     "-ms=on".to_string(),
-                    "-mmt=on".to_string(),
+                    format!("-mmt={}", cpu_cfg.max_threads),
                     "-bsp1".to_string(),
                     "-y".to_string(),
                     "--".to_string(),
@@ -2422,6 +3132,8 @@ pub async fn compress_single_candidate(
                     &sz_bin,
                     &args,
                     None,
+                    &cpu_cfg,
+                    Some(&tmp_dir),
                     progress_cb_holder.as_deref(),
                 )
                 .await
@@ -2459,11 +3171,21 @@ pub async fn compress_single_candidate(
                 let args = vec![
                     "x".to_string(),
                     "-y".to_string(),
+                    format!("-mmt={}", cpu_cfg.max_threads),
                     format!("-o{}", ex_dir.display()),
                     "--".to_string(),
                     source_path.to_string_lossy().to_string(),
                 ];
-                if let Err(e) = run_command_with_progress(&sz_bin, &args, None, None).await {
+                if let Err(e) = run_command_with_progress(
+                    &sz_bin,
+                    &args,
+                    None,
+                    &cpu_cfg,
+                    Some(&tmp_dir),
+                    None,
+                )
+                .await
+                {
                     cleanup_tmp(&tmp_dir);
                     return Err(e);
                 }
@@ -2516,6 +3238,11 @@ pub async fn compress_single_candidate(
                 out_path.to_string_lossy().to_string(),
                 "-f".to_string(),
             ];
+            if tools.chdman.supports_createdvd {
+                // MAME >= 0.255 supports `-j <threads>` to cap CPU usage
+                args.push("-j".to_string());
+                args.push(cpu_cfg.max_threads.to_string());
+            }
             if use_dvd && candidate.system_id == "psp" {
                 args.push("-hs".to_string());
                 args.push("2048".to_string());
@@ -2525,6 +3252,8 @@ pub async fn compress_single_candidate(
                 &chdman_bin,
                 &args,
                 None,
+                &cpu_cfg,
+                Some(&tmp_dir),
                 progress_cb_holder.as_deref(),
             )
             .await
@@ -2586,6 +3315,8 @@ pub async fn compress_single_candidate(
                 &dolphin_bin,
                 &args,
                 None,
+                &cpu_cfg,
+                Some(&tmp_dir),
                 progress_cb_holder.as_deref(),
             )
             .await
@@ -2648,6 +3379,8 @@ pub async fn compress_single_candidate(
                 &nsz_bin,
                 &args,
                 Some(&tmp_dir),
+                &cpu_cfg,
+                Some(&tmp_dir),
                 progress_cb_holder.as_deref(),
             )
             .await
@@ -2676,6 +3409,15 @@ pub async fn compress_single_candidate(
     if track_batch_ui {
         update_stage("verifying", 100.0).await;
     }
+    journal_update_stage(
+        pool,
+        run_id,
+        &candidate.item_key,
+        "verifying",
+        None,
+        None,
+        Some(&tmp_dir),
+    );
 
     let new_size = fs::metadata(&out_path)
         .map(|m| m.len() as i64)
@@ -2691,10 +3433,20 @@ pub async fn compress_single_candidate(
             let test_args = vec![
                 "t".to_string(),
                 "-p".to_string(),
+                format!("-mmt={}", cpu_cfg.max_threads),
                 "--".to_string(),
                 out_path.to_string_lossy().to_string(),
             ];
-            if let Err(e) = run_command_with_progress(&sz_bin, &test_args, None, None).await {
+            if let Err(e) = run_command_with_progress(
+                &sz_bin,
+                &test_args,
+                None,
+                &cpu_cfg,
+                Some(&tmp_dir),
+                None,
+            )
+            .await
+            {
                 cleanup_tmp(&tmp_dir);
                 return Err(anyhow!("Échec vérification intégrité archive : {}", e));
             }
@@ -2755,7 +3507,16 @@ pub async fn compress_single_candidate(
                 "-i".to_string(),
                 out_path.to_string_lossy().to_string(),
             ];
-            if let Err(e) = run_command_with_progress(&chdman_bin, &verify_args, None, None).await {
+            if let Err(e) = run_command_with_progress(
+                &chdman_bin,
+                &verify_args,
+                None,
+                &cpu_cfg,
+                Some(&tmp_dir),
+                None,
+            )
+            .await
+            {
                 cleanup_tmp(&tmp_dir);
                 return Err(anyhow!("Échec chdman verify : {}", e));
             }
@@ -2771,8 +3532,15 @@ pub async fn compress_single_candidate(
                 "-i".to_string(),
                 out_path.to_string_lossy().to_string(),
             ];
-            if let Err(e) =
-                run_command_with_progress(&dolphin_bin, &verify_args, None, None).await
+            if let Err(e) = run_command_with_progress(
+                &dolphin_bin,
+                &verify_args,
+                None,
+                &cpu_cfg,
+                Some(&tmp_dir),
+                None,
+            )
+            .await
             {
                 cleanup_tmp(&tmp_dir);
                 return Err(anyhow!("Échec dolphin-tool verify : {}", e));
@@ -2788,8 +3556,15 @@ pub async fn compress_single_candidate(
                 "-V".to_string(),
                 out_path.to_string_lossy().to_string(),
             ];
-            if let Err(e) =
-                run_command_with_progress(&nsz_bin, &verify_args, Some(&tmp_dir), None).await
+            if let Err(e) = run_command_with_progress(
+                &nsz_bin,
+                &verify_args,
+                Some(&tmp_dir),
+                &cpu_cfg,
+                Some(&tmp_dir),
+                None,
+            )
+            .await
             {
                 cleanup_tmp(&tmp_dir);
                 return Err(anyhow!("Échec nsz verify : {}", e));
@@ -2899,19 +3674,38 @@ pub async fn compress_single_candidate(
         .to_string();
 
     let bak_path = PathBuf::from(format!("{}.romvault_bak", source_path.display()));
+    journal_update_stage(
+        pool,
+        run_id,
+        &candidate.item_key,
+        "committing",
+        Some(&dest_path),
+        if same_path { Some(&bak_path) } else { None },
+        Some(&tmp_dir),
+    );
 
     if same_path {
         fs::rename(&source_path, &bak_path).map_err(|e| {
             cleanup_tmp(&tmp_dir);
-            anyhow!("Échec sauvegarde temporaire avant remplacement : {}", e)
+            if is_enospc(&e) {
+                anyhow!("ENOSPC — Espace disque insuffisant avant remplacement : {}", e)
+            } else {
+                anyhow!("Échec sauvegarde temporaire avant remplacement : {}", e)
+            }
         })?;
         if let Err(e) = fs::rename(&out_path, &dest_path) {
             let _ = fs::rename(&bak_path, &source_path);
             cleanup_tmp(&tmp_dir);
+            if is_enospc(&e) {
+                return Err(anyhow!("ENOSPC — Espace disque insuffisant lors du rename atomique : {}", e));
+            }
             return Err(anyhow!("Échec rename atomique : {}", e));
         }
     } else if let Err(e) = fs::rename(&out_path, &dest_path) {
         cleanup_tmp(&tmp_dir);
+        if is_enospc(&e) {
+            return Err(anyhow!("ENOSPC — Espace disque insuffisant lors du déplacement final : {}", e));
+        }
         return Err(anyhow!("Échec déplacement vers destination finale : {}", e));
     }
 
@@ -3084,7 +3878,8 @@ pub async fn compress_single_candidate(
 // ============================================================================
 
 pub async fn get_compression_status(_auth: AuthUser) -> impl IntoResponse {
-    let guard = compress_batch_state().lock().await;
+    let mut guard = compress_batch_state().lock().await;
+    guard.recovery = current_recovery_info();
     Json(guard.clone())
 }
 
@@ -3167,7 +3962,7 @@ pub async fn start_compression_batch(
                     .unwrap_or(true)
             })
             .collect();
-        // Process smallest-to-medium or largest savings first: largest savings first maximizes freed space early
+        // Process largest savings first to maximize freed disk space early
         selected.sort_by(|a, b| b.estimated_savings_bytes.cmp(&a.estimated_savings_bytes));
         Ok((selected, tools))
     })
@@ -3202,6 +3997,7 @@ pub async fn start_compression_batch(
     let run_id = uuid::Uuid::new_v4().to_string();
     let total = targets.len();
     let total_source_bytes: i64 = targets.iter().map(|c| c.source_size).sum();
+    let cpu_cfg = resolve_cpu_profile_from_env(req.cpu_profile.as_deref());
 
     let run_opts = CompressionRunOptions {
         rvz_max_compression: req.rvz_max_compression,
@@ -3209,6 +4005,10 @@ pub async fn start_compression_batch(
         min_savings_bytes: req.min_savings_bytes,
         allow_format_conversion_even_if_small_gain: req.allow_format_conversion_even_if_small_gain,
         safety_margin_bytes: DEFAULT_SAFETY_MARGIN_BYTES,
+        cpu_profile: cpu_cfg.profile.clone(),
+        include_deflate_recompress: req.include_deflate_recompress,
+        include_arcade_recompress: req.include_arcade_recompress,
+        include_vita_vpk: req.include_vita_vpk,
     };
 
     if let Ok(mut guard) = LAST_RUN_OPTIONS
@@ -3217,6 +4017,9 @@ pub async fn start_compression_batch(
     {
         *guard = run_opts.clone();
     }
+
+    // Persist batch journal in SQLite before spawning so a hard crash is 100% recoverable
+    journal_insert_batch(&state.db, &run_id, &targets, &run_opts);
 
     COMPRESS_CANCEL_FLAG.store(false, Ordering::SeqCst);
     COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
@@ -3228,6 +4031,8 @@ pub async fn start_compression_batch(
             run_id: Some(run_id.clone()),
             status: "running".to_string(),
             system_filter: system_filter.clone(),
+            cpu_profile: cpu_cfg.profile.clone(),
+            max_threads: cpu_cfg.max_threads,
             total,
             processed: 0,
             succeeded: 0,
@@ -3242,6 +4047,7 @@ pub async fn start_compression_batch(
             eta_seconds: None,
             recent_items: Vec::new(),
             errors: Vec::new(),
+            recovery: current_recovery_info(),
         };
     }
 
@@ -3254,7 +4060,10 @@ pub async fn start_compression_batch(
         Some("library"),
         system_filter.as_deref(),
         system_filter.as_deref().or(Some("Toutes les consoles")),
-        Some(&format!("{} fichier(s), {} octets source", total, total_source_bytes)),
+        Some(&format!(
+            "{} fichier(s), {} octets source, profil={} ({} threads)",
+            total, total_source_bytes, cpu_cfg.profile, cpu_cfg.max_threads
+        )),
     );
 
     spawn_compression_worker(
@@ -3286,21 +4095,29 @@ pub async fn toggle_pause_compression(_admin: AdminUser) -> impl IntoResponse {
         COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
         guard.status = "running".to_string();
     }
+    guard.recovery = current_recovery_info();
     Json(guard.clone()).into_response()
 }
 
-pub async fn cancel_compression_batch(_admin: AdminUser) -> impl IntoResponse {
+pub async fn cancel_compression_batch(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
     COMPRESS_CANCEL_FLAG.store(true, Ordering::SeqCst);
     COMPRESS_PAUSE_FLAG.store(false, Ordering::SeqCst);
     kill_active_child();
 
     let mut guard = compress_batch_state().lock().await;
+    if let Some(ref rid) = guard.run_id {
+        journal_mark_cancelled(&state.db, rid);
+    }
     if guard.status == "running" || guard.status == "paused" {
         guard.status = "cancelled".to_string();
         guard.finished_at = Some(Utc::now().to_rfc3339());
         guard.current_item = None;
         guard.eta_seconds = None;
     }
+    guard.recovery = current_recovery_info();
     Json(guard.clone()).into_response()
 }
 
@@ -3343,6 +4160,7 @@ pub async fn retry_compression_errors(
             item_keys: Some(error_keys),
             game_ids: None,
             extra_ids: None,
+            cpu_profile: Some(prev.cpu_profile),
             include_deflate_recompress: true,
             include_arcade_recompress: true,
             include_vita_vpk: true,
@@ -3357,11 +4175,159 @@ pub async fn retry_compression_errors(
     .into_response()
 }
 
+pub async fn resume_interrupted_compression(
+    admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    {
+        let guard = compress_batch_state().lock().await;
+        if guard.status == "running" || guard.status == "paused" {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Une compression groupée est déjà en cours."
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let pool = state.db.clone();
+    let loaded = tokio::task::spawn_blocking(move || -> Result<Option<(String, Vec<String>, CompressionRunOptions)>> {
+        let conn = pool.get()?;
+        let latest_run: Option<String> = conn
+            .query_row(
+                "SELECT run_id FROM compression_journal
+                 WHERE stage = 'interrupted'
+                 GROUP BY run_id
+                 ORDER BY MAX(updated_at) DESC
+                 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(run_id) = latest_run else {
+            return Ok(None);
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT item_key, options_json
+             FROM compression_journal
+             WHERE run_id = ?1 AND stage = 'interrupted'
+             ORDER BY id ASC",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        let saved_opts: CompressionRunOptions = rows
+            .first()
+            .and_then(|(_, j)| serde_json::from_str::<CompressionRunOptions>(j).ok())
+            .unwrap_or_default();
+        let keys: Vec<String> = rows.into_iter().map(|(k, _)| k).collect();
+
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "UPDATE compression_journal
+             SET stage = 'resumed', updated_at = ?1
+             WHERE run_id = ?2 AND stage = 'interrupted'",
+            params![now, run_id],
+        );
+
+        Ok(Some((run_id, keys, saved_opts)))
+    })
+    .await;
+
+    let Some((_prev_run_id, keys, saved_opts)) = (match loaded {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }) else {
+        set_recovery_info(None);
+        {
+            let mut guard = compress_batch_state().lock().await;
+            guard.recovery = None;
+        }
+        return Json(serde_json::json!({
+            "ok": true,
+            "queued": 0,
+            "message": "Aucun lot interrompu à reprendre."
+        }))
+        .into_response();
+    };
+
+    // Clear recovery banner now that the user resumed the batch
+    set_recovery_info(None);
+    {
+        let mut guard = compress_batch_state().lock().await;
+        guard.recovery = None;
+    }
+
+    start_compression_batch(
+        admin,
+        State(state),
+        Json(StartCompressionRequest {
+            system_id: None,
+            item_keys: Some(keys),
+            game_ids: None,
+            extra_ids: None,
+            cpu_profile: Some(saved_opts.cpu_profile),
+            include_deflate_recompress: saved_opts.include_deflate_recompress,
+            include_arcade_recompress: saved_opts.include_arcade_recompress,
+            include_vita_vpk: saved_opts.include_vita_vpk,
+            rvz_max_compression: saved_opts.rvz_max_compression,
+            min_savings_pct: saved_opts.min_savings_pct,
+            min_savings_bytes: saved_opts.min_savings_bytes,
+            allow_format_conversion_even_if_small_gain: saved_opts
+                .allow_format_conversion_even_if_small_gain,
+        }),
+    )
+    .await
+    .into_response()
+}
+
+pub async fn dismiss_compression_recovery(
+    _admin: AdminUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if let Ok(conn) = state.db.get() {
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "UPDATE compression_journal
+             SET stage = 'dismissed', updated_at = ?1
+             WHERE stage = 'interrupted'",
+            params![now],
+        );
+    }
+    set_recovery_info(None);
+    let mut guard = compress_batch_state().lock().await;
+    guard.recovery = None;
+    Json(guard.clone())
+}
+
 pub async fn dismiss_compression_batch(_admin: AdminUser) -> impl IntoResponse {
     let mut guard = compress_batch_state().lock().await;
     if guard.status != "running" && guard.status != "paused" {
         *guard = CompressionBatchState::default();
     }
+    guard.recovery = current_recovery_info();
     Json(guard.clone())
 }
 
@@ -3381,7 +4347,12 @@ fn spawn_compression_worker(
         let total_source_bytes: i64 = targets.iter().map(|t| t.source_size).sum();
         let start_instant = Instant::now();
 
-        for cand in targets {
+        for (idx, cand) in targets.into_iter().enumerate() {
+            // Short cooperative pause between files so NAS I/O and web UI always breathe
+            if idx > 0 && !COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(INTER_FILE_COOPERATIVE_PAUSE_MS)).await;
+            }
+
             while COMPRESS_PAUSE_FLAG.load(Ordering::SeqCst)
                 && !COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst)
             {
@@ -3425,6 +4396,7 @@ fn spawn_compression_worker(
             }
 
             let now_str = Utc::now().to_rfc3339();
+            let mut auto_paused_disk_full = false;
             let item_log = match res {
                 Ok(SingleItemOutcome::Compressed {
                     old_filename,
@@ -3434,6 +4406,7 @@ fn spawn_compression_worker(
                     saved_bytes,
                     m3u_updated,
                 }) => {
+                    journal_finish_item(&state.db, &run_id, &cand.item_key, "completed", None, None);
                     let msg = if m3u_updated > 0 {
                         format!(
                             "Converti en {} ({} playlist(s) .m3u mise(s) à jour)",
@@ -3454,6 +4427,7 @@ fn spawn_compression_worker(
                         old_filename,
                         new_filename: Some(new_filename),
                         status: "ok".to_string(),
+                        error_category: None,
                         source_size,
                         new_size: Some(new_size),
                         saved_bytes: saved_bytes.max(0),
@@ -3466,26 +4440,56 @@ fn spawn_compression_worker(
                     source_size,
                     candidate_size,
                     reason,
-                }) => CompressionItemLog {
-                    item_key: cand.item_key.clone(),
-                    target_kind: cand.target_kind.clone(),
-                    id: cand.id,
-                    game_id: cand.game_id,
-                    title: cand.title.clone(),
-                    system_id: cand.system_id.clone(),
-                    old_filename,
-                    new_filename: None,
-                    status: "skipped_no_gain".to_string(),
-                    source_size,
-                    new_size: Some(candidate_size),
-                    saved_bytes: 0,
-                    message: reason,
-                    timestamp: now_str,
-                },
+                }) => {
+                    journal_finish_item(
+                        &state.db,
+                        &run_id,
+                        &cand.item_key,
+                        "skipped",
+                        None,
+                        Some(&reason),
+                    );
+                    CompressionItemLog {
+                        item_key: cand.item_key.clone(),
+                        target_kind: cand.target_kind.clone(),
+                        id: cand.id,
+                        game_id: cand.game_id,
+                        title: cand.title.clone(),
+                        system_id: cand.system_id.clone(),
+                        old_filename,
+                        new_filename: None,
+                        status: "skipped_no_gain".to_string(),
+                        error_category: None,
+                        source_size,
+                        new_size: Some(candidate_size),
+                        saved_bytes: 0,
+                        message: reason,
+                        timestamp: now_str,
+                    }
+                }
                 Err(e) => {
+                    let raw_msg = e.to_string();
+                    let category = classify_compression_error(&raw_msg);
+                    let display_msg = if category == "disk_full" {
+                        auto_paused_disk_full = true;
+                        format!(
+                            "Espace disque insuffisant — lot mis en pause automatiquement pour protéger le NAS ({})",
+                            raw_msg
+                        )
+                    } else {
+                        raw_msg
+                    };
+                    journal_finish_item(
+                        &state.db,
+                        &run_id,
+                        &cand.item_key,
+                        "failed",
+                        Some(category),
+                        Some(&display_msg),
+                    );
                     warn!(
-                        "Compression error for {} ({}): {}",
-                        cand.item_key, cand.title, e
+                        "Compression error [{}] for {} ({}): {}",
+                        category, cand.item_key, cand.title, display_msg
                     );
                     CompressionItemLog {
                         item_key: cand.item_key.clone(),
@@ -3497,10 +4501,11 @@ fn spawn_compression_worker(
                         old_filename: cand.filename.clone(),
                         new_filename: None,
                         status: "error".to_string(),
+                        error_category: Some(category.to_string()),
                         source_size: cand.source_size,
                         new_size: None,
                         saved_bytes: 0,
-                        message: e.to_string(),
+                        message: display_msg,
                         timestamp: now_str,
                     }
                 }
@@ -3521,6 +4526,12 @@ fn spawn_compression_worker(
                     guard.failed += 1;
                     guard.errors.push(item_log.clone());
                 }
+            }
+
+            if auto_paused_disk_full {
+                COMPRESS_PAUSE_FLAG.store(true, Ordering::SeqCst);
+                guard.status = "paused".to_string();
+                guard.current_item = None;
             }
 
             guard.recent_items.insert(0, item_log);
@@ -3545,6 +4556,9 @@ fn spawn_compression_worker(
         invalidate_storage_cache();
 
         let cancelled = COMPRESS_CANCEL_FLAG.load(Ordering::SeqCst);
+        if cancelled {
+            journal_mark_cancelled(&state.db, &run_id);
+        }
         let (succeeded, skipped, failed, total_saved) = {
             let mut guard = compress_batch_state().lock().await;
             guard.status = if cancelled {
@@ -3555,6 +4569,7 @@ fn spawn_compression_worker(
             guard.finished_at = Some(Utc::now().to_rfc3339());
             guard.current_item = None;
             guard.eta_seconds = None;
+            guard.recovery = current_recovery_info();
             (
                 guard.succeeded,
                 guard.skipped,
@@ -4245,5 +5260,244 @@ mod tests {
         assert_eq!(fs::read(&orphan_orig).unwrap(), b"original-bytes");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cpu_profile_thread_calculation_and_caps() {
+        // Eco: min(2, max(1, cpus / 4)), nice +19, idle I/O, 32m dict
+        let eco_2 = resolve_cpu_profile(Some("eco"), 2, None);
+        assert_eq!(eco_2.profile, "eco");
+        assert_eq!(eco_2.max_threads, 1);
+        assert_eq!(eco_2.nice_val, 19);
+        assert!(eco_2.ionice_idle);
+        assert_eq!(eco_2.lzma2_dict, "32m");
+
+        let eco_16 = resolve_cpu_profile(Some("eco"), 16, None);
+        assert_eq!(eco_16.max_threads, 2);
+
+        // Balanced (default): (cpus / 2).clamp(1, 4), nice +19, idle I/O, 32m dict
+        let bal_1 = resolve_cpu_profile(None, 1, None);
+        assert_eq!(bal_1.profile, "balanced");
+        assert_eq!(bal_1.max_threads, 1);
+        assert_eq!(bal_1.nice_val, 19);
+        assert!(bal_1.ionice_idle);
+        assert_eq!(bal_1.lzma2_dict, "32m");
+
+        let bal_6 = resolve_cpu_profile(Some("balanced"), 6, None);
+        assert_eq!(bal_6.max_threads, 3);
+
+        let bal_32 = resolve_cpu_profile(Some("unknown_profile"), 32, None);
+        assert_eq!(bal_32.profile, "balanced");
+        assert_eq!(bal_32.max_threads, 4);
+
+        // Performance: ((cpus * 3) / 4).clamp(1, 6), nice +15, best-effort lowest I/O, 64m dict
+        let perf_4 = resolve_cpu_profile(Some("performance"), 4, None);
+        assert_eq!(perf_4.profile, "performance");
+        assert_eq!(perf_4.max_threads, 3);
+        assert_eq!(perf_4.nice_val, 15);
+        assert!(!perf_4.ionice_idle);
+        assert_eq!(perf_4.lzma2_dict, "64m");
+
+        let perf_24 = resolve_cpu_profile(Some("PERFORMANCE"), 24, None);
+        assert_eq!(perf_24.max_threads, 6);
+
+        // Environment variable override COMPRESS_MAX_THREADS
+        let overridden = resolve_cpu_profile(Some("eco"), 16, Some(3));
+        assert_eq!(overridden.max_threads, 3);
+    }
+
+    #[test]
+    fn test_crash_recovery_journal_backup_temp_and_partial_target() {
+        let dir = make_temp_test_dir("crash_recovery");
+        let data_dir = dir.join("data");
+        let roms_dir = dir.join("roms");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(roms_dir.join("snes")).unwrap();
+        fs::create_dir_all(roms_dir.join("ps3")).unwrap();
+
+        let db_path = data_dir.join("romvault.db");
+        let pool = init_pool(&db_path, &roms_dir.to_string_lossy()).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let run_id = "run-crash-sim-001";
+
+        // 1. Item stuck in `committing` with same-path .romvault_bak (original temporarily renamed)
+        let snes_orig = roms_dir.join("snes").join("SuperMetroid.zip");
+        let snes_bak = PathBuf::from(format!("{}.romvault_bak", snes_orig.display()));
+        fs::write(&snes_bak, b"ORIGINAL_SUPER_METROID_DATA").unwrap();
+
+        // 2. Item stuck in `compressing` with intact source (.zip) + partial target (.7z) + residual temp dir
+        let ps3_src = roms_dir.join("ps3").join("DemonSouls.zip");
+        let ps3_partial_tgt = roms_dir.join("ps3").join("DemonSouls.7z");
+        fs::write(&ps3_src, b"INTACT_PS3_SOURCE_ARCHIVE").unwrap();
+        fs::write(&ps3_partial_tgt, b"CORRUPTED_PARTIAL_7Z").unwrap();
+
+        let tmp_item_dir = roms_dir
+            .join(".romvault_tmp")
+            .join(run_id)
+            .join("game_2");
+        fs::create_dir_all(&tmp_item_dir).unwrap();
+        fs::write(tmp_item_dir.join("work.tmp"), vec![0xAB; 4096]).unwrap();
+
+        let pending_src = roms_dir.join("snes").join("EarthBound.sfc");
+        fs::write(&pending_src, b"EARTHBOUND_ROM").unwrap();
+
+        {
+            let conn = pool.get().unwrap();
+            let opts_json = serde_json::to_string(&CompressionRunOptions {
+                cpu_profile: "eco".to_string(),
+                ..CompressionRunOptions::default()
+            })
+            .unwrap();
+
+            // Completed item (must remain completed)
+            conn.execute(
+                "INSERT INTO compression_journal (
+                    run_id, item_key, target_kind, target_id, system_id, title,
+                    source_path, stage, options_json, created_at, updated_at
+                 ) VALUES (?1, 'game:0', 'game', 0, 'snes', 'Done Game', '/roms/snes/done.zip', 'completed', ?2, ?3, ?3)",
+                params![run_id, opts_json, now],
+            )
+            .unwrap();
+
+            // Committing item (same-path backup)
+            conn.execute(
+                "INSERT INTO compression_journal (
+                    run_id, item_key, target_kind, target_id, system_id, title,
+                    source_path, target_path, backup_path, temp_dir, stage, options_json, created_at, updated_at
+                 ) VALUES (?1, 'game:1', 'game', 1, 'snes', 'Super Metroid', ?2, ?2, ?3, ?4, 'committing', ?5, ?6, ?6)",
+                params![
+                    run_id,
+                    snes_orig.to_string_lossy().to_string(),
+                    snes_bak.to_string_lossy().to_string(),
+                    tmp_item_dir.to_string_lossy().to_string(),
+                    opts_json,
+                    now
+                ],
+            )
+            .unwrap();
+
+            // Compressing item (different target_path partially written)
+            conn.execute(
+                "INSERT INTO compression_journal (
+                    run_id, item_key, target_kind, target_id, system_id, title,
+                    source_path, target_path, temp_dir, stage, options_json, created_at, updated_at
+                 ) VALUES (?1, 'game:2', 'game', 2, 'ps3', 'Demon Souls', ?2, ?3, ?4, 'compressing', ?5, ?6, ?6)",
+                params![
+                    run_id,
+                    ps3_src.to_string_lossy().to_string(),
+                    ps3_partial_tgt.to_string_lossy().to_string(),
+                    tmp_item_dir.to_string_lossy().to_string(),
+                    opts_json,
+                    now
+                ],
+            )
+            .unwrap();
+
+            // Pending item in the same run
+            conn.execute(
+                "INSERT INTO compression_journal (
+                    run_id, item_key, target_kind, target_id, system_id, title,
+                    source_path, stage, options_json, created_at, updated_at
+                 ) VALUES (?1, 'game:3', 'game', 3, 'snes', 'EarthBound', ?2, 'pending', ?3, ?4, ?4)",
+                params![
+                    run_id,
+                    pending_src.to_string_lossy().to_string(),
+                    opts_json,
+                    now
+                ],
+            )
+            .unwrap();
+        }
+
+        let recovery = recover_interrupted_compression_on_startup(&pool, &roms_dir)
+            .expect("Expected CompressionRecoveryInfo after simulated crash");
+
+        assert!(recovery.has_interrupted_batch);
+        assert_eq!(recovery.run_id, run_id);
+        assert_eq!(recovery.interrupted_count, 3);
+        assert_eq!(recovery.restored_backups, 1);
+        assert!(recovery.freed_temp_bytes >= 4096);
+        assert_eq!(recovery.items_preview.len(), 3);
+
+        // Filesystem assertions
+        assert!(!snes_bak.exists(), ".romvault_bak must be atomically restored");
+        assert_eq!(fs::read(&snes_orig).unwrap(), b"ORIGINAL_SUPER_METROID_DATA");
+        assert!(!roms_dir.join(".romvault_tmp").exists(), ".romvault_tmp must be purged");
+        assert!(!ps3_partial_tgt.exists(), "Partial target_path must be deleted");
+        assert_eq!(
+            fs::read(&ps3_src).unwrap(),
+            b"INTACT_PS3_SOURCE_ARCHIVE",
+            "Original source file must remain 100% intact"
+        );
+
+        // SQLite journal assertions
+        {
+            let conn = pool.get().unwrap();
+            let done_stage: String = conn
+                .query_row(
+                    "SELECT stage FROM compression_journal WHERE run_id = ?1 AND item_key = 'game:0'",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(done_stage, "completed");
+
+            let interrupted_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM compression_journal WHERE run_id = ?1 AND stage = 'interrupted' AND error_category = 'interrupted'",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(interrupted_count, 3);
+        }
+
+        // Clear global RECOVERY_INFO so it doesn't leak into other tests
+        set_recovery_info(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_classify_compression_error_categories() {
+        assert_eq!(
+            classify_compression_error("Espace disque insuffisant sur /roms (requis : 500 Mo, disponible : 100 Mo)"),
+            "disk_full"
+        );
+        assert_eq!(
+            classify_compression_error("ENOSPC: No space left on device"),
+            "disk_full"
+        );
+        assert_eq!(
+            classify_compression_error("Fichier source introuvable : /roms/snes/mario.sfc"),
+            "missing_file"
+        );
+        assert_eq!(
+            classify_compression_error("7zz a échoué (code 2) : Headers Error / Wrong password"),
+            "corrupted_source"
+        );
+        assert_eq!(
+            classify_compression_error("Empreinte de contenu divergente après compression (source=a != sortie=b)"),
+            "verification_failed"
+        );
+        assert_eq!(
+            classify_compression_error("Échec chdman verify : SHA1 mismatch"),
+            "verification_failed"
+        );
+        assert_eq!(
+            classify_compression_error("Timeout watchdog : aucune progression ni activité disque pendant 20 min (7zz)"),
+            "timeout"
+        );
+        assert_eq!(
+            classify_compression_error("Compression annulée par l'utilisateur"),
+            "interrupted"
+        );
+        assert_eq!(
+            classify_compression_error("Erreur SQLite (rollback effectué) : database is locked"),
+            "io_error"
+        );
+        assert_eq!(
+            classify_compression_error("chdman a échoué (code 1) : invalid cue sheet"),
+            "tool_error"
+        );
     }
 }

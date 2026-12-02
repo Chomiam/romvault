@@ -724,11 +724,14 @@ export interface AnalyzeResponse {
   tools: CompressionToolsStatus;
 }
 
+export type CpuProfile = 'eco' | 'balanced' | 'performance';
+
 export interface StartCompressionRequest {
   system_id?: string | null;
   item_keys?: string[];
   game_ids?: number[];
   extra_ids?: number[];
+  cpu_profile?: CpuProfile | string;
   include_deflate_recompress?: boolean;
   include_arcade_recompress?: boolean;
   include_vita_vpk?: boolean;
@@ -762,6 +765,7 @@ export interface CompressionItemLog {
   old_filename: string;
   new_filename: string | null;
   status: 'ok' | 'skipped_no_gain' | 'error' | string;
+  error_category?: string | null;
   source_size: number;
   new_size: number | null;
   saved_bytes: number;
@@ -769,10 +773,22 @@ export interface CompressionItemLog {
   timestamp: string;
 }
 
+export interface CompressionRecoveryInfo {
+  has_interrupted_batch: boolean;
+  run_id: string;
+  interrupted_count: number;
+  restored_backups: number;
+  freed_temp_bytes: number;
+  interrupted_at: string;
+  items_preview: string[];
+}
+
 export interface CompressionBatchState {
   run_id: string | null;
   status: 'idle' | 'running' | 'paused' | 'completed' | 'cancelled' | string;
   system_filter: string | null;
+  cpu_profile?: CpuProfile | string;
+  max_threads?: number;
   total: number;
   processed: number;
   succeeded: number;
@@ -787,6 +803,7 @@ export interface CompressionBatchState {
   eta_seconds: number | null;
   recent_items: CompressionItemLog[];
   errors: CompressionItemLog[];
+  recovery?: CompressionRecoveryInfo | null;
 }
 
 // ============================================================================

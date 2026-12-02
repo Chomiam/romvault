@@ -178,6 +178,29 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
         CREATE INDEX IF NOT EXISTS idx_bios_system ON bios_files(system_id);
         CREATE INDEX IF NOT EXISTS idx_bios_slot ON bios_files(system_id, slot_id);
         CREATE INDEX IF NOT EXISTS idx_bios_md5 ON bios_files(md5);
+
+        CREATE TABLE IF NOT EXISTS compression_journal (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            item_key TEXT NOT NULL,
+            target_kind TEXT NOT NULL,
+            target_id INTEGER NOT NULL,
+            system_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            target_path TEXT,
+            backup_path TEXT,
+            temp_dir TEXT,
+            stage TEXT NOT NULL DEFAULT 'pending',
+            error_category TEXT,
+            error_message TEXT,
+            options_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_comp_journal_run ON compression_journal(run_id);
+        CREATE INDEX IF NOT EXISTS idx_comp_journal_stage ON compression_journal(stage);
         ",
     )?;
 

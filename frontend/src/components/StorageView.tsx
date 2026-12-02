@@ -8,6 +8,7 @@ import {
   ArrowUpDown,
   CheckCircle2,
   Clock,
+  Cpu,
   Database,
   Disc,
   ExternalLink,
@@ -25,6 +26,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   SkipForward,
   SlidersHorizontal,
   Sparkles,
@@ -41,6 +43,7 @@ import type {
   CompressionBatchState,
   CompressionCandidate,
   CompressionStrategy,
+  CpuProfile,
   StorageConsoleBreakdown,
   StorageOverviewResponse,
   VolumeInfo,
@@ -202,6 +205,62 @@ function alertBadgeMeta(alertLevel: string): { label: string; className: string 
   }
 }
 
+function cpuProfileLabel(profile?: string): string {
+  switch (profile) {
+    case 'eco':
+      return 'Éco • Silencieux';
+    case 'performance':
+      return 'Performance';
+    default:
+      return 'Équilibré • nice +19';
+  }
+}
+
+function errorCategoryBadge(category?: string | null): { label: string; className: string } {
+  switch (category) {
+    case 'disk_full':
+      return {
+        label: 'Disque plein',
+        className: 'bg-rose-600/25 border-rose-500/50 text-rose-200',
+      };
+    case 'interrupted':
+      return {
+        label: 'Interrompu',
+        className: 'bg-amber-500/20 border-amber-500/45 text-amber-200',
+      };
+    case 'corrupted_source':
+      return {
+        label: 'Source corrompue',
+        className: 'bg-orange-500/20 border-orange-500/45 text-orange-200',
+      };
+    case 'verification_failed':
+      return {
+        label: 'Intégrité',
+        className: 'bg-fuchsia-500/20 border-fuchsia-500/45 text-fuchsia-200',
+      };
+    case 'timeout':
+      return {
+        label: 'Timeout',
+        className: 'bg-yellow-500/20 border-yellow-500/45 text-yellow-200',
+      };
+    case 'missing_file':
+      return {
+        label: 'Fichier manquant',
+        className: 'bg-slate-700/70 border-slate-500/40 text-slate-200',
+      };
+    case 'io_error':
+      return {
+        label: 'E/S Disque',
+        className: 'bg-red-500/20 border-red-500/45 text-red-200',
+      };
+    default:
+      return {
+        label: 'Outil',
+        className: 'bg-rose-500/15 border-rose-500/35 text-rose-300',
+      };
+  }
+}
+
 export const StorageView: React.FC<Props> = ({
   isAdmin,
   batchState,
@@ -241,6 +300,7 @@ export const StorageView: React.FC<Props> = ({
   const [includeVitaVpk, setIncludeVitaVpk] = useState<boolean>(false);
   const [rvzMaxCompression, setRvzMaxCompression] = useState<boolean>(false);
   const [minSavingsPct, setMinSavingsPct] = useState<number>(1);
+  const [cpuProfile, setCpuProfile] = useState<CpuProfile>('balanced');
 
   const [candidatesData, setCandidatesData] = useState<CandidatesResponse | null>(null);
   const [loadingCandidates, setLoadingCandidates] = useState(false);
@@ -249,6 +309,7 @@ export const StorageView: React.FC<Props> = ({
   // Batch action state
   const [launching, setLaunching] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
 
   // Debounce candidate search
@@ -430,6 +491,7 @@ export const StorageView: React.FC<Props> = ({
       const res = await api.startCompressionBatch({
         system_id: payloadOverride?.system_id ?? (candSystem === 'all' ? null : candSystem),
         item_keys: payloadOverride?.item_keys ?? Array.from(selectedKeys),
+        cpu_profile: cpuProfile,
         include_deflate_recompress: includeDeflate,
         include_arcade_recompress: includeArcade,
         include_vita_vpk: includeVitaVpk,
@@ -523,6 +585,54 @@ export const StorageView: React.FC<Props> = ({
       setErrorMsg(e instanceof Error ? e.message : 'Erreur fermeture du panneau');
     } finally {
       setActionBusy(false);
+    }
+  };
+
+  const handleResumeInterrupted = async () => {
+    if (!isAdmin || isBatchActive) return;
+    setRecoveryBusy(true);
+    setErrorMsg(null);
+    setBannerMsg(null);
+    try {
+      const res = await api.resumeInterruptedCompression();
+      if (res.state) {
+        onBatchStateChange(res.state);
+      } else {
+        const refreshed = await api.getCompressionStatus();
+        onBatchStateChange(refreshed);
+      }
+      if (res.queued > 0) {
+        setBannerMsg(
+          `Reprise du lot interrompu lancée pour ${res.queued} fichier${
+            res.queued > 1 ? 's' : ''
+          }.`
+        );
+        setFeedTab('live');
+      } else {
+        setBannerMsg(res.message || 'Aucun fichier interrompu à reprendre.');
+      }
+    } catch (e) {
+      setErrorMsg(
+        e instanceof Error ? e.message : 'Impossible de reprendre le lot interrompu'
+      );
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
+  const handleDismissRecovery = async () => {
+    if (!isAdmin) return;
+    setRecoveryBusy(true);
+    setErrorMsg(null);
+    try {
+      const next = await api.dismissCompressionRecovery();
+      onBatchStateChange(next);
+    } catch (e) {
+      setErrorMsg(
+        e instanceof Error ? e.message : 'Erreur lors de la fermeture de la bannière'
+      );
+    } finally {
+      setRecoveryBusy(false);
     }
   };
 
@@ -812,6 +922,107 @@ export const StorageView: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Crash / Interrupted Batch Recovery Banner */}
+      {batchState?.recovery?.has_interrupted_batch && (
+        <div className="relative overflow-hidden rounded-3xl bg-amber-500/10 border border-amber-500/40 p-5 sm:p-6 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0 mt-0.5">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm sm:text-base font-bold text-amber-100">
+                    Lot de compression interrompu récupéré après redémarrage
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/35 text-amber-200 text-[11px] font-mono font-bold">
+                    {batchState.recovery.interrupted_count} fichier
+                    {batchState.recovery.interrupted_count > 1 ? 's' : ''} en attente
+                  </span>
+                </div>
+                <p className="text-xs text-amber-100/85 leading-relaxed">
+                  Un arrêt brutal du conteneur a interrompu le lot précédent.{' '}
+                  <strong className="text-emerald-300">
+                    Tous vos fichiers originaux ont été vérifiés intacts
+                  </strong>
+                  {batchState.recovery.restored_backups > 0 && (
+                    <>
+                      {' '}
+                      ({batchState.recovery.restored_backups} sauvegarde
+                      {batchState.recovery.restored_backups > 1 ? 's' : ''} atomique
+                      {batchState.recovery.restored_backups > 1 ? 's' : ''} restaurée
+                      {batchState.recovery.restored_backups > 1 ? 's' : ''})
+                    </>
+                  )}
+                  {batchState.recovery.freed_temp_bytes > 0 && (
+                    <>
+                      {' '}
+                      et{' '}
+                      <strong className="font-mono text-white">
+                        {formatBytes(batchState.recovery.freed_temp_bytes)}
+                      </strong>{' '}
+                      de fichiers temporaires ont été nettoyés.
+                    </>
+                  )}
+                </p>
+                {batchState.recovery.items_preview.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {batchState.recovery.items_preview.map((title, i) => (
+                      <span
+                        key={`${title}-${i}`}
+                        className="px-2 py-0.5 rounded-md bg-slate-950/60 border border-amber-500/25 text-[11px] text-amber-100/90 truncate max-w-[220px]"
+                      >
+                        {title}
+                      </span>
+                    ))}
+                    {batchState.recovery.interrupted_count >
+                      batchState.recovery.items_preview.length && (
+                      <span className="text-[11px] text-amber-200/75">
+                        +
+                        {batchState.recovery.interrupted_count -
+                          batchState.recovery.items_preview.length}{' '}
+                        autre
+                        {batchState.recovery.interrupted_count -
+                          batchState.recovery.items_preview.length >
+                        1
+                          ? 's'
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleResumeInterrupted}
+                  disabled={recoveryBusy || isBatchActive}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-lg shadow-amber-500/20 flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {recoveryBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  )}
+                  Reprendre le lot interrompu
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissRecovery}
+                  disabled={recoveryBusy}
+                  className="px-3.5 py-2 rounded-xl bg-white/8 hover:bg-white/15 border border-white/15 text-amber-100 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                >
+                  Ignorer
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* 2. Disk Volume Cards (/roms and /data) */}
       {overview && romsVol && dataVol && dataBd && totals && (
         <>
@@ -945,6 +1156,16 @@ export const StorageView: React.FC<Props> = ({
                   {batchState.system_filter && (
                     <span className="px-2 py-0.5 rounded-md bg-white/8 text-[11px] font-mono uppercase text-cyan-300">
                       {batchState.system_filter}
+                    </span>
+                  )}
+                  {batchState.cpu_profile && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 border border-violet-500/30 text-[11px] text-violet-200 font-medium"
+                      title="Profil CPU/I/O actif pour protéger la réactivité du NAS"
+                    >
+                      <Cpu className="w-3 h-3 text-violet-300" />
+                      {cpuProfileLabel(batchState.cpu_profile)}
+                      {batchState.max_threads ? ` (${batchState.max_threads} thr.)` : ''}
                     </span>
                   )}
                   {batchState.total_saved_bytes > 0 && (
@@ -1223,34 +1444,42 @@ export const StorageView: React.FC<Props> = ({
                   </div>
                 )
               ) : batchState.errors.length > 0 ? (
-                batchState.errors.map((err, idx) => (
-                  <div
-                    key={`${err.item_key}-${err.timestamp}-${idx}`}
-                    className="px-3 py-2.5 rounded-xl bg-rose-950/25 border border-rose-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                        <button
-                          type="button"
-                          onClick={() => onOpenGame(err.game_id)}
-                          className="font-semibold text-white hover:text-rose-200 truncate transition cursor-pointer"
-                        >
-                          {err.title}
-                        </button>
-                        <span className="text-[10px] font-mono uppercase text-slate-400">
-                          {err.system_id}
-                        </span>
+                batchState.errors.map((err, idx) => {
+                  const catBadge = errorCategoryBadge(err.error_category);
+                  return (
+                    <div
+                      key={`${err.item_key}-${err.timestamp}-${idx}`}
+                      className="px-3 py-2.5 rounded-xl bg-rose-950/25 border border-rose-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                          <button
+                            type="button"
+                            onClick={() => onOpenGame(err.game_id)}
+                            className="font-semibold text-white hover:text-rose-200 truncate transition cursor-pointer"
+                          >
+                            {err.title}
+                          </button>
+                          <span className="text-[10px] font-mono uppercase text-slate-400">
+                            {err.system_id}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${catBadge.className}`}
+                          >
+                            {catBadge.label}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-rose-300/90 mt-0.5 break-words">
+                          {err.message}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-rose-300/90 mt-0.5 break-words">
-                        {err.message}
-                      </div>
+                      <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                        {err.old_filename}
+                      </span>
                     </div>
-                    <span className="text-[11px] font-mono text-slate-400 shrink-0">
-                      {err.old_filename}
-                    </span>
-                  </div>
-                ))
+                  );
+                })
               ) : (
                 <div className="py-6 text-center text-xs text-slate-500">
                   Aucune erreur signalée sur ce lot.
@@ -1971,6 +2200,61 @@ export const StorageView: React.FC<Props> = ({
                     className="w-16 px-2 py-1 rounded-lg bg-slate-950/90 border border-white/15 text-xs font-mono text-white text-center focus:outline-none focus:border-emerald-500/50"
                   />
                 </label>
+              </div>
+
+              {/* CPU Profile / NAS Priority Selector */}
+              <div className="pt-2.5 border-t border-white/6 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                    <Cpu className="w-3.5 h-3.5 text-violet-400" />
+                    Profil CPU &amp; Priorité NAS
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Plafonne les threads et abaisse la priorité CPU/I/O (<span className="font-mono text-slate-300">nice</span> / <span className="font-mono text-slate-300">ionice</span>) pour ne jamais geler le NAS, Jellyfin ou l&apos;interface RomVault.
+                  </p>
+                </div>
+                <div className="inline-flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-950/80 border border-white/10 shrink-0">
+                  {(
+                    [
+                      {
+                        id: 'eco' as CpuProfile,
+                        label: 'Éco • Silencieux',
+                        hint: '1–2 threads, nice +19, I/O Idle — impact minimal',
+                      },
+                      {
+                        id: 'balanced' as CpuProfile,
+                        label: 'Équilibré • nice +19 (recommandé)',
+                        hint: '50 % CPU (max 4 threads), nice +19, I/O Idle',
+                      },
+                      {
+                        id: 'performance' as CpuProfile,
+                        label: 'Performance',
+                        hint: '75 % CPU (max 6 threads), nice +15, I/O bas',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = cpuProfile === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setCpuProfile(opt.id)}
+                        title={opt.hint}
+                        className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                          active
+                            ? opt.id === 'eco'
+                              ? 'bg-emerald-600/30 border border-emerald-400/45 text-emerald-200 shadow'
+                              : opt.id === 'balanced'
+                              ? 'bg-violet-600/35 border border-violet-400/50 text-white shadow'
+                              : 'bg-amber-600/30 border border-amber-400/45 text-amber-200 shadow'
+                            : 'border border-transparent text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>

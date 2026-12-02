@@ -81,12 +81,12 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Recover any interrupted atomic compression backups and purge stale .romvault_tmp folders
+    // Recover any interrupted compression journal, atomic backups, and purge stale .romvault_tmp folders
     {
         let roms_dir = db::get_settings(&pool, &cfg.jwt_secret)
             .map(|s| std::path::PathBuf::from(s.roms_dir))
             .unwrap_or_else(|_| cfg.default_roms_dir.clone());
-        compressor::cleanup_temp_compression_on_startup(&roms_dir);
+        let _ = compressor::recover_interrupted_compression_on_startup(&pool, &roms_dir);
     }
 
     let state = Arc::new(AppState {
@@ -291,6 +291,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/compression/cancel", post(compressor::cancel_compression_batch))
         .route("/compression/retry-errors", post(compressor::retry_compression_errors))
         .route("/compression/dismiss", post(compressor::dismiss_compression_batch))
+        .route(
+            "/compression/resume-interrupted",
+            post(compressor::resume_interrupted_compression),
+        )
+        .route(
+            "/compression/dismiss-recovery",
+            post(compressor::dismiss_compression_recovery),
+        )
         // BIOS, Firmwares & Encryption Keys
         .route("/bios/overview", get(bios::get_bios_overview))
         .route(
@@ -319,7 +327,41 @@ async fn main() -> anyhow::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     info!("RomVault listening on http://{}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("Received SIGINT — cancelling active compression subprocesses for graceful shutdown");
+        }
+        _ = terminate => {
+            info!("Received SIGTERM — cancelling active compression subprocesses for graceful shutdown");
+        }
+    }
+
+    compressor::request_graceful_cancel();
 }

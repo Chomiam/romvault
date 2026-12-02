@@ -683,6 +683,13 @@ export const api = {
     ),
   dismissCompressionBatch: () =>
     apiFetch<CompressionBatchState>('/api/compression/dismiss', { method: 'POST' }),
+  resumeInterruptedCompression: () =>
+    apiFetch<{ ok: boolean; queued: number; message?: string; state?: CompressionBatchState }>(
+      '/api/compression/resume-interrupted',
+      { method: 'POST' }
+    ),
+  dismissCompressionRecovery: () =>
+    apiFetch<CompressionBatchState>('/api/compression/dismiss-recovery', { method: 'POST' }),
 
   // BIOS, Firmwares & Encryption Keys
   getBiosOverview: () => apiFetch<BiosOverviewResponse>('/api/bios/overview'),
