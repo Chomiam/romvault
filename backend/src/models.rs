@@ -76,6 +76,7 @@ pub struct UserProfile {
     pub favorite_console: Option<String>,
     pub accent_color: Option<String>,
     pub ra_username: Option<String>,
+    pub ra_api_key_set: bool,
     pub role: String,
     pub can_download: bool,
     pub can_import: bool,
@@ -333,11 +334,13 @@ pub struct UpdateSettingsRequest {
     pub igdb_client_id: Option<String>,
     #[serde(default)]
     pub igdb_client_secret: Option<String>,
-    pub ra_username: String,
+    #[serde(default)]
+    pub ra_username: Option<String>,
     #[serde(default)]
     pub ra_api_key: Option<String>,
     pub auto_scrape_on_import: bool,
-    pub auto_ra_on_import: bool,
+    #[serde(default)]
+    pub auto_ra_on_import: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

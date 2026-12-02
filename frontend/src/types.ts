@@ -69,6 +69,7 @@ export interface UserProfile {
   favorite_console: string | null;
   accent_color: string | null;
   ra_username: string | null;
+  ra_api_key_set?: boolean;
   role: 'admin' | 'user' | string;
   can_download: boolean;
   can_import: boolean;
@@ -91,6 +92,8 @@ export interface UpdateProfilePayload {
   favorite_console?: string | null;
   accent_color?: string | null;
   ra_username?: string | null;
+  ra_api_key?: string | null;
+  clear_ra_api_key?: boolean;
   avatar_preset?: string | null;
   banner_preset?: string | null;
 }
@@ -373,10 +376,10 @@ export interface UpdateSettingsPayload {
   ss_region: string;
   igdb_client_id?: string;
   igdb_client_secret?: string;
-  ra_username: string;
+  ra_username?: string;
   ra_api_key?: string;
   auto_scrape_on_import: boolean;
-  auto_ra_on_import: boolean;
+  auto_ra_on_import?: boolean;
 }
 
 export interface IgdbTestResult {

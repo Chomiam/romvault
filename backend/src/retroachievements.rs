@@ -199,14 +199,16 @@ pub async fn fetch_personal_ra_summary(
         }
     };
 
-    if let Ok(mut cache) = personal_ra_cache().lock() {
-        cache.insert(
-            cache_key,
-            CachedPersonalRa {
-                fetched_at: Instant::now(),
-                data: fetched.clone(),
-            },
-        );
+    if fetched.ra_linked {
+        if let Ok(mut cache) = personal_ra_cache().lock() {
+            cache.insert(
+                cache_key,
+                CachedPersonalRa {
+                    fetched_at: Instant::now(),
+                    data: fetched.clone(),
+                },
+            );
+        }
     }
 
     fetched
@@ -217,6 +219,7 @@ pub async fn build_profile_ra_summary(
     pool: &DbPool,
     master_secret: &str,
     user_ra_username: Option<&str>,
+    user_ra_api_key: Option<&str>,
     force_refresh: bool,
 ) -> ProfileRaSummary {
     let (library_ra_games, library_ra_achievements, library_ra_points): (i64, i64, i64) = pool
@@ -236,24 +239,25 @@ pub async fn build_profile_ra_summary(
         })
         .unwrap_or((0, 0, 0));
 
-    let settings = crate::db::get_settings(pool, master_secret).ok();
+    // Per-user isolation: NEVER leak global/another user's RA username or stats.
     let effective_ra_user = user_ra_username
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            settings
-                .as_ref()
-                .map(|s| s.ra_username.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
-
-    let api_key = settings
-        .as_ref()
-        .map(|s| s.ra_api_key.trim().to_string())
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty());
 
     if let Some(ref uname) = effective_ra_user {
-        if !api_key.is_empty() {
+        // Prefer the user's own API key; only fall back to legacy global settings.ra_api_key
+        // when the user explicitly configured their own ra_username.
+        let effective_api_key = user_ra_api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::db::get_settings(pool, master_secret)
+                    .ok()
+                    .map(|s| s.ra_api_key.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        if let Some(api_key) = effective_api_key {
             let personal = fetch_personal_ra_summary(http, &api_key, uname, force_refresh).await;
             return ProfileRaSummary {
                 library_ra_games,
@@ -285,6 +289,7 @@ pub async fn build_profile_ra_summary(
     }
 }
 
+#[allow(dead_code)]
 pub fn has_ra_creds(settings: &AppSettings) -> bool {
     !settings.ra_api_key.trim().is_empty()
 }
@@ -382,13 +387,15 @@ pub async fn check_game_retroachievements(
     pool: &DbPool,
     master_secret: &str,
     game_id: i64,
+    ra_api_key_override: Option<&str>,
 ) -> Result<(Option<i64>, i64, i64)> {
-    let settings = crate::db::get_settings(pool, master_secret)?;
-    if !has_ra_creds(&settings) {
-        return Err(anyhow!(
-            "Clé API RetroAchievements non configurée (rendez-vous dans Configuration)"
-        ));
-    }
+    let api_key = ra_api_key_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| crate::security::resolve_any_ra_api_key(pool, master_secret))
+        .ok_or_else(|| {
+            anyhow!("Clé API RetroAchievements non configurée (rendez-vous dans votre Profil)")
+        })?;
 
     let (system_id, title, md5, inner_md5): (String, String, Option<String>, Option<String>) = {
         let conn = pool.get()?;
@@ -412,7 +419,7 @@ pub async fn check_game_retroachievements(
         return Ok((None, 0, 0));
     };
 
-    let list = get_console_game_list(http, pool, settings.ra_api_key.trim(), ra_console_id).await?;
+    let list = get_console_game_list(http, pool, &api_key, ra_console_id).await?;
 
     // 1. Exact MD5 match (prefer inner_md5 preserved across compression, then fallback to outer md5)
     let mut matched: Option<&RaGameListEntry> = None;
@@ -462,7 +469,7 @@ pub async fn check_game_retroachievements(
     let ext_url = format!(
         "https://retroachievements.org/API/API_GetGameExtended.php?i={}&y={}",
         entry.id,
-        urlencoding::encode(settings.ra_api_key.trim())
+        urlencoding::encode(&api_key)
     );
 
     let mut ach_count = entry.num_achievements.unwrap_or(0);

@@ -13,6 +13,8 @@ import {
   Dice5,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Fingerprint,
   Gamepad2,
   Globe,
@@ -342,6 +344,10 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
   const [favoriteConsole, setFavoriteConsole] = useState('');
   const [accentColor, setAccentColor] = useState('#7c3aed');
   const [raUsername, setRaUsername] = useState('');
+  const [raApiKeyInput, setRaApiKeyInput] = useState('');
+  const [showRaApiKey, setShowRaApiKey] = useState(false);
+  const [savingRa, setSavingRa] = useState(false);
+  const [raMsg, setRaMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -717,11 +723,84 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
     setDicebearSeed(`${word}-${num}`);
   };
 
+  const handleSaveRaConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRaMsg(null);
+    setSavingRa(true);
+    try {
+      const updated = await api.updateProfile({
+        display_name: displayName.trim() || null,
+        email: email.trim() || null,
+        bio: bio.trim() || null,
+        favorite_console: favoriteConsole || null,
+        accent_color: accentColor || null,
+        ra_username: raUsername.trim() || null,
+        ra_api_key: raApiKeyInput.trim() || undefined,
+      });
+      setProfile(updated);
+      syncFormFromProfile(updated);
+      setRaApiKeyInput('');
+      setShowRaApiKey(false);
+      onProfileChangedRef.current?.(updated);
+      setRaMsg({
+        type: 'ok',
+        text: updated.ra_summary.ra_linked
+          ? `Compte RetroAchievements @${updated.ra_summary.ra_username} synchronisé avec succès !`
+          : 'Configuration RetroAchievements enregistrée.',
+      });
+    } catch (err) {
+      setRaMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erreur lors de la sauvegarde RetroAchievements',
+      });
+    } finally {
+      setSavingRa(false);
+    }
+  };
+
+  const handleClearRaApiKey = async () => {
+    if (!window.confirm('Supprimer votre clé API RetroAchievements enregistrée ?')) return;
+    setRaMsg(null);
+    setSavingRa(true);
+    try {
+      const updated = await api.updateProfile({
+        display_name: displayName.trim() || null,
+        email: email.trim() || null,
+        bio: bio.trim() || null,
+        favorite_console: favoriteConsole || null,
+        accent_color: accentColor || null,
+        ra_username: raUsername.trim() || null,
+        clear_ra_api_key: true,
+      });
+      setProfile(updated);
+      syncFormFromProfile(updated);
+      setRaApiKeyInput('');
+      setShowRaApiKey(false);
+      onProfileChangedRef.current?.(updated);
+      setRaMsg({
+        type: 'ok',
+        text: 'Clé API RetroAchievements supprimée de votre profil.',
+      });
+    } catch (err) {
+      setRaMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de supprimer la clé API',
+      });
+    } finally {
+      setSavingRa(false);
+    }
+  };
+
   const handleRefreshRa = async () => {
     setRaRefreshing(true);
     try {
       const summary = await api.refreshProfileRa();
-      setProfile((prev) => (prev ? { ...prev, ra_summary: summary } : prev));
+      setProfile((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, ra_summary: summary };
+        onProfileChangedRef.current?.(next);
+        return next;
+      });
     } catch {
       // ignore transient errors
     } finally {
@@ -2113,7 +2192,7 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                   Identité Gamer & Informations personnelles
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Personnalisez votre carte de profil, votre console favorite et votre lien RetroAchievements.
+                  Personnalisez votre carte de profil, votre console favorite et vos informations personnelles.
                 </p>
               </div>
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
@@ -2158,7 +2237,7 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                   </div>
                 </div>
 
-                <div>
+                <div className="md:col-span-2">
                   <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
                     Console favorite
                   </label>
@@ -2176,23 +2255,6 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                         </option>
                       ))}
                     </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                    Pseudo RetroAchievements personnel
-                  </label>
-                  <div className="relative">
-                    <Trophy className="w-4 h-4 text-amber-400/80 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      maxLength={64}
-                      value={raUsername}
-                      onChange={(e) => setRaUsername(e.target.value)}
-                      placeholder="Ex : RetroHunter94 (optionnel)"
-                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20 transition text-sm"
-                    />
                   </div>
                 </div>
               </div>
@@ -2299,6 +2361,144 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                 >
                   <Save className="w-4 h-4" />
                   {savingProfile ? 'Enregistrement...' : 'Enregistrer le profil'}
+                </button>
+              </div>
+            </form>
+          </section>
+
+          {/* RetroAchievements (Configuration personnelle) */}
+          <section className="glass-card rounded-2xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                  <Trophy className="w-5 h-5 text-amber-400" />
+                </div>
+                <div>
+                  <h2 className="text-lg font-bold text-white">
+                    RetroAchievements (Configuration personnelle)
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Identifiants propres à votre compte pour afficher vos succès, points Hardcore/Softcore et rang en direct.
+                  </p>
+                </div>
+              </div>
+
+              {profile.ra_api_key_set && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Clé API enregistrée
+                </span>
+              )}
+            </div>
+
+            <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Récupérez votre <strong>Web API Key</strong> dans la section <em>Keys</em> de vos paramètres RetroAchievements. Votre clé est chiffrée AES-256-GCM au repos et n’est jamais renvoyée en clair.
+              </span>
+              <a
+                href="https://retroachievements.org/settings"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-amber-100 hover:text-white underline shrink-0"
+              >
+                retroachievements.org/settings
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+
+            {raMsg && (
+              <div
+                className={`px-3.5 py-2.5 rounded-xl text-xs flex items-center gap-2 border ${
+                  raMsg.type === 'ok'
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
+                    : 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                {raMsg.type === 'ok' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{raMsg.text}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveRaConfig} className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Pseudo RetroAchievements
+                  </label>
+                  <div className="relative">
+                    <Trophy className="w-4 h-4 text-amber-400/80 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      maxLength={64}
+                      value={raUsername}
+                      onChange={(e) => setRaUsername(e.target.value)}
+                      placeholder="Ex : RetroHunter94"
+                      className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20 transition text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Clé API Web RetroAchievements
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-amber-400/80 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showRaApiKey ? 'text' : 'password'}
+                      maxLength={256}
+                      value={raApiKeyInput}
+                      onChange={(e) => setRaApiKeyInput(e.target.value)}
+                      placeholder={
+                        profile.ra_api_key_set
+                          ? '•••••••• (enregistrée — laisser vide pour conserver)'
+                          : 'Collez votre Web API Key'
+                      }
+                      autoComplete="off"
+                      className="w-full pl-10 pr-11 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/20 transition text-sm font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRaApiKey((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                      title={showRaApiKey ? 'Masquer la clé' : 'Afficher la clé'}
+                    >
+                      {showRaApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  {profile.ra_api_key_set && (
+                    <button
+                      type="button"
+                      onClick={handleClearRaApiKey}
+                      disabled={savingRa}
+                      className="px-4 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Supprimer la clé
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingRa}
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  {savingRa ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  {savingRa ? 'Synchronisation...' : 'Enregistrer RetroAchievements'}
                 </button>
               </div>
             </form>

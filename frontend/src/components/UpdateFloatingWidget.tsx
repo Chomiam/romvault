@@ -295,7 +295,7 @@ export const UpdateFloatingWidget: React.FC<Props> = ({ isAdmin }) => {
     <>
       {/* Persistent Bottom-Left Admin Update Floating Pill */}
       {showFloatingButton && (
-        <div className="fixed bottom-4 left-4 lg:bottom-[86px] z-40 max-w-[232px]">
+        <div className="fixed bottom-4 left-4 lg:bottom-[60px] lg:left-3 z-40 max-w-[232px]">
           <button
             type="button"
             onClick={() => {

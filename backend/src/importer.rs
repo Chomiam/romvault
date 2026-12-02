@@ -27,7 +27,8 @@ use crate::content_kind::{
 };
 use crate::db::DbPool;
 use crate::models::{DetectionCandidate, ImportJob};
-use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
+use crate::retroachievements::check_game_retroachievements;
+use crate::security::resolve_any_ra_api_key;
 use crate::scanner::{
     compute_content_fingerprint, compute_file_hashes, compute_full_file_crc32, is_archive_path,
     ContentFingerprint, FULL_HASH_MAX_BYTES,
@@ -3428,7 +3429,9 @@ async fn finalize_import_job(
     }
 
     // Step 5: RetroAchievements
-    if settings.auto_ra_on_import && has_ra_creds(&settings) {
+    if settings.auto_ra_on_import
+        && resolve_any_ra_api_key(&state.db, &state.config.jwt_secret).is_some()
+    {
         update_job_stage(
             &state.db,
             &job_id,
@@ -3436,7 +3439,14 @@ async fn finalize_import_job(
             92,
             "Vérification des RetroAchievements...",
         );
-        let _ = check_game_retroachievements(&state.http, &state.db, &state.config.jwt_secret, game_id).await;
+        let _ = check_game_retroachievements(
+            &state.http,
+            &state.db,
+            &state.config.jwt_secret,
+            game_id,
+            None,
+        )
+        .await;
     }
 
     // Done!

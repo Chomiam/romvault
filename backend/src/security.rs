@@ -803,6 +803,58 @@ fn cleanup_local_profile_media(
 }
 
 // ---------------------------------------------------------------------------
+// Per-User RetroAchievements API Key Helpers
+// ---------------------------------------------------------------------------
+
+pub fn resolve_user_ra_api_key(
+    pool: &crate::db::DbPool,
+    jwt_secret: &str,
+    user_id: i64,
+) -> Option<String> {
+    let conn = pool.get().ok()?;
+    let enc: Option<String> = conn
+        .query_row(
+            "SELECT ra_api_key_enc FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    enc.as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| decrypt_secret(s, jwt_secret).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn resolve_any_ra_api_key(pool: &crate::db::DbPool, jwt_secret: &str) -> Option<String> {
+    if let Ok(settings) = crate::db::get_settings(pool, jwt_secret) {
+        let legacy = settings.ra_api_key.trim();
+        if !legacy.is_empty() {
+            return Some(legacy.to_string());
+        }
+    }
+    let conn = pool.get().ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT ra_api_key_enc FROM users
+             WHERE ra_api_key_enc IS NOT NULL AND ra_api_key_enc != ''
+             ORDER BY id ASC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .ok()?;
+    for row in rows.flatten() {
+        let plain = decrypt_secret(&row, jwt_secret);
+        let trimmed = plain.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Profile Endpoints
 // ---------------------------------------------------------------------------
 
@@ -812,6 +864,7 @@ struct RawProfileData {
     bio: Option<String>,
     favorite_console: Option<String>,
     ra_username: Option<String>,
+    ra_api_key: Option<String>,
     email: Option<String>,
     recovery_codes_remaining: usize,
     passkeys_count: i64,
@@ -830,11 +883,12 @@ fn load_raw_profile(
     master_secret: &str,
 ) -> Result<RawProfileData, String> {
     let sql = format!(
-        "SELECT {}, banner_url, bio, favorite_console, ra_username, email_enc, totp_recovery_codes_enc FROM users WHERE id = ?1",
+        "SELECT {}, banner_url, bio, favorite_console, ra_username, ra_api_key_enc, email_enc, totp_recovery_codes_enc FROM users WHERE id = ?1",
         USER_SELECT_COLS
     );
-    let (user, banner_url, bio, favorite_console, ra_username, email_enc, codes_enc): (
+    let (user, banner_url, bio, favorite_console, ra_username, ra_api_key_enc, email_enc, codes_enc): (
         User,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -851,9 +905,16 @@ fn load_raw_profile(
                 r.get(18)?,
                 r.get(19)?,
                 r.get(20)?,
+                r.get(21)?,
             ))
         })
         .map_err(|e| e.to_string())?;
+
+    let ra_api_key = ra_api_key_enc
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| decrypt_secret(s, master_secret).trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let email = email_enc
         .as_deref()
@@ -931,6 +992,7 @@ fn load_raw_profile(
         bio,
         favorite_console,
         ra_username,
+        ra_api_key,
         email,
         recovery_codes_remaining,
         passkeys_count,
@@ -954,11 +1016,18 @@ async fn build_full_user_profile(
         load_raw_profile(&conn, user_id, &state.config.jwt_secret)?
     };
 
+    let ra_api_key_set = raw
+        .ra_api_key
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
     let ra_summary = build_profile_ra_summary(
         &state.http,
         &state.db,
         &state.config.jwt_secret,
         raw.ra_username.as_deref(),
+        raw.ra_api_key.as_deref(),
         force_ra_refresh,
     )
     .await;
@@ -987,6 +1056,7 @@ async fn build_full_user_profile(
         favorite_console: raw.favorite_console,
         accent_color: raw.user.accent_color,
         ra_username: raw.ra_username,
+        ra_api_key_set,
         role: raw.user.role,
         can_download: raw.user.can_download,
         can_import: raw.user.can_import,
@@ -1029,6 +1099,10 @@ pub struct UpdateProfileRequest {
     pub accent_color: Option<String>,
     #[serde(default)]
     pub ra_username: Option<String>,
+    #[serde(default)]
+    pub ra_api_key: Option<String>,
+    #[serde(default)]
+    pub clear_ra_api_key: Option<bool>,
     #[serde(default)]
     pub avatar_preset: Option<String>,
     #[serde(default)]
@@ -1136,6 +1210,22 @@ pub async fn update_profile(
         }
     }
 
+    let ra_api_key_new = req
+        .ra_api_key
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref rak) = ra_api_key_new {
+        if rak.chars().count() > 256 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Clé API RetroAchievements trop longue (max 256 caractères)" })),
+            )
+                .into_response();
+        }
+    }
+
     if let Some(ref ap) = req.avatar_preset {
         let trimmed = ap.trim();
         if !trimmed.is_empty() && !is_valid_avatar_preset(trimmed) {
@@ -1162,7 +1252,7 @@ pub async fn update_profile(
         .as_deref()
         .map(|em| encrypt_secret(em, &state.config.jwt_secret));
 
-    {
+    let ra_username_changed = {
         let conn = match state.db.get() {
             Ok(c) => c,
             Err(e) => {
@@ -1174,13 +1264,19 @@ pub async fn update_profile(
             }
         };
 
-        let (existing_avatar, existing_banner): (Option<String>, Option<String>) = conn
+        let (existing_avatar, existing_banner, existing_ra_username): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
             .query_row(
-                "SELECT avatar_url, banner_url FROM users WHERE id = ?1",
+                "SELECT avatar_url, banner_url, ra_username FROM users WHERE id = ?1",
                 params![auth.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
+
+        let ra_username_changed = existing_ra_username != ra_username;
 
         if let Err(e) = conn.execute(
             "UPDATE users
@@ -1206,6 +1302,31 @@ pub async fn update_profile(
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
                 .into_response();
+        }
+
+        if req.clear_ra_api_key == Some(true) {
+            if let Err(e) = conn.execute(
+                "UPDATE users SET ra_api_key_enc = NULL WHERE id = ?1",
+                params![auth.id],
+            ) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        } else if let Some(ref key) = ra_api_key_new {
+            let enc = encrypt_secret(key, &state.config.jwt_secret);
+            if let Err(e) = conn.execute(
+                "UPDATE users SET ra_api_key_enc = ?1 WHERE id = ?2",
+                params![enc, auth.id],
+            ) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
         }
 
         let media_dir = state.config.media_dir();
@@ -1234,7 +1355,12 @@ pub async fn update_profile(
                 params![next_banner, auth.id],
             );
         }
-    }
+
+        ra_username_changed
+    };
+
+    let ra_changed =
+        req.clear_ra_api_key == Some(true) || ra_api_key_new.is_some() || ra_username_changed;
 
     log_event(
         &state.db,
@@ -1248,7 +1374,7 @@ pub async fn update_profile(
         Some("Profil et personnalisation mis à jour"),
     );
 
-    match build_full_user_profile(&state, auth.id, false).await {
+    match build_full_user_profile(&state, auth.id, ra_changed).await {
         Ok(profile) => Json(profile).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2112,12 +2238,14 @@ pub async fn refresh_profile_ra(
             .ok()
             .flatten()
         });
+    let user_ra_api_key = resolve_user_ra_api_key(&state.db, &state.config.jwt_secret, auth.id);
 
     let summary: ProfileRaSummary = build_profile_ra_summary(
         &state.http,
         &state.db,
         &state.config.jwt_secret,
         user_ra_username.as_deref(),
+        user_ra_api_key.as_deref(),
         true,
     )
     .await;
@@ -3521,5 +3649,152 @@ mod tests {
                 allowed_url
             );
         }
+    }
+
+    #[test]
+    fn test_per_user_ra_api_key_encryption_clear_and_isolation() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("romvault_ra_user_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("test.db");
+
+        let pool = init_pool(&db_path, "/tmp/roms").expect("init_pool should succeed");
+        let master_secret = "test-master-secret-key-1234567890-abcdef";
+        let now = Utc::now().to_rfc3339();
+
+        let (alice_id, bob_id) = {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, created_at) VALUES ('alice', 'hash', 'user', ?1)",
+                params![now],
+            )
+            .unwrap();
+            let a = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, created_at) VALUES ('bob', 'hash', 'user', ?1)",
+                params![now],
+            )
+            .unwrap();
+            let b = conn.last_insert_rowid();
+            (a, b)
+        };
+
+        // Initially neither user has a RA key set
+        assert_eq!(resolve_user_ra_api_key(&pool, master_secret, alice_id), None);
+        assert_eq!(resolve_user_ra_api_key(&pool, master_secret, bob_id), None);
+        assert_eq!(resolve_any_ra_api_key(&pool, master_secret), None);
+
+        {
+            let conn = pool.get().unwrap();
+            let raw_alice = load_raw_profile(&conn, alice_id, master_secret).unwrap();
+            assert!(raw_alice.ra_api_key.is_none());
+            let raw_bob = load_raw_profile(&conn, bob_id, master_secret).unwrap();
+            assert!(raw_bob.ra_api_key.is_none());
+        }
+
+        // Store distinct encrypted RA credentials for Alice and Bob
+        let alice_plain_key = "RA_ALICE_SECRET_KEY_1111111111";
+        let bob_plain_key = "RA_BOB_SECRET_KEY_2222222222";
+        {
+            let conn = pool.get().unwrap();
+            let alice_enc = encrypt_secret(alice_plain_key, master_secret);
+            let bob_enc = encrypt_secret(bob_plain_key, master_secret);
+            conn.execute(
+                "UPDATE users SET ra_username = ?1, ra_api_key_enc = ?2 WHERE id = ?3",
+                params!["AliceRA", alice_enc, alice_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE users SET ra_username = ?1, ra_api_key_enc = ?2 WHERE id = ?3",
+                params!["BobRA", bob_enc, bob_id],
+            )
+            .unwrap();
+
+            // Verify raw SQLite values are encrypted (never plaintext)
+            let stored_alice: String = conn
+                .query_row(
+                    "SELECT ra_api_key_enc FROM users WHERE id = ?1",
+                    params![alice_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let stored_bob: String = conn
+                .query_row(
+                    "SELECT ra_api_key_enc FROM users WHERE id = ?1",
+                    params![bob_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_ne!(stored_alice, alice_plain_key);
+            assert!(!stored_alice.contains(alice_plain_key));
+            assert_ne!(stored_bob, bob_plain_key);
+            assert!(!stored_bob.contains(bob_plain_key));
+            assert_ne!(stored_alice, stored_bob);
+        }
+
+        // Verify per-user resolution and complete isolation between Alice and Bob
+        assert_eq!(
+            resolve_user_ra_api_key(&pool, master_secret, alice_id).as_deref(),
+            Some(alice_plain_key)
+        );
+        assert_eq!(
+            resolve_user_ra_api_key(&pool, master_secret, bob_id).as_deref(),
+            Some(bob_plain_key)
+        );
+        assert_eq!(
+            resolve_any_ra_api_key(&pool, master_secret).as_deref(),
+            Some(alice_plain_key)
+        );
+
+        {
+            let conn = pool.get().unwrap();
+            let raw_alice = load_raw_profile(&conn, alice_id, master_secret).unwrap();
+            let raw_bob = load_raw_profile(&conn, bob_id, master_secret).unwrap();
+            assert_eq!(raw_alice.ra_username.as_deref(), Some("AliceRA"));
+            assert_eq!(raw_alice.ra_api_key.as_deref(), Some(alice_plain_key));
+            assert_eq!(raw_bob.ra_username.as_deref(), Some("BobRA"));
+            assert_eq!(raw_bob.ra_api_key.as_deref(), Some(bob_plain_key));
+        }
+
+        // Clearing Alice's key (simulating clear_ra_api_key = true) must NOT affect Bob
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "UPDATE users SET ra_api_key_enc = NULL WHERE id = ?1",
+                params![alice_id],
+            )
+            .unwrap();
+        }
+        assert_eq!(resolve_user_ra_api_key(&pool, master_secret, alice_id), None);
+        assert_eq!(
+            resolve_user_ra_api_key(&pool, master_secret, bob_id).as_deref(),
+            Some(bob_plain_key)
+        );
+        // resolve_any_ra_api_key should now fall back to Bob's key
+        assert_eq!(
+            resolve_any_ra_api_key(&pool, master_secret).as_deref(),
+            Some(bob_plain_key)
+        );
+
+        {
+            let conn = pool.get().unwrap();
+            let raw_alice = load_raw_profile(&conn, alice_id, master_secret).unwrap();
+            let ra_api_key_set_alice = raw_alice
+                .ra_api_key
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            assert!(!ra_api_key_set_alice);
+
+            let raw_bob = load_raw_profile(&conn, bob_id, master_secret).unwrap();
+            let ra_api_key_set_bob = raw_bob
+                .ra_api_key
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            assert!(ra_api_key_set_bob);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

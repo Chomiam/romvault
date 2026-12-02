@@ -5,14 +5,13 @@ import {
   HardDrive,
   Home,
   Library,
-  LogOut,
   Settings,
-  Shield,
   ShieldCheck,
   Sparkles,
   UploadCloud,
   UserCircle,
 } from 'lucide-react';
+import pkg from '../package.json';
 import { api } from './api';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { AuthScreen } from './components/AuthScreen';
@@ -22,7 +21,7 @@ import { DashboardView } from './components/DashboardView';
 import { GameDetailModal } from './components/GameDetailModal';
 import { ImportView } from './components/ImportView';
 import { LibraryView } from './components/LibraryView';
-import { ProfileAvatar } from './components/ProfileAvatar';
+import { ProfileTopBar } from './components/ProfileTopBar';
 import { ProfileView } from './components/ProfileView';
 import { ScrapeFloatingWidget } from './components/ScrapeFloatingWidget';
 import { ScrapingView } from './components/ScrapingView';
@@ -54,6 +53,7 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
 
   const [tab, setTab] = useState<Tab>('dashboard');
   const [selectedConsoleId, setSelectedConsoleId] = useState<string | null>(null);
@@ -113,6 +113,25 @@ export default function App() {
   useEffect(() => {
     refreshAuth();
   }, [refreshAuth]);
+
+  useEffect(() => {
+    if (userId === null) {
+      setProfile(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getProfile()
+      .then((p) => {
+        if (!cancelled) {
+          setProfile(p);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
 
   useEffect(() => {
     if (userId !== null) {
@@ -201,6 +220,7 @@ export default function App() {
   }, [compressBatch?.status, refreshData]);
 
   const handleProfileChanged = useCallback((p: UserProfile) => {
+    setProfile(p);
     setUser((prev) => {
       if (!prev) return prev;
       if (
@@ -230,6 +250,7 @@ export default function App() {
       prevScrapeStatus.current = undefined;
       prevCompressStatus.current = undefined;
       setUser(null);
+      setProfile(null);
       setConsoles([]);
       setStats(null);
       setJobs([]);
@@ -346,7 +367,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
       {/* Sidebar */}
-      <aside className="lg:w-64 lg:min-h-screen lg:sticky lg:top-0 border-b lg:border-b-0 lg:border-r border-white/8 bg-[#090d18]/90 backdrop-blur-xl flex flex-col shrink-0 z-30">
+      <aside className="lg:w-64 lg:h-screen lg:sticky lg:top-0 border-b lg:border-b-0 lg:border-r border-white/8 bg-[#090d18]/90 backdrop-blur-xl flex flex-col shrink-0 z-30">
         <div className="p-5 flex items-center justify-between lg:justify-start gap-3">
           <button
             onClick={() => {
@@ -370,34 +391,37 @@ export default function App() {
             </div>
           </button>
 
-          {/* Mobile profile & logout */}
+          {/* Mobile Version & Forgejo Shortcut */}
           <div className="lg:hidden flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setTab('profile')}
-              className="rounded-lg cursor-pointer"
-              title="Mon Profil"
+            <span className="px-2 py-1 rounded-lg bg-white/[0.04] border border-white/8 text-[10px] font-mono text-slate-400">
+              v{pkg.version}
+            </span>
+            <a
+              href="https://forgejo.chomiam.ovh/chomiam/romvault"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Dépôt Forgejo RomVault"
+              aria-label="Dépôt Forgejo RomVault"
+              className="p-2 rounded-lg bg-white/[0.04] hover:bg-orange-500/15 border border-white/8 hover:border-orange-400/40 text-slate-400 hover:text-orange-300 transition"
             >
-              <ProfileAvatar
-                avatarUrl={user.avatar_url}
-                displayName={user.display_name}
-                username={user.username}
-                accentColor={user.accent_color}
-                size="sm"
-              />
-            </button>
-            <button
-              onClick={handleLogout}
-              className="p-2 rounded-lg bg-white/5 text-slate-400 hover:text-white"
-              title="Déconnexion"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
+              <svg viewBox="0 0 24 24" fill="none" className="w-4 h-4" aria-hidden="true">
+                <circle cx="8" cy="6" r="2.2" stroke="currentColor" strokeWidth="2" />
+                <circle cx="16" cy="9" r="2.2" stroke="currentColor" strokeWidth="2" />
+                <circle cx="8" cy="18" r="2.2" stroke="currentColor" strokeWidth="2" />
+                <path d="M8 8.2V15.8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                <path
+                  d="M8 14C8 11.5 10.2 10.8 13.8 9.6"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </a>
           </div>
         </div>
 
         {/* Navigation */}
-        <nav className="px-3 pb-3 lg:pb-0 flex lg:flex-col gap-1 overflow-x-auto lg:flex-1">
+        <nav className="px-3 pb-3 lg:pb-4 flex lg:flex-col gap-1 overflow-x-auto lg:overflow-y-auto lg:flex-1">
           {navItems
             .filter((item) => item.visible)
             .map((item) => {
@@ -433,51 +457,52 @@ export default function App() {
             })}
         </nav>
 
-        {/* User Profile Footer (Desktop) */}
-        <div className="hidden lg:block p-4 border-t border-white/8">
-          <div
-            className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition ${
-              tab === 'profile'
-                ? 'bg-violet-600/15 border-violet-500/40'
-                : 'bg-white/[0.03] border-white/8 hover:border-white/20'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => setTab('profile')}
-              className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
-              title="Ouvrir mon profil et sécurité"
-            >
-              <ProfileAvatar
-                avatarUrl={user.avatar_url}
-                displayName={user.display_name}
-                username={user.username}
-                accentColor={user.accent_color}
-                size="sm"
-              />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">
-                  {user.display_name || user.username}
-                </div>
-                <div className="text-[10px] text-slate-400 flex items-center gap-1">
-                  {isAdmin && <Shield className="w-2.5 h-2.5 text-violet-400" />}
-                  {isAdmin ? 'Administrateur' : 'Utilisateur'}
-                </div>
-              </div>
-            </button>
-            <button
-              onClick={handleLogout}
-              className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-rose-300 transition cursor-pointer"
-              title="Se déconnecter"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
+        {/* Permanent Compact Version & Forgejo Footer (Desktop) */}
+        <div className="hidden lg:flex h-12 px-4 border-t border-white/8 bg-[#070b14]/80 items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/80 shadow-[0_0_8px_rgba(52,211,153,0.8)] shrink-0" />
+            <span className="text-[11px] font-mono font-medium text-slate-400 tracking-wide">
+              v{pkg.version}
+            </span>
           </div>
+          <a
+            href="https://forgejo.chomiam.ovh/chomiam/romvault"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Dépôt Forgejo RomVault"
+            aria-label="Dépôt Forgejo RomVault"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-orange-500/15 border border-white/8 hover:border-orange-400/40 text-slate-400 hover:text-orange-300 transition text-[11px] font-medium"
+          >
+            <svg viewBox="0 0 24 24" fill="none" className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
+              <circle cx="8" cy="6" r="2.2" stroke="currentColor" strokeWidth="2" />
+              <circle cx="16" cy="9" r="2.2" stroke="currentColor" strokeWidth="2" />
+              <circle cx="8" cy="18" r="2.2" stroke="currentColor" strokeWidth="2" />
+              <path d="M8 8.2V15.8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+              <path
+                d="M8 14C8 11.5 10.2 10.8 13.8 9.6"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+            <span>Forgejo</span>
+          </a>
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 p-5 sm:p-8 max-w-[1600px] w-full mx-auto">
+      {/* Main Column with Pinned Top Profile Banner Header */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <ProfileTopBar
+          user={user}
+          profile={profile}
+          consoles={consoles}
+          activeTab={tab}
+          onOpenProfile={() => setTab('profile')}
+          onLogout={handleLogout}
+        />
+
+        {/* Main Content */}
+        <main className="flex-1 p-5 sm:p-8 max-w-[1600px] w-full mx-auto">
         {tab === 'dashboard' && (
           <DashboardView
             stats={stats}
@@ -554,7 +579,8 @@ export default function App() {
         {tab === 'settings' && isAdmin && (
           <SettingsView currentUser={user} onLibraryChanged={refreshData} />
         )}
-      </main>
+        </main>
+      </div>
 
       {/* Persistent Bottom-Left Admin Docker Update Floating Pill & Modal */}
       <UpdateFloatingWidget isAdmin={isAdmin} />

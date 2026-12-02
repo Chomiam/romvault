@@ -22,7 +22,8 @@ use crate::models::{
     ConsoleSummary, DashboardStats, Game, GameDetailResponse, GameExtra, RaAchievement,
     UpdateSettingsRequest,
 };
-use crate::retroachievements::{check_game_retroachievements, has_ra_creds};
+use crate::retroachievements::check_game_retroachievements;
+use crate::security::{resolve_any_ra_api_key, resolve_user_ra_api_key};
 use crate::scanner::{check_fs_status, init_esde_directories, scan_library};
 use crate::scraper::{
     scrape_game_and_save, test_igdb_connection, test_screenscraper_connection,
@@ -225,7 +226,7 @@ pub async fn list_games(
 }
 
 pub async fn get_game_detail(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<Arc<AppState>>,
     AxumPath(game_id): AxumPath<i64>,
 ) -> impl IntoResponse {
@@ -311,9 +312,9 @@ pub async fn get_game_detail(
 
     let consoles = build_consoles_summary(&state);
     let console = consoles.into_iter().find(|c| c.id == game.system_id);
-    let ra_configured = get_settings(&state.db, &state.config.jwt_secret)
-        .map(|s| has_ra_creds(&s))
-        .unwrap_or(false);
+    let ra_configured = resolve_user_ra_api_key(&state.db, &state.config.jwt_secret, auth.id)
+        .is_some()
+        || resolve_any_ra_api_key(&state.db, &state.config.jwt_secret).is_some();
 
     Json(GameDetailResponse {
         game,
@@ -468,7 +469,16 @@ pub async fn check_game_ra(
         )
             .into_response();
     }
-    match check_game_retroachievements(&state.http, &state.db, &state.config.jwt_secret, game_id).await {
+    let user_ra_key = resolve_user_ra_api_key(&state.db, &state.config.jwt_secret, auth.id);
+    match check_game_retroachievements(
+        &state.http,
+        &state.db,
+        &state.config.jwt_secret,
+        game_id,
+        user_ra_key.as_deref(),
+    )
+    .await
+    {
         Ok((ra_id, count, points)) => Json(serde_json::json!({
             "matched": ra_id.is_some(),
             "ra_game_id": ra_id,
@@ -1624,7 +1634,7 @@ pub struct BatchScrapeRequest {
 }
 
 pub async fn batch_scrape_handler(
-    _admin: AdminUser,
+    admin: AdminUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<BatchScrapeRequest>,
 ) -> impl IntoResponse {
@@ -1672,6 +1682,7 @@ pub async fn batch_scrape_handler(
 
     let count = game_ids.len();
     let state_clone = Arc::clone(&state);
+    let admin_ra_key = resolve_user_ra_api_key(&state.db, &state.config.jwt_secret, admin.0.id);
     tokio::spawn(async move {
         for gid in game_ids {
             if crate::scraper::ss_cooldown_remaining_secs() > 0 {
@@ -1698,6 +1709,7 @@ pub async fn batch_scrape_handler(
                 &state_clone.db,
                 &state_clone.config.jwt_secret,
                 gid,
+                admin_ra_key.as_deref(),
             )
             .await;
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;

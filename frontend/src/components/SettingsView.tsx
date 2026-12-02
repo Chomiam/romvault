@@ -17,7 +17,6 @@ import {
   Shield,
   Sparkles,
   Trash2,
-  Trophy,
   UserPlus,
   Users,
   XCircle,
@@ -44,7 +43,6 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
   const [ssPasswordInput, setSsPasswordInput] = useState('');
   const [ssDevPasswordInput, setSsDevPasswordInput] = useState('');
   const [showDevKeys, setShowDevKeys] = useState(false);
-  const [raApiKeyInput, setRaApiKeyInput] = useState('');
   const [igdbSecretInput, setIgdbSecretInput] = useState('');
   const [testingSs, setTestingSs] = useState(false);
   const [ssTestResult, setSsTestResult] = useState<ScreenScraperTestResult | null>(null);
@@ -143,16 +141,12 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
         ss_region: settings.ss_region,
         igdb_client_id: settings.igdb_client_id,
         igdb_client_secret: igdbSecretInput || undefined,
-        ra_username: settings.ra_username,
-        ra_api_key: raApiKeyInput || undefined,
         auto_scrape_on_import: settings.auto_scrape_on_import,
-        auto_ra_on_import: settings.auto_ra_on_import,
       });
       setSettings(saved);
       setSsPasswordInput('');
       setSsDevPasswordInput('');
       setIgdbSecretInput('');
-      setRaApiKeyInput('');
       const fs = await api.getFsStatus();
       setFsStatus(fs);
       showToast('Configuration sauvegardée (identifiants chiffrés AES-256) !');
@@ -316,7 +310,7 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
       <div>
         <h1 className="text-2xl sm:text-3xl font-bold text-white">Configuration & Comptes</h1>
         <p className="text-sm text-slate-400 mt-1">
-          Définissez le dossier ROMs ES-DE, vos clés ScreenScraper / RetroAchievements et gérez les comptes du réseau local.
+          Définissez le dossier ROMs ES-DE, vos clés ScreenScraper / IGDB et gérez les comptes du réseau local.
         </p>
       </div>
 
@@ -453,7 +447,7 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
           )}
         </section>
 
-        {/* ScreenScraper & RetroAchievements */}
+        {/* ScreenScraper & IGDB */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* ScreenScraper */}
           <section className="glass-card rounded-3xl p-6 space-y-4">
@@ -735,72 +729,17 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
               </div>
             )}
           </section>
+        </div>
 
-          {/* RetroAchievements */}
-          <section className="glass-card rounded-3xl p-6 space-y-4 lg:col-span-2">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
-                  <Trophy className="w-5 h-5 text-amber-400" />
-                </div>
-                <div>
-                  <h2 className="text-base font-bold text-white">RetroAchievements</h2>
-                  <p className="text-xs text-slate-400">
-                    Détection des succès disponibles pour chaque jeu (clé Web API sur retroachievements.org/controlpanel.php).
-                  </p>
-                </div>
-              </div>
-              {settings.ra_api_key_set && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-semibold shrink-0">
-                  <Lock className="w-3 h-3" />
-                  Chiffrée
-                </span>
-              )}
-            </div>
-
-            <div className="space-y-3">
-              <Field
-                label="Nom d’utilisateur RA"
-                value={settings.ra_username}
-                onChange={(v) => setSettings({ ...settings, ra_username: v })}
-                placeholder="Votre pseudo RetroAchievements"
-              />
-              <Field
-                label="Web API Key"
-                type="password"
-                value={raApiKeyInput}
-                onChange={setRaApiKeyInput}
-                placeholder={
-                  settings.ra_api_key_set
-                    ? '•••••••• (enregistrée — laisser vide pour conserver)'
-                    : 'Clé Web API RetroAchievements'
-                }
-              />
-            </div>
-
-            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer pt-1">
-              <input
-                type="checkbox"
-                checked={settings.auto_ra_on_import}
-                onChange={(e) =>
-                  setSettings({ ...settings, auto_ra_on_import: e.target.checked })
-                }
-                className="accent-amber-500"
-              />
-              Vérifier automatiquement les RetroAchievements lors de l’importation
-            </label>
-
-            <div className="pt-2">
-              <button
-                type="submit"
-                disabled={saving}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
-              >
-                <KeyRound className="w-4 h-4" />
-                Enregistrer tous les paramètres
-              </button>
-            </div>
-          </section>
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+          >
+            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+            Enregistrer tous les paramètres
+          </button>
         </div>
       </form>
 

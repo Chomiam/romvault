@@ -257,6 +257,7 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     let _ = conn.execute("ALTER TABLE users ADD COLUMN favorite_console TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN accent_color TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN ra_username TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN ra_api_key_enc TEXT", []);
     // Ensure existing admin accounts always have full permissions
     let _ = conn.execute(
         "UPDATE users SET can_download = 1, can_import = 1, can_edit_metadata = 1, can_delete = 1 WHERE role = 'admin'",
@@ -393,14 +394,9 @@ pub fn save_settings(pool: &DbPool, req: &UpdateSettingsRequest, master_secret: 
         ("ss_user", req.ss_user.trim()),
         ("ss_language", req.ss_language.as_str()),
         ("ss_region", req.ss_region.as_str()),
-        ("ra_username", req.ra_username.trim()),
         (
             "auto_scrape_on_import",
             if req.auto_scrape_on_import { "true" } else { "false" },
-        ),
-        (
-            "auto_ra_on_import",
-            if req.auto_ra_on_import { "true" } else { "false" },
         ),
     ];
 
@@ -408,6 +404,20 @@ pub fn save_settings(pool: &DbPool, req: &UpdateSettingsRequest, master_secret: 
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![k, v],
+        )?;
+    }
+
+    if let Some(ref ra_user) = req.ra_username {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('ra_username', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![ra_user.trim()],
+        )?;
+    }
+
+    if let Some(auto_ra) = req.auto_ra_on_import {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('auto_ra_on_import', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if auto_ra { "true" } else { "false" }],
         )?;
     }
 
