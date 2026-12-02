@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 
 export interface AvatarPresetMeta {
   id: string;
@@ -399,6 +399,7 @@ export const ProfileBannerBackground: React.FC<ProfileBannerBackgroundProps> = (
   className = '',
 }) => {
   const [imgError, setImgError] = useState(false);
+  const svgUid = useId().replace(/:/g, '');
 
   useEffect(() => {
     setImgError(false);
@@ -407,10 +408,13 @@ export const ProfileBannerBackground: React.FC<ProfileBannerBackgroundProps> = (
   const isUploaded = Boolean(bannerUrl && !bannerUrl.startsWith('preset:') && !imgError);
   const preset = findBannerPreset(bannerUrl);
   const accent = accentColor || preset.glowColor;
+  const posClass = /\b(absolute|fixed)\b/.test(className) ? '' : 'relative';
+  const gridId = `grid-${svgUid}`;
+  const glowId = `glow-${svgUid}`;
 
   if (isUploaded && bannerUrl) {
     return (
-      <div className={`relative overflow-hidden ${className}`}>
+      <div className={`${posClass} overflow-hidden ${className}`.trim()}>
         <img
           src={bannerUrl}
           alt="Bannière de profil"
@@ -424,7 +428,7 @@ export const ProfileBannerBackground: React.FC<ProfileBannerBackgroundProps> = (
 
   return (
     <div
-      className={`relative overflow-hidden ${className}`}
+      className={`${posClass} overflow-hidden ${className}`.trim()}
       style={{ background: preset.gradientCss }}
     >
       {/* Retro perspective grid & scanlines SVG */}
@@ -435,7 +439,7 @@ export const ProfileBannerBackground: React.FC<ProfileBannerBackgroundProps> = (
       >
         <defs>
           <pattern
-            id={`grid-${preset.id}`}
+            id={gridId}
             width="36"
             height="36"
             patternUnits="userSpaceOnUse"
@@ -447,13 +451,13 @@ export const ProfileBannerBackground: React.FC<ProfileBannerBackgroundProps> = (
               strokeWidth="1"
             />
           </pattern>
-          <radialGradient id={`glow-${preset.id}`} cx="78%" cy="22%" r="55%">
+          <radialGradient id={glowId} cx="78%" cy="22%" r="55%">
             <stop offset="0%" stopColor={accent} stopOpacity="0.45" />
             <stop offset="100%" stopColor={accent} stopOpacity="0" />
           </radialGradient>
         </defs>
-        <rect width="800" height="300" fill={`url(#grid-${preset.id})`} />
-        <rect width="800" height="300" fill={`url(#glow-${preset.id})`} />
+        <rect width="800" height="300" fill={`url(#${gridId})`} />
+        <rect width="800" height="300" fill={`url(#${glowId})`} />
         {/* Horizon accent line */}
         <line
           x1="0"

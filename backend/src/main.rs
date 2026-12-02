@@ -171,18 +171,22 @@ async fn main() -> anyhow::Result<()> {
         .route("/auth/logout", post(auth::logout))
         // User Profile, TOTP & Passkeys
         .route("/profile", get(security::get_profile).put(security::update_profile))
+        .route("/profile/media-library", get(security::get_profile_media_library))
+        .route("/profile/media-search", get(security::search_profile_media))
         .route(
             "/profile/avatar",
             post(security::upload_profile_avatar)
                 .delete(security::delete_profile_avatar)
                 .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route("/profile/avatar/url", put(security::set_profile_avatar_from_url))
         .route(
             "/profile/banner",
             post(security::upload_profile_banner)
                 .delete(security::delete_profile_banner)
                 .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
+        .route("/profile/banner/url", put(security::set_profile_banner_from_url))
         .route("/profile/ra-refresh", post(security::refresh_profile_ra))
         .route("/profile/password", put(security::change_own_password))
         .route("/profile/totp/setup", post(security::totp_setup))

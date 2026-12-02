@@ -22,6 +22,8 @@ import type {
   LoginResponse,
   MediaCandidate,
   PasskeyInfo,
+  ProfileMediaLibraryResponse,
+  ProfileMediaSearchResponse,
   ProfileRaSummary,
   ScanResult,
   ScrapeBatchState,
@@ -161,6 +163,11 @@ export const api = {
   },
   deleteProfileAvatar: () =>
     apiFetch<UserProfile>('/api/profile/avatar', { method: 'DELETE' }),
+  setProfileAvatarFromUrl: (url: string) =>
+    apiFetch<UserProfile>('/api/profile/avatar/url', {
+      method: 'PUT',
+      body: JSON.stringify({ url }),
+    }),
   uploadProfileBanner: (file: File) => {
     const form = new FormData();
     form.append('file', file, file.name);
@@ -171,6 +178,17 @@ export const api = {
   },
   deleteProfileBanner: () =>
     apiFetch<UserProfile>('/api/profile/banner', { method: 'DELETE' }),
+  setProfileBannerFromUrl: (url: string) =>
+    apiFetch<UserProfile>('/api/profile/banner/url', {
+      method: 'PUT',
+      body: JSON.stringify({ url }),
+    }),
+  getProfileMediaLibrary: () =>
+    apiFetch<ProfileMediaLibraryResponse>('/api/profile/media-library'),
+  searchProfileMedia: (kind: 'avatar' | 'banner', query: string) => {
+    const qs = new URLSearchParams({ kind, query });
+    return apiFetch<ProfileMediaSearchResponse>(`/api/profile/media-search?${qs.toString()}`);
+  },
   refreshProfileRa: () =>
     apiFetch<ProfileRaSummary>('/api/profile/ra-refresh', { method: 'POST' }),
   changeOwnPassword: (current_password: string, new_password: string) =>

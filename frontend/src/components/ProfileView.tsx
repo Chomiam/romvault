@@ -10,12 +10,17 @@ import {
   Copy,
   Cpu,
   Crown,
+  Dice5,
   Download,
   ExternalLink,
   Fingerprint,
   Gamepad2,
+  Globe,
   Image as ImageIcon,
   KeyRound,
+  Library,
+  Link2,
+  Loader2,
   Lock,
   Mail,
   Palette,
@@ -23,6 +28,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -37,6 +43,8 @@ import { api } from '../api';
 import type {
   ConsoleSummary,
   PasskeyInfo,
+  ProfileMediaItem,
+  ProfileMediaLibraryResponse,
   TotpSetupResponse,
   UserProfile,
   UserProfileBadge,
@@ -59,6 +67,49 @@ interface Props {
 }
 
 type ProfileTab = 'customize' | 'security' | 'activity';
+type AvatarSourceTab = 'presets' | 'dicebear' | 'library' | 'search';
+type BannerSourceTab = 'presets' | 'library' | 'search' | 'upload';
+
+const DICEBEAR_STYLES: { style: string; label: string }[] = [
+  { style: 'pixel-art', label: 'Pixel Art' },
+  { style: 'bottts', label: 'Robots' },
+  { style: 'adventurer', label: 'Adventurer' },
+  { style: 'lorelei', label: 'Lorelei' },
+  { style: 'fun-emoji', label: 'Fun Emoji' },
+  { style: 'thumbs', label: 'Thumbs' },
+  { style: 'identicon', label: 'Identicon' },
+  { style: 'shapes', label: 'Shapes' },
+];
+
+const BANNER_SEARCH_SUGGESTIONS = [
+  'Zelda',
+  'Pokémon',
+  'Mario',
+  'Metroid',
+  'Final Fantasy',
+  'Sonic',
+  'Hollow Knight',
+];
+
+function buildDiceBearItems(seedRaw: string): ProfileMediaItem[] {
+  const base = seedRaw.trim() || 'RomVault';
+  const enc = encodeURIComponent(base);
+  const encAlt = encodeURIComponent(`${base}-retro`);
+  return [
+    ...DICEBEAR_STYLES.map(({ style, label }) => ({
+      url: `https://api.dicebear.com/9.x/${style}/png?seed=${enc}&size=256`,
+      label,
+      source: 'DiceBear',
+      kind: 'avatar',
+    })),
+    ...DICEBEAR_STYLES.slice(0, 4).map(({ style, label }) => ({
+      url: `https://api.dicebear.com/9.x/${style}/png?seed=${encAlt}&size=256`,
+      label: `${label} #2`,
+      source: 'DiceBear',
+      kind: 'avatar',
+    })),
+  ];
+}
 
 function formatDateTime(iso: string | null): string {
   if (!iso) return 'Jamais';
@@ -294,10 +345,32 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Avatar & Banner upload state
+  // Avatar & Banner upload & multi-source state
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
   const [mediaBusy, setMediaBusy] = useState<'avatar' | 'banner' | null>(null);
+  const [avatarTab, setAvatarTab] = useState<AvatarSourceTab>('presets');
+  const [bannerTab, setBannerTab] = useState<BannerSourceTab>('presets');
+  const [dicebearSeed, setDicebearSeed] = useState('');
+  const [mediaLibrary, setMediaLibrary] = useState<ProfileMediaLibraryResponse>({
+    banners: [],
+    avatars: [],
+  });
+  const [mediaLibraryLoaded, setMediaLibraryLoaded] = useState(false);
+  const [mediaLibraryLoading, setMediaLibraryLoading] = useState(false);
+
+  const [avatarSearchQuery, setAvatarSearchQuery] = useState('');
+  const [avatarSearchResults, setAvatarSearchResults] = useState<ProfileMediaItem[]>([]);
+  const [avatarSearchLoading, setAvatarSearchLoading] = useState(false);
+  const [avatarSearchDone, setAvatarSearchDone] = useState(false);
+  const [avatarCustomUrl, setAvatarCustomUrl] = useState('');
+
+  const [bannerSearchQuery, setBannerSearchQuery] = useState('');
+  const [bannerSearchResults, setBannerSearchResults] = useState<ProfileMediaItem[]>([]);
+  const [bannerSearchLoading, setBannerSearchLoading] = useState(false);
+  const [bannerSearchDone, setBannerSearchDone] = useState(false);
+  const [bannerCustomUrl, setBannerCustomUrl] = useState('');
+
   const [raRefreshing, setRaRefreshing] = useState(false);
   const [exportingCard, setExportingCard] = useState(false);
 
@@ -333,7 +406,28 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
     setFavoriteConsole(p.favorite_console || '');
     setAccentColor(p.accent_color || '#7c3aed');
     setRaUsername(p.ra_username || '');
+    setDicebearSeed((prev) => (prev ? prev : p.display_name || p.username || 'RomVault'));
   }, []);
+
+  const ensureMediaLibrary = useCallback(async () => {
+    if (mediaLibraryLoaded || mediaLibraryLoading) return;
+    setMediaLibraryLoading(true);
+    try {
+      const lib = await api.getProfileMediaLibrary();
+      setMediaLibrary(lib);
+      setMediaLibraryLoaded(true);
+    } catch {
+      // ignore transient errors
+    } finally {
+      setMediaLibraryLoading(false);
+    }
+  }, [mediaLibraryLoaded, mediaLibraryLoading]);
+
+  useEffect(() => {
+    if (avatarTab === 'library' || bannerTab === 'library') {
+      ensureMediaLibrary();
+    }
+  }, [avatarTab, bannerTab, ensureMediaLibrary]);
 
   const loadAll = useCallback(async () => {
     setGlobalError(null);
@@ -514,6 +608,110 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
     } finally {
       setMediaBusy(null);
     }
+  };
+
+  const handleApplyAvatarUrl = async (url: string) => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    setMediaBusy('avatar');
+    setProfileMsg(null);
+    try {
+      const updated = await api.setProfileAvatarFromUrl(trimmed);
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setAvatarCustomUrl('');
+      setProfileMsg({ type: 'ok', text: 'Avatar appliqué et sauvegardé sur votre profil !' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Impossible d'appliquer cet avatar",
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleApplyBannerUrl = async (url: string) => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    setMediaBusy('banner');
+    setProfileMsg(null);
+    try {
+      const updated = await api.setProfileBannerFromUrl(trimmed);
+      setProfile(updated);
+      onProfileChanged?.(updated);
+      setBannerCustomUrl('');
+      setProfileMsg({ type: 'ok', text: 'Bannière appliquée et sauvegardée sur votre profil !' });
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Impossible d'appliquer cette bannière",
+      });
+    } finally {
+      setMediaBusy(null);
+    }
+  };
+
+  const handleSearchAvatarMedia = async (queryOverride?: string) => {
+    const q = (queryOverride ?? avatarSearchQuery).trim();
+    if (q.length < 2) return;
+    setAvatarSearchLoading(true);
+    setAvatarSearchDone(false);
+    try {
+      const res = await api.searchProfileMedia('avatar', q);
+      // Exclude DiceBear items in the game search tab since DiceBear has its own dedicated tab
+      setAvatarSearchResults(res.items.filter((i) => i.source !== 'DiceBear'));
+      setAvatarSearchDone(true);
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erreur lors de la recherche en ligne',
+      });
+    } finally {
+      setAvatarSearchLoading(false);
+    }
+  };
+
+  const handleSearchBannerMedia = async (queryOverride?: string) => {
+    const q = (queryOverride ?? bannerSearchQuery).trim();
+    if (q.length < 2) return;
+    if (queryOverride !== undefined) {
+      setBannerSearchQuery(queryOverride);
+    }
+    setBannerSearchLoading(true);
+    setBannerSearchDone(false);
+    try {
+      const res = await api.searchProfileMedia('banner', q);
+      setBannerSearchResults(res.items);
+      setBannerSearchDone(true);
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erreur lors de la recherche de bannières',
+      });
+    } finally {
+      setBannerSearchLoading(false);
+    }
+  };
+
+  const handleRandomizeDicebear = () => {
+    const words = [
+      'Retro',
+      'Pixel',
+      'Arcade',
+      'Vault',
+      'Neon',
+      'Chrono',
+      'Zelda',
+      'Sonic',
+      'Metroid',
+      'Kirby',
+      'Star',
+      'Nova',
+    ];
+    const word = words[Math.floor(Math.random() * words.length)];
+    const num = Math.floor(100 + Math.random() * 900);
+    setDicebearSeed(`${word}-${num}`);
   };
 
   const handleRefreshRa = async () => {
@@ -1343,7 +1541,7 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                     Avatar du profil
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Importez une image (PNG/JPG/WebP/GIF, 8 Mo max) ou choisissez un avatar rétro.
+                    Presets rétro, générateur DiceBear, jaquettes du Vault, recherche en ligne ou fichier local.
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1353,7 +1551,11 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                     onClick={() => avatarInputRef.current?.click()}
                     className="px-3 py-1.5 rounded-xl bg-violet-600/80 hover:bg-violet-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                   >
-                    <UploadCloud className="w-3.5 h-3.5" />
+                    {mediaBusy === 'avatar' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <UploadCloud className="w-3.5 h-3.5" />
+                    )}
                     Importer
                   </button>
                   {profile.avatar_url && (
@@ -1370,34 +1572,245 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                 </div>
               </div>
 
-              <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5">
-                {AVATAR_PRESETS.map((preset) => {
-                  const selected = profile.avatar_url === preset.id;
+              {/* Avatar Source Tabs */}
+              <div className="flex flex-wrap gap-1.5 border-b border-white/8 pb-3">
+                {(
+                  [
+                    { id: 'presets' as AvatarSourceTab, label: 'Rétro SVG', icon: <Sparkles className="w-3.5 h-3.5" /> },
+                    { id: 'dicebear' as AvatarSourceTab, label: 'Générateur', icon: <Dice5 className="w-3.5 h-3.5" /> },
+                    { id: 'library' as AvatarSourceTab, label: 'Ma bibliothèque', icon: <Library className="w-3.5 h-3.5" /> },
+                    { id: 'search' as AvatarSourceTab, label: 'Recherche / URL', icon: <Globe className="w-3.5 h-3.5" /> },
+                  ] as const
+                ).map((tab) => {
+                  const active = avatarTab === tab.id;
                   return (
                     <button
-                      key={preset.id}
+                      key={tab.id}
                       type="button"
-                      disabled={mediaBusy === 'avatar'}
-                      onClick={() => handleSelectAvatarPreset(preset.id)}
-                      className={`group flex flex-col items-center gap-1 p-2 rounded-xl border transition cursor-pointer ${
-                        selected
-                          ? 'bg-violet-500/20 border-violet-400 shadow-md shadow-violet-500/20'
-                          : 'bg-white/[0.03] border-white/8 hover:border-white/25 hover:bg-white/[0.06]'
+                      onClick={() => setAvatarTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border ${
+                        active
+                          ? 'bg-violet-500/20 text-violet-200 border-violet-400/45'
+                          : 'bg-white/[0.03] text-slate-400 border-white/8 hover:text-white hover:bg-white/[0.07]'
                       }`}
-                      title={preset.label}
                     >
-                      <div
-                        className={`w-11 h-11 rounded-xl bg-gradient-to-br ${preset.bg} border border-white/10 overflow-hidden`}
-                      >
-                        {renderPresetAvatarSvg(preset.id)}
-                      </div>
-                      <span className="text-[10px] text-slate-300 truncate w-full text-center">
-                        {preset.label}
-                      </span>
+                      {tab.icon}
+                      {tab.label}
                     </button>
                   );
                 })}
               </div>
+
+              {/* Avatar Tab 1: Retro SVG Presets */}
+              {avatarTab === 'presets' && (
+                <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5">
+                  {AVATAR_PRESETS.map((preset) => {
+                    const selected = profile.avatar_url === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={mediaBusy === 'avatar'}
+                        onClick={() => handleSelectAvatarPreset(preset.id)}
+                        className={`group flex flex-col items-center gap-1 p-2 rounded-xl border transition cursor-pointer ${
+                          selected
+                            ? 'bg-violet-500/20 border-violet-400 shadow-md shadow-violet-500/20'
+                            : 'bg-white/[0.03] border-white/8 hover:border-white/25 hover:bg-white/[0.06]'
+                        }`}
+                        title={preset.label}
+                      >
+                        <div
+                          className={`w-11 h-11 rounded-xl bg-gradient-to-br ${preset.bg} border border-white/10 overflow-hidden`}
+                        >
+                          {renderPresetAvatarSvg(preset.id)}
+                        </div>
+                        <span className="text-[10px] text-slate-300 truncate w-full text-center">
+                          {preset.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Avatar Tab 2: DiceBear Online Generator */}
+              {avatarTab === 'dicebear' && (
+                <div className="space-y-3">
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={dicebearSeed}
+                      onChange={(e) => setDicebearSeed(e.target.value)}
+                      placeholder="Graine / pseudo (ex : Link, Retro99...)"
+                      className="flex-1 px-3 py-1.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-violet-500/60"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleRandomizeDicebear}
+                      className="px-3 py-1.5 rounded-xl bg-white/8 hover:bg-white/15 border border-white/12 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                    >
+                      <Dice5 className="w-3.5 h-3.5 text-violet-300" />
+                      Aléatoire
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                    {buildDiceBearItems(dicebearSeed || profile.username).map((item) => (
+                      <button
+                        key={item.url}
+                        type="button"
+                        disabled={mediaBusy === 'avatar'}
+                        onClick={() => handleApplyAvatarUrl(item.url)}
+                        className="group flex flex-col items-center gap-1.5 p-2 rounded-xl bg-white/[0.03] border border-white/8 hover:border-violet-400/60 hover:bg-violet-500/10 transition cursor-pointer disabled:opacity-50"
+                        title={`Appliquer ${item.label}`}
+                      >
+                        <div className="w-14 h-14 rounded-xl bg-slate-900/90 border border-white/10 overflow-hidden">
+                          <img
+                            src={item.url}
+                            alt={item.label}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                        </div>
+                        <span className="text-[10px] text-slate-300 truncate w-full text-center">
+                          {item.label}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Avatar Tab 3: Library Media */}
+              {avatarTab === 'library' && (
+                <div className="space-y-2.5">
+                  {mediaLibraryLoading ? (
+                    <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-violet-400" />
+                      Chargement des médias de votre bibliothèque...
+                    </div>
+                  ) : mediaLibrary.avatars.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-400 bg-white/[0.02] rounded-xl border border-white/8">
+                      Aucune jaquette ou logo trouvé dans votre bibliothèque. Lancez un scraping pour enrichir vos jeux !
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                      {mediaLibrary.avatars.map((item) => (
+                        <button
+                          key={item.url}
+                          type="button"
+                          disabled={mediaBusy === 'avatar'}
+                          onClick={() => handleApplyAvatarUrl(item.url)}
+                          className="group relative aspect-square rounded-xl overflow-hidden bg-slate-900 border border-white/10 hover:border-violet-400 transition cursor-pointer disabled:opacity-50"
+                          title={item.label}
+                        >
+                          <img
+                            src={item.url}
+                            alt={item.label}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/95 via-slate-950/60 to-transparent px-1.5 py-1">
+                            <span className="block text-[10px] text-white truncate">
+                              {item.game_title || item.label}
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Avatar Tab 4: Online Game Search / Custom URL / Upload */}
+              {avatarTab === 'search' && (
+                <div className="space-y-3">
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={avatarSearchQuery}
+                      onChange={(e) => setAvatarSearchQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSearchAvatarMedia();
+                        }
+                      }}
+                      placeholder="Rechercher un jeu (IGDB, ScreenScraper, Wikipedia...)"
+                      className="flex-1 px-3 py-1.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-violet-500/60"
+                    />
+                    <button
+                      type="button"
+                      disabled={avatarSearchLoading || avatarSearchQuery.trim().length < 2}
+                      onClick={() => handleSearchAvatarMedia()}
+                      className="px-3 py-1.5 rounded-xl bg-violet-600/80 hover:bg-violet-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {avatarSearchLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      Chercher
+                    </button>
+                  </div>
+
+                  {avatarSearchResults.length > 0 && (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-44 overflow-y-auto pr-1">
+                      {avatarSearchResults.map((item) => (
+                        <button
+                          key={item.url}
+                          type="button"
+                          disabled={mediaBusy === 'avatar'}
+                          onClick={() => handleApplyAvatarUrl(item.url)}
+                          className="group relative aspect-square rounded-xl overflow-hidden bg-slate-900 border border-white/10 hover:border-violet-400 transition cursor-pointer disabled:opacity-50"
+                          title={`${item.label} (${item.source})`}
+                        >
+                          <img
+                            src={item.url}
+                            alt={item.label}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                          <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-slate-950/80 text-[9px] font-semibold text-violet-200">
+                            {item.source}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {avatarSearchDone && !avatarSearchLoading && avatarSearchResults.length === 0 && (
+                    <div className="text-xs text-slate-400 text-center py-3 bg-white/[0.02] rounded-xl border border-white/8">
+                      Aucun résultat de jeu trouvé pour « {avatarSearchQuery} ».
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-white/8 space-y-2">
+                    <label className="block text-[11px] font-medium text-slate-400">
+                      Coller une URL d’image (PNG, JPG, WebP, GIF — 8 Mo max)
+                    </label>
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <Link2 className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="url"
+                          value={avatarCustomUrl}
+                          onChange={(e) => setAvatarCustomUrl(e.target.value)}
+                          placeholder="https://exemple.com/avatar.png"
+                          className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-violet-500/60"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={mediaBusy === 'avatar' || !avatarCustomUrl.trim()}
+                        onClick={() => handleApplyAvatarUrl(avatarCustomUrl)}
+                        className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        Appliquer
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* Banner Picker */}
@@ -1409,7 +1822,7 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                     Bannière de profil
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Importez une image (12 Mo max) ou sélectionnez un thème rétro.
+                    Thèmes rétro, fanarts de votre bibliothèque, recherche en ligne ou image personnalisée.
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1419,7 +1832,11 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                     onClick={() => bannerInputRef.current?.click()}
                     className="px-3 py-1.5 rounded-xl bg-fuchsia-600/80 hover:bg-fuchsia-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                   >
-                    <UploadCloud className="w-3.5 h-3.5" />
+                    {mediaBusy === 'banner' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <UploadCloud className="w-3.5 h-3.5" />
+                    )}
                     Importer
                   </button>
                   {profile.banner_url && (
@@ -1436,35 +1853,242 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                {BANNER_PRESETS.map((theme) => {
-                  const selected =
-                    profile.banner_url === theme.id ||
-                    (!profile.banner_url && theme.id === 'preset:nebula_violet');
+              {/* Banner Source Tabs */}
+              <div className="flex flex-wrap gap-1.5 border-b border-white/8 pb-3">
+                {(
+                  [
+                    { id: 'presets' as BannerSourceTab, label: 'Thèmes rétro', icon: <Palette className="w-3.5 h-3.5" /> },
+                    { id: 'library' as BannerSourceTab, label: 'Ma bibliothèque', icon: <Library className="w-3.5 h-3.5" /> },
+                    { id: 'search' as BannerSourceTab, label: 'Recherche en ligne', icon: <Globe className="w-3.5 h-3.5" /> },
+                    { id: 'upload' as BannerSourceTab, label: 'Upload / URL', icon: <Link2 className="w-3.5 h-3.5" /> },
+                  ] as const
+                ).map((tab) => {
+                  const active = bannerTab === tab.id;
                   return (
                     <button
-                      key={theme.id}
+                      key={tab.id}
                       type="button"
-                      disabled={mediaBusy === 'banner'}
-                      onClick={() => handleSelectBannerPreset(theme.id)}
-                      className={`relative h-16 rounded-xl overflow-hidden border transition cursor-pointer text-left ${
-                        selected
-                          ? 'border-white ring-2 ring-violet-400/70'
-                          : 'border-white/10 hover:border-white/35'
+                      onClick={() => setBannerTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border ${
+                        active
+                          ? 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/45'
+                          : 'bg-white/[0.03] text-slate-400 border-white/8 hover:text-white hover:bg-white/[0.07]'
                       }`}
-                      style={{ background: theme.gradientCss }}
                     >
-                      <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-transparent to-transparent" />
-                      <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between gap-1">
-                        <span className="text-[10px] font-semibold text-white truncate">
-                          {theme.label}
-                        </span>
-                        {selected && <Check className="w-3 h-3 text-emerald-300 shrink-0" />}
-                      </div>
+                      {tab.icon}
+                      {tab.label}
                     </button>
                   );
                 })}
               </div>
+
+              {/* Banner Tab 1: Retro Themes */}
+              {bannerTab === 'presets' && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {BANNER_PRESETS.map((theme) => {
+                    const selected =
+                      profile.banner_url === theme.id ||
+                      (!profile.banner_url && theme.id === 'preset:nebula_violet');
+                    return (
+                      <button
+                        key={theme.id}
+                        type="button"
+                        disabled={mediaBusy === 'banner'}
+                        onClick={() => handleSelectBannerPreset(theme.id)}
+                        className={`relative h-20 rounded-xl overflow-hidden border transition cursor-pointer text-left ${
+                          selected
+                            ? 'border-white ring-2 ring-fuchsia-400/70'
+                            : 'border-white/10 hover:border-white/35'
+                        }`}
+                      >
+                        <ProfileBannerBackground
+                          bannerUrl={theme.id}
+                          accentColor={accent}
+                          className="absolute inset-0"
+                        />
+                        <div className="absolute bottom-1.5 left-2 right-2 z-10 flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-semibold text-white truncate drop-shadow">
+                            {theme.label}
+                          </span>
+                          {selected && <Check className="w-3 h-3 text-emerald-300 shrink-0" />}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Banner Tab 2: Library Fanarts & Screenshots */}
+              {bannerTab === 'library' && (
+                <div className="space-y-2.5">
+                  {mediaLibraryLoading ? (
+                    <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-fuchsia-400" />
+                      Chargement des fanarts et captures de votre bibliothèque...
+                    </div>
+                  ) : mediaLibrary.banners.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-400 bg-white/[0.02] rounded-xl border border-white/8">
+                      Aucun fanart ou capture d’écran trouvé dans votre bibliothèque. Lancez un scraping sur vos jeux !
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                      {mediaLibrary.banners.map((item) => (
+                        <button
+                          key={item.url}
+                          type="button"
+                          disabled={mediaBusy === 'banner'}
+                          onClick={() => handleApplyBannerUrl(item.url)}
+                          className="group relative aspect-video rounded-xl overflow-hidden bg-slate-900 border border-white/10 hover:border-fuchsia-400 transition cursor-pointer text-left disabled:opacity-50"
+                          title={item.label}
+                        >
+                          <img
+                            src={item.url}
+                            alt={item.label}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/95 via-slate-950/60 to-transparent px-2 py-1.5">
+                            <span className="block text-[10px] font-semibold text-white truncate">
+                              {item.game_title || item.label}
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Banner Tab 3: Online Search + Suggestions */}
+              {bannerTab === 'search' && (
+                <div className="space-y-3">
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={bannerSearchQuery}
+                      onChange={(e) => setBannerSearchQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSearchBannerMedia();
+                        }
+                      }}
+                      placeholder="Rechercher un fanart ou artwork de jeu..."
+                      className="flex-1 px-3 py-1.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-fuchsia-500/60"
+                    />
+                    <button
+                      type="button"
+                      disabled={bannerSearchLoading || bannerSearchQuery.trim().length < 2}
+                      onClick={() => handleSearchBannerMedia()}
+                      className="px-3 py-1.5 rounded-xl bg-fuchsia-600/80 hover:bg-fuchsia-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {bannerSearchLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      Chercher
+                    </button>
+                  </div>
+
+                  {/* Quick Suggestion Chips */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {BANNER_SEARCH_SUGGESTIONS.map((chip) => (
+                      <button
+                        key={chip}
+                        type="button"
+                        disabled={bannerSearchLoading}
+                        onClick={() => handleSearchBannerMedia(chip)}
+                        className="px-2.5 py-1 rounded-full bg-white/[0.04] hover:bg-fuchsia-500/20 border border-white/10 hover:border-fuchsia-400/40 text-[11px] text-slate-300 hover:text-fuchsia-200 transition cursor-pointer disabled:opacity-50"
+                      >
+                        {chip}
+                      </button>
+                    ))}
+                  </div>
+
+                  {bannerSearchResults.length > 0 && (
+                    <div className="grid grid-cols-2 gap-2.5 max-h-56 overflow-y-auto pr-1">
+                      {bannerSearchResults.map((item) => (
+                        <button
+                          key={item.url}
+                          type="button"
+                          disabled={mediaBusy === 'banner'}
+                          onClick={() => handleApplyBannerUrl(item.url)}
+                          className="group relative aspect-video rounded-xl overflow-hidden bg-slate-900 border border-white/10 hover:border-fuchsia-400 transition cursor-pointer text-left disabled:opacity-50"
+                          title={`${item.label} (${item.source})`}
+                        >
+                          <img
+                            src={item.url}
+                            alt={item.label}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                          <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-950/80 text-[9px] font-semibold text-fuchsia-200">
+                            {item.source}
+                          </div>
+                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/95 via-slate-950/50 to-transparent px-2 py-1">
+                            <span className="block text-[10px] text-white truncate">
+                              {item.label}
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {bannerSearchDone && !bannerSearchLoading && bannerSearchResults.length === 0 && (
+                    <div className="text-xs text-slate-400 text-center py-4 bg-white/[0.02] rounded-xl border border-white/8">
+                      Aucun fanart trouvé pour « {bannerSearchQuery} ». Essayez un autre titre !
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Banner Tab 4: Upload / Custom URL */}
+              {bannerTab === 'upload' && (
+                <div className="space-y-4">
+                  <button
+                    type="button"
+                    disabled={mediaBusy === 'banner'}
+                    onClick={() => bannerInputRef.current?.click()}
+                    className="w-full py-5 px-4 rounded-xl border border-dashed border-fuchsia-400/35 bg-fuchsia-500/5 hover:bg-fuchsia-500/10 text-center transition cursor-pointer disabled:opacity-50"
+                  >
+                    <UploadCloud className="w-6 h-6 text-fuchsia-300 mx-auto mb-1.5" />
+                    <div className="text-xs font-semibold text-white">
+                      Importer un fichier image depuis votre appareil
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      PNG, JPEG, WebP ou GIF — recommandé 16:9 (12 Mo max)
+                    </div>
+                  </button>
+
+                  <div className="space-y-2">
+                    <label className="block text-[11px] font-medium text-slate-400">
+                      Ou coller une URL directe d’image (https://...)
+                    </label>
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <Link2 className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="url"
+                          value={bannerCustomUrl}
+                          onChange={(e) => setBannerCustomUrl(e.target.value)}
+                          placeholder="https://exemple.com/banniere-16-9.jpg"
+                          className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-fuchsia-500/60"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={mediaBusy === 'banner' || !bannerCustomUrl.trim()}
+                        onClick={() => handleApplyBannerUrl(bannerCustomUrl)}
+                        className="px-3.5 py-2 rounded-xl bg-fuchsia-600/80 hover:bg-fuchsia-500 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        Appliquer
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
           </div>
 

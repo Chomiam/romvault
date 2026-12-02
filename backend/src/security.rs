@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -11,12 +11,12 @@ use hmac::{Hmac, Mac};
 use qrcode::{render::svg, QrCode};
 use rand::RngCore;
 use rusqlite::params;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
-    path::Path as FsPath,
+    collections::{HashMap, HashSet},
+    path::{Component, Path as FsPath, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -981,55 +981,15 @@ pub async fn update_profile(
     }
 }
 
-async fn handle_profile_media_upload(
+async fn save_profile_media_bytes(
     auth: AuthUser,
     state: Arc<AppState>,
-    mut multipart: Multipart,
+    bytes: &[u8],
     subdir: &'static str,
     column: &'static str,
-    max_bytes: usize,
     action_name: &'static str,
     log_detail: &'static str,
-) -> impl IntoResponse {
-    let mut file_bytes: Option<Vec<u8>> = None;
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let is_file = field.file_name().is_some()
-            || matches!(field.name(), Some("file") | Some("avatar") | Some("banner"));
-        if !is_file {
-            continue;
-        }
-        match field.bytes().await {
-            Ok(b) => {
-                if b.len() > max_bytes {
-                    return (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        Json(serde_json::json!({
-                            "error": format!("Image trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
-                        })),
-                    )
-                        .into_response();
-                }
-                file_bytes = Some(b.to_vec());
-                break;
-            }
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("Lecture du fichier impossible : {}", e) })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    let Some(bytes) = file_bytes else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Aucun fichier image reçu" })),
-        )
-            .into_response();
-    };
-
+) -> axum::response::Response {
     if bytes.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1038,7 +998,7 @@ async fn handle_profile_media_upload(
             .into_response();
     }
 
-    let Some(ext) = detect_image_magic(&bytes) else {
+    let Some(ext) = detect_image_magic(bytes) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -1060,7 +1020,7 @@ async fn handle_profile_media_upload(
 
     let filename = format!("user_{}.{}", auth.id, ext);
     let dest_path = target_dir.join(&filename);
-    if let Err(e) = std::fs::write(&dest_path, &bytes) {
+    if let Err(e) = std::fs::write(&dest_path, bytes) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Impossible d'enregistrer l'image : {}", e) })),
@@ -1121,6 +1081,58 @@ async fn handle_profile_media_upload(
         )
             .into_response(),
     }
+}
+
+async fn handle_profile_media_upload(
+    auth: AuthUser,
+    state: Arc<AppState>,
+    mut multipart: Multipart,
+    subdir: &'static str,
+    column: &'static str,
+    max_bytes: usize,
+    action_name: &'static str,
+    log_detail: &'static str,
+) -> impl IntoResponse {
+    let mut file_bytes: Option<Vec<u8>> = None;
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let is_file = field.file_name().is_some()
+            || matches!(field.name(), Some("file") | Some("avatar") | Some("banner"));
+        if !is_file {
+            continue;
+        }
+        match field.bytes().await {
+            Ok(b) => {
+                if b.len() > max_bytes {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(serde_json::json!({
+                            "error": format!("Image trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
+                        })),
+                    )
+                        .into_response();
+                }
+                file_bytes = Some(b.to_vec());
+                break;
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Lecture du fichier impossible : {}", e) })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let Some(bytes) = file_bytes else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Aucun fichier image reçu" })),
+        )
+            .into_response();
+    };
+
+    save_profile_media_bytes(auth, state, &bytes, subdir, column, action_name, log_detail).await
 }
 
 pub async fn upload_profile_avatar(
@@ -1283,6 +1295,584 @@ pub async fn delete_profile_banner(
         )
             .into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Profile Multi-Source Media Library, Online Search & URL Application
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileMediaItem {
+    pub url: String,
+    pub label: String,
+    pub source: String,
+    pub kind: String, // "avatar" | "banner"
+    pub game_title: Option<String>,
+    pub system_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileMediaLibraryResponse {
+    pub banners: Vec<ProfileMediaItem>,
+    pub avatars: Vec<ProfileMediaItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileMediaSearchResponse {
+    pub items: Vec<ProfileMediaItem>,
+    pub suggestions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ProfileMediaSearchQuery {
+    pub kind: Option<String>,
+    pub query: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SetProfileMediaUrlRequest {
+    pub url: String,
+}
+
+const CURATED_BANNER_SUGGESTIONS: &[&str] = &[
+    "Zelda",
+    "Metroid",
+    "Mario",
+    "Pokémon",
+    "Final Fantasy",
+    "Cyberpunk",
+    "Hollow Knight",
+    "Sonic",
+];
+
+const DICEBEAR_STYLES: &[(&str, &str)] = &[
+    ("pixel-art", "Pixel Art"),
+    ("bottts", "Robots"),
+    ("adventurer", "Adventurer"),
+    ("lorelei", "Lorelei"),
+    ("fun-emoji", "Fun Emoji"),
+    ("thumbs", "Thumbs"),
+    ("identicon", "Identicon"),
+    ("shapes", "Shapes"),
+];
+
+pub fn generate_dicebear_avatar_candidates(seed_input: &str) -> Vec<ProfileMediaItem> {
+    let trimmed = seed_input.trim();
+    let base_seed = if trimmed.is_empty() {
+        "RomVault"
+    } else {
+        trimmed
+    };
+
+    let mut out = Vec::with_capacity(DICEBEAR_STYLES.len() * 2);
+    for (style, style_label) in DICEBEAR_STYLES {
+        let enc = urlencoding::encode(base_seed);
+        out.push(ProfileMediaItem {
+            url: format!(
+                "https://api.dicebear.com/9.x/{}/png?seed={}&size=256",
+                style, enc
+            ),
+            label: (*style_label).to_string(),
+            source: "DiceBear".to_string(),
+            kind: "avatar".to_string(),
+            game_title: None,
+            system_id: None,
+        });
+    }
+    for (style, style_label) in DICEBEAR_STYLES {
+        let alt_seed = format!("{}-retro", base_seed);
+        let enc = urlencoding::encode(&alt_seed);
+        out.push(ProfileMediaItem {
+            url: format!(
+                "https://api.dicebear.com/9.x/{}/png?seed={}&size=256",
+                style, enc
+            ),
+            label: format!("{} #2", style_label),
+            source: "DiceBear".to_string(),
+            kind: "avatar".to_string(),
+            game_title: None,
+            system_id: None,
+        });
+    }
+    out
+}
+
+pub fn resolve_local_media_path(media_dir: &FsPath, url: &str) -> Result<PathBuf, String> {
+    let clean_url = url.trim().split('?').next().unwrap_or("").trim();
+    let Some(rel) = clean_url.strip_prefix("/media/") else {
+        return Err("Le chemin média local doit commencer par /media/".to_string());
+    };
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') || rel.starts_with('/') {
+        return Err("Chemin média local invalide".to_string());
+    }
+    let rel_path = FsPath::new(rel);
+    if !rel_path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("Chemin média local non autorisé".to_string());
+    }
+
+    let candidate = media_dir.join(rel_path);
+    if !candidate.is_file() {
+        return Err("Fichier média local introuvable".to_string());
+    }
+
+    if let (Ok(canon_root), Ok(canon_file)) = (
+        std::fs::canonicalize(media_dir),
+        std::fs::canonicalize(&candidate),
+    ) {
+        if !canon_file.starts_with(&canon_root) {
+            return Err("Accès média hors du répertoire autorisé".to_string());
+        }
+        return Ok(canon_file);
+    }
+
+    Ok(candidate)
+}
+
+fn load_library_banner_items(
+    conn: &rusqlite::Connection,
+    limit: usize,
+) -> Vec<ProfileMediaItem> {
+    let mut banners = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT title, system_id, fanart_url
+         FROM games
+         WHERE fanart_url IS NOT NULL AND TRIM(fanart_url) != ''
+         ORDER BY rating DESC NULLS LAST, updated_at DESC
+         LIMIT ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (title, system_id, url) in rows.flatten() {
+                if seen.insert(url.clone()) {
+                    banners.push(ProfileMediaItem {
+                        url,
+                        label: format!("{} — Fanart", title),
+                        source: "Bibliothèque".to_string(),
+                        kind: "banner".to_string(),
+                        game_title: Some(title),
+                        system_id: Some(system_id),
+                    });
+                    if banners.len() >= limit {
+                        return banners;
+                    }
+                }
+            }
+        }
+    }
+
+    let remaining = limit.saturating_sub(banners.len());
+    if remaining > 0 {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT title, system_id, screenshot_url
+             FROM games
+             WHERE screenshot_url IS NOT NULL AND TRIM(screenshot_url) != ''
+             ORDER BY rating DESC NULLS LAST, updated_at DESC
+             LIMIT ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![(remaining * 2) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (title, system_id, url) in rows.flatten() {
+                    if seen.insert(url.clone()) {
+                        banners.push(ProfileMediaItem {
+                            url,
+                            label: format!("{} — Capture", title),
+                            source: "Bibliothèque".to_string(),
+                            kind: "banner".to_string(),
+                            game_title: Some(title),
+                            system_id: Some(system_id),
+                        });
+                        if banners.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    banners
+}
+
+fn load_library_avatar_items(
+    conn: &rusqlite::Connection,
+    limit: usize,
+) -> Vec<ProfileMediaItem> {
+    let mut avatars = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT title, system_id, box_art_url
+         FROM games
+         WHERE box_art_url IS NOT NULL AND TRIM(box_art_url) != ''
+         ORDER BY rating DESC NULLS LAST, updated_at DESC
+         LIMIT ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (title, system_id, url) in rows.flatten() {
+                if seen.insert(url.clone()) {
+                    avatars.push(ProfileMediaItem {
+                        url,
+                        label: format!("{} — Jaquette", title),
+                        source: "Bibliothèque".to_string(),
+                        kind: "avatar".to_string(),
+                        game_title: Some(title),
+                        system_id: Some(system_id),
+                    });
+                    if avatars.len() >= limit {
+                        return avatars;
+                    }
+                }
+            }
+        }
+    }
+
+    let remaining = limit.saturating_sub(avatars.len());
+    if remaining > 0 {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT title, system_id, wheel_url
+             FROM games
+             WHERE wheel_url IS NOT NULL AND TRIM(wheel_url) != ''
+             ORDER BY rating DESC NULLS LAST, updated_at DESC
+             LIMIT ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![(remaining * 2) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (title, system_id, url) in rows.flatten() {
+                    if seen.insert(url.clone()) {
+                        avatars.push(ProfileMediaItem {
+                            url,
+                            label: format!("{} — Logo", title),
+                            source: "Bibliothèque".to_string(),
+                            kind: "avatar".to_string(),
+                            game_title: Some(title),
+                            system_id: Some(system_id),
+                        });
+                        if avatars.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    avatars
+}
+
+pub async fn get_profile_media_library(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let banners = load_library_banner_items(&conn, 40);
+    let avatars = load_library_avatar_items(&conn, 40);
+
+    Json(ProfileMediaLibraryResponse { banners, avatars }).into_response()
+}
+
+pub async fn search_profile_media(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ProfileMediaSearchQuery>,
+) -> impl IntoResponse {
+    let kind = if q.kind.as_deref().map(|s| s.eq_ignore_ascii_case("banner")).unwrap_or(false) {
+        "banner"
+    } else {
+        "avatar"
+    };
+    let query_str = q.query.as_deref().unwrap_or("").trim();
+    let suggestions: Vec<String> = CURATED_BANNER_SUGGESTIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    if kind == "avatar" {
+        let seed = if query_str.is_empty() {
+            auth.username.as_str()
+        } else {
+            query_str
+        };
+        let mut items = generate_dicebear_avatar_candidates(seed);
+        let mut seen: HashSet<String> = items.iter().map(|i| i.url.clone()).collect();
+
+        if query_str.chars().count() >= 2 {
+            if let Ok(settings) = crate::db::get_settings(&state.db, &state.config.jwt_secret) {
+                let mut candidates = crate::scraper::search_media_candidates(
+                    &state.http,
+                    &settings,
+                    "",
+                    "",
+                    query_str,
+                )
+                .await;
+                candidates.sort_by_key(|c| match c.suggested_kind.as_str() {
+                    "box" => 0,
+                    "fanart" => 1,
+                    _ => 2,
+                });
+                for c in candidates {
+                    if seen.insert(c.url.clone()) {
+                        items.push(ProfileMediaItem {
+                            url: c.url,
+                            label: c.label,
+                            source: c.source,
+                            kind: "avatar".to_string(),
+                            game_title: None,
+                            system_id: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        return Json(ProfileMediaSearchResponse { items, suggestions }).into_response();
+    }
+
+    // Banner search
+    if query_str.chars().count() < 2 {
+        let items = state
+            .db
+            .get()
+            .map(|conn| load_library_banner_items(&conn, 16))
+            .unwrap_or_default();
+        return Json(ProfileMediaSearchResponse { items, suggestions }).into_response();
+    }
+
+    let settings = match crate::db::get_settings(&state.db, &state.config.jwt_secret) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let mut candidates =
+        crate::scraper::search_media_candidates(&state.http, &settings, "", "", query_str).await;
+    candidates.sort_by_key(|c| match c.suggested_kind.as_str() {
+        "fanart" => 0,
+        "ss" => 1,
+        _ => 2,
+    });
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut items = Vec::new();
+    for c in candidates {
+        if seen.insert(c.url.clone()) {
+            items.push(ProfileMediaItem {
+                url: c.url,
+                label: c.label,
+                source: c.source,
+                kind: "banner".to_string(),
+                game_title: None,
+                system_id: None,
+            });
+        }
+    }
+
+    Json(ProfileMediaSearchResponse { items, suggestions }).into_response()
+}
+
+async fn handle_profile_media_from_url(
+    auth: AuthUser,
+    state: Arc<AppState>,
+    raw_url: &str,
+    subdir: &'static str,
+    column: &'static str,
+    max_bytes: usize,
+    action_name: &'static str,
+    log_detail: &'static str,
+) -> axum::response::Response {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "URL d'image manquante" })),
+        )
+            .into_response();
+    }
+
+    let bytes: Vec<u8> = if url.starts_with("/media/") {
+        let src_path = match resolve_local_media_path(&state.config.media_dir(), url) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+                    .into_response()
+            }
+        };
+        if let Ok(meta) = std::fs::metadata(&src_path) {
+            if meta.len() > max_bytes as u64 {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({
+                        "error": format!("Image trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        match std::fs::read(&src_path) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Impossible de lire le média local : {}", e) })),
+                )
+                    .into_response()
+            }
+        }
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        if Url::parse(url).is_err() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "URL distante invalide" })),
+            )
+                .into_response();
+        }
+        let resp = match state
+            .http
+            .get(url)
+            .timeout(StdDuration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": format!("Téléchargement impossible : {}", e) })),
+                )
+                    .into_response()
+            }
+        };
+        if !resp.status().is_success() {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": format!("Le serveur distant a répondu HTTP {}", resp.status().as_u16())
+                })),
+            )
+                .into_response();
+        }
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({
+                        "error": format!("Image distante trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        let downloaded = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": format!("Erreur lors de la lecture de l'image : {}", e) })),
+                )
+                    .into_response()
+            }
+        };
+        if downloaded.len() > max_bytes {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": format!("Image distante trop volumineuse (max {} Mo)", max_bytes / (1024 * 1024))
+                })),
+            )
+                .into_response();
+        }
+        downloaded.to_vec()
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "URL non prise en charge (utilisez https://, http:// ou un média /media/...)"
+            })),
+        )
+            .into_response();
+    };
+
+    save_profile_media_bytes(auth, state, &bytes, subdir, column, action_name, log_detail).await
+}
+
+pub async fn set_profile_avatar_from_url(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetProfileMediaUrlRequest>,
+) -> impl IntoResponse {
+    handle_profile_media_from_url(
+        auth,
+        state,
+        &req.url,
+        "avatars",
+        "avatar_url",
+        8 * 1024 * 1024,
+        "profile_avatar_updated",
+        "Avatar personnalisé appliqué depuis une source externe ou la bibliothèque",
+    )
+    .await
+}
+
+pub async fn set_profile_banner_from_url(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetProfileMediaUrlRequest>,
+) -> impl IntoResponse {
+    handle_profile_media_from_url(
+        auth,
+        state,
+        &req.url,
+        "banners",
+        "banner_url",
+        12 * 1024 * 1024,
+        "profile_banner_updated",
+        "Bannière personnalisée appliquée depuis une source externe ou la bibliothèque",
+    )
+    .await
 }
 
 pub async fn refresh_profile_ra(
@@ -2605,6 +3195,46 @@ mod tests {
         assert_eq!(raw.bio.as_deref(), Some("Fan de RPG 16-bit"));
         assert_eq!(raw.favorite_console.as_deref(), Some("snes"));
         assert_eq!(raw.ra_username.as_deref(), Some("RetroPlayerRA"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_generate_dicebear_avatar_candidates() {
+        let items = generate_dicebear_avatar_candidates("Link Hero");
+        assert_eq!(items.len(), DICEBEAR_STYLES.len() * 2);
+        assert!(items.iter().all(|i| i.kind == "avatar" && i.source == "DiceBear"));
+        assert!(items[0].url.starts_with("https://api.dicebear.com/9.x/pixel-art/png?seed=Link%20Hero&size=256"));
+        assert!(items.iter().any(|i| i.url.contains("/bottts/png?seed=Link%20Hero-retro&size=256")));
+
+        // Empty seed falls back to "RomVault"
+        let fallback = generate_dicebear_avatar_candidates("   ");
+        assert!(fallback[0].url.contains("seed=RomVault&size=256"));
+    }
+
+    #[test]
+    fn test_resolve_local_media_path_security() {
+        let tmp_dir = std::env::temp_dir().join(format!("romvault_media_sec_{}", Uuid::new_v4()));
+        let snes_dir = tmp_dir.join("snes");
+        std::fs::create_dir_all(&snes_dir).unwrap();
+        let valid_file = snes_dir.join("42_fanart.jpg");
+        std::fs::write(&valid_file, b"\xFF\xD8\xFF\xE0test").unwrap();
+
+        // Valid /media/... path with cache-busting query string succeeds
+        let resolved = resolve_local_media_path(&tmp_dir, "/media/snes/42_fanart.jpg?v=1700000")
+            .expect("valid local media path should resolve");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&valid_file).unwrap()
+        );
+
+        // Path traversal & invalid prefixes must be rejected
+        assert!(resolve_local_media_path(&tmp_dir, "/media/../etc/passwd").is_err());
+        assert!(resolve_local_media_path(&tmp_dir, "/media/snes/../../secret.txt").is_err());
+        assert!(resolve_local_media_path(&tmp_dir, "/media/snes\\42_fanart.jpg").is_err());
+        assert!(resolve_local_media_path(&tmp_dir, "/etc/passwd").is_err());
+        assert!(resolve_local_media_path(&tmp_dir, "https://example.com/a.png").is_err());
+        assert!(resolve_local_media_path(&tmp_dir, "/media/snes/does_not_exist.jpg").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

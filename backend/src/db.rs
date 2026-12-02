@@ -11,14 +11,14 @@ pub type DbPool = Pool<SqliteConnectionManager>;
 
 pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     let manager = SqliteConnectionManager::file(db_path);
-    let pool = Pool::builder().max_size(12).build(manager)?;
+    let pool = Pool::builder().max_size(24).build(manager)?;
     let conn = pool.get()?;
 
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
+        PRAGMA busy_timeout = 10000;
 
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

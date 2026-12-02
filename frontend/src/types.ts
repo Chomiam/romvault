@@ -95,6 +95,25 @@ export interface UpdateProfilePayload {
   banner_preset?: string | null;
 }
 
+export interface ProfileMediaItem {
+  url: string;
+  label: string;
+  source: string;
+  kind: 'avatar' | 'banner' | string;
+  game_title?: string | null;
+  system_id?: string | null;
+}
+
+export interface ProfileMediaLibraryResponse {
+  banners: ProfileMediaItem[];
+  avatars: ProfileMediaItem[];
+}
+
+export interface ProfileMediaSearchResponse {
+  items: ProfileMediaItem[];
+  suggestions: string[];
+}
+
 export interface PasskeyInfo {
   id: number;
   label: string;

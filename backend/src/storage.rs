@@ -402,6 +402,9 @@ pub async fn get_storage_overview(
         let candidates =
             analyze_library_candidates(&conn, &tools, &AnalysisOptions::default());
 
+        // Release SQLite pool connection BEFORE disk WalkDir traversal
+        drop(conn);
+
         // Mark companion files as accounted-for indexed paths so .bin tracks aren't counted as "unindexed"
         for c in &candidates {
             if !c.companion_files.is_empty() {
