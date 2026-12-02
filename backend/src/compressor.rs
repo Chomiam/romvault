@@ -2582,10 +2582,17 @@ pub fn recover_interrupted_compression_on_startup(
     recovery
 }
 
-fn parse_progress_percentage(chunk: &str) -> Option<f32> {
+fn parse_progress_percentage(line: &str) -> Option<f32> {
     let mut latest: Option<f32> = None;
-    for (idx, _) in chunk.match_indices('%') {
-        let prefix = &chunk[..idx];
+    for (idx, _) in line.match_indices('%') {
+        let prefix = &line[..idx];
+        let suffix = &line[idx + 1..];
+
+        // Ignore compression ratio percentages like `(ratio=64.2%)` emitted by chdman
+        if suffix.starts_with(')') {
+            continue;
+        }
+
         let num_str: String = prefix
             .chars()
             .rev()
@@ -2594,6 +2601,19 @@ fn parse_progress_percentage(chunk: &str) -> Option<f32> {
             .chars()
             .rev()
             .collect();
+        if num_str.is_empty() {
+            continue;
+        }
+
+        let before_num = prefix[..prefix.len() - num_str.len()].trim_end();
+        let before_lower = before_num.to_ascii_lowercase();
+        if before_lower.ends_with('=')
+            || before_lower.ends_with("ratio")
+            || before_lower.ends_with("ratio:")
+        {
+            continue;
+        }
+
         if let Ok(val) = num_str.parse::<f32>() {
             if (0.0..=100.0).contains(&val) {
                 latest = Some(val);
@@ -2705,20 +2725,64 @@ async fn run_command_with_progress(
     let mut timed_out = false;
 
     let mut combined_tail = String::new();
+    let mut out_line_buf = String::new();
+    let mut err_line_buf = String::new();
+    let mut max_reported_pct: f32 = -1.0;
+
+    let mut feed_progress = |is_err: bool, text: &str| {
+        let Some(cb) = progress_cb else {
+            return;
+        };
+        let buf = if is_err {
+            &mut err_line_buf
+        } else {
+            &mut out_line_buf
+        };
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                if !buf.is_empty() {
+                    if let Some(pct) = parse_progress_percentage(buf) {
+                        if pct > max_reported_pct {
+                            max_reported_pct = pct;
+                            cb(pct);
+                        }
+                    }
+                    buf.clear();
+                }
+            } else {
+                buf.push(ch);
+                if buf.len() > 512 {
+                    if let Some(pct) = parse_progress_percentage(buf) {
+                        if pct > max_reported_pct {
+                            max_reported_pct = pct;
+                            cb(pct);
+                        }
+                    }
+                    buf.clear();
+                }
+            }
+        }
+        // Also inspect current partial line if it already ends with `complete` or `% ` (e.g. 7z / chdman without trailing \r yet)
+        if !buf.is_empty() && (buf.ends_with("complete...") || buf.ends_with("% ")) {
+            if let Some(pct) = parse_progress_percentage(buf) {
+                if pct > max_reported_pct {
+                    max_reported_pct = pct;
+                    cb(pct);
+                }
+            }
+        }
+    };
+
     loop {
         tokio::select! {
             maybe_chunk = rx.recv() => {
                 match maybe_chunk {
-                    Some((_is_err, bytes)) => {
+                    Some((is_err, bytes)) => {
                         if !bytes.is_empty() {
                             last_activity = Instant::now();
                         }
                         let text = String::from_utf8_lossy(&bytes);
-                        if let Some(cb) = progress_cb {
-                            if let Some(pct) = parse_progress_percentage(&text) {
-                                cb(pct);
-                            }
-                        }
+                        feed_progress(is_err, &text);
                         combined_tail.push_str(&text);
                         if combined_tail.len() > 8192 {
                             let mut safe_idx = combined_tail.len() - 4096;
@@ -5835,5 +5899,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_progress_percentage_ignores_chdman_ratio() {
+        assert_eq!(
+            parse_progress_percentage("Compressing, 12.3% complete... (ratio=64.2%)"),
+            Some(12.3)
+        );
+        assert_eq!(
+            parse_progress_percentage("Compressing, 99.8% complete... (ratio=51.0%)"),
+            Some(99.8)
+        );
+        assert_eq!(parse_progress_percentage("(ratio=64.2%)"), None);
+        assert_eq!(parse_progress_percentage("ratio: 58.1%"), None);
+        assert_eq!(parse_progress_percentage(" 42% 3 + Tekken 5.iso"), Some(42.0));
+        assert_eq!(parse_progress_percentage("100%"), Some(100.0));
     }
 }
