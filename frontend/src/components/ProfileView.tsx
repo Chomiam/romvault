@@ -44,6 +44,7 @@ import {
 import { api } from '../api';
 import type {
   ConsoleSummary,
+  OidcPublicStatus,
   PasskeyInfo,
   ProfileMediaItem,
   ProfileMediaLibraryResponse,
@@ -65,6 +66,7 @@ import {
 
 interface Props {
   consoles?: ConsoleSummary[];
+  oidc?: OidcPublicStatus;
   onProfileChanged?: (profile: UserProfile) => void;
 }
 
@@ -150,6 +152,27 @@ function formatActionLabel(action: string): { label: string; color: string } {
       return {
         label: 'Connexion Passkey',
         color: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
+      };
+    case 'login_oidc':
+      return {
+        label: 'Connexion SSO',
+        color: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
+      };
+    case 'oidc_registered':
+      return {
+        label: 'Compte créé via SSO',
+        color: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
+      };
+    case 'oidc_auto_linked':
+    case 'oidc_linked':
+      return {
+        label: 'SSO associé',
+        color: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
+      };
+    case 'oidc_unlinked':
+      return {
+        label: 'SSO dissocié',
+        color: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
       };
     case 'password_changed':
       return {
@@ -330,12 +353,22 @@ function loadCanvasImage(url: string): Promise<HTMLImageElement | null> {
   });
 }
 
-export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }) => {
+export const ProfileView: React.FC<Props> = ({ consoles = [], oidc, onProfileChanged }) => {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [globalError, setGlobalError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ProfileTab>('customize');
+  const [activeTab, setActiveTab] = useState<ProfileTab>(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      if (p.get('oidc_linked') || p.get('oidc_link_error')) {
+        return 'security';
+      }
+    } catch {
+      // ignore
+    }
+    return 'customize';
+  });
 
   // Personal info & customization state
   const [displayName, setDisplayName] = useState('');
@@ -404,6 +437,33 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
   const [addingPasskey, setAddingPasskey] = useState(false);
   const [passkeyMsg, setPasskeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const webAuthnAvailable = isWebAuthnSupported();
+
+  // OIDC / Authentik Linking state
+  const [oidcBusy, setOidcBusy] = useState(false);
+  const [oidcMsg, setOidcMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      const linked = url.searchParams.get('oidc_linked');
+      const linkErr = url.searchParams.get('oidc_link_error');
+      if (linked || linkErr) {
+        if (linked) {
+          setOidcMsg({
+            type: 'ok',
+            text: `Votre compte ${oidc?.provider_name || 'Authentik'} est désormais associé à votre profil RomVault !`,
+          });
+        } else if (linkErr) {
+          setOidcMsg({ type: 'err', text: linkErr });
+        }
+        url.searchParams.delete('oidc_linked');
+        url.searchParams.delete('oidc_link_error');
+        window.history.replaceState({}, '', url.pathname + (url.search ? url.search : ''));
+      }
+    } catch {
+      // ignore
+    }
+  }, [oidc?.provider_name]);
 
   const syncFormFromProfile = useCallback((p: UserProfile) => {
     setDisplayName(p.display_name || '');
@@ -1066,6 +1126,43 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
       });
     } finally {
       setExportingCard(false);
+    }
+  };
+
+  const handleStartOidcLink = async () => {
+    setOidcMsg(null);
+    setOidcBusy(true);
+    try {
+      const res = await api.oidcLinkStart();
+      window.location.assign(res.url);
+    } catch (err) {
+      setOidcMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de démarrer la liaison SSO',
+      });
+      setOidcBusy(false);
+    }
+  };
+
+  const handleUnlinkOidc = async () => {
+    const providerLabel = profile?.oidc_provider || oidc?.provider_name || 'Authentik';
+    if (!window.confirm(`Dissocier votre compte ${providerLabel} de RomVault ?`)) return;
+    setOidcMsg(null);
+    setOidcBusy(true);
+    try {
+      await api.oidcUnlink();
+      setOidcMsg({
+        type: 'ok',
+        text: `Compte ${providerLabel} dissocié avec succès.`,
+      });
+      await loadAll();
+    } catch (err) {
+      setOidcMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de dissocier le compte SSO',
+      });
+    } finally {
+      setOidcBusy(false);
     }
   };
 
@@ -2587,18 +2684,98 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
       )}
 
       {/* ===================================================================== */}
-      {/* TAB 2: SÉCURITÉ & ACCÈS (100% PRESERVED)                              */}
+      {/* TAB 2: SÉCURITÉ & ACCÈS (100% PRESERVED + SSO AUTHENTIK)              */}
       {/* ===================================================================== */}
       {activeTab === 'security' && (
         <div className="space-y-6">
+          {/* Authentik / OIDC Single Sign-On Account Link Card */}
+          {(oidc?.enabled || profile.oidc_linked) && (
+            <section className="glass-card rounded-2xl p-6 border border-orange-500/25">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+                <div>
+                  <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                    <ShieldCheck className="w-5 h-5 text-orange-400" />
+                    Connexion unique SSO ({profile.oidc_provider || oidc?.provider_name || 'Authentik'})
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Associez votre identité OpenID Connect pour vous connecter en 1 clic et bénéficier du Single Logout.
+                  </p>
+                </div>
+
+                {profile.oidc_linked ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 self-start sm:self-auto">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Associé à {profile.oidc_provider || 'Authentik'}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-white/10 self-start sm:self-auto">
+                    Non associé
+                  </span>
+                )}
+              </div>
+
+              {oidcMsg && (
+                <div
+                  className={`mb-4 px-3.5 py-2.5 rounded-xl text-sm border ${
+                    oidcMsg.type === 'ok'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {oidcMsg.text}
+                </div>
+              )}
+
+              {profile.oidc_linked ? (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-xl bg-slate-950/60 border border-white/8">
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-xs text-slate-400">Identifiant externe OIDC (Subject)</div>
+                    <code className="block text-xs font-mono text-orange-200 truncate">
+                      {profile.oidc_sub || 'Lié'}
+                    </code>
+                    {profile.has_local_password === false && (
+                      <p className="text-[11px] text-amber-300/90 pt-1">
+                        Astuce : définissez un mot de passe local ci-dessous (ou une Passkey) si vous souhaitez pouvoir dissocier le SSO.
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={oidcBusy}
+                    onClick={handleUnlinkOidc}
+                    className="px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-semibold transition cursor-pointer shrink-0 disabled:opacity-50"
+                  >
+                    {oidcBusy ? 'Dissociation…' : 'Dissocier ce compte SSO'}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={oidcBusy || !oidc?.enabled}
+                  onClick={handleStartOidcLink}
+                  className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#fd4b2d] to-orange-500 hover:from-[#ff5b3f] hover:to-orange-400 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-orange-600/20 inline-flex items-center gap-2 transition cursor-pointer"
+                >
+                  <Link2 className="w-4 h-4" />
+                  {oidcBusy
+                    ? 'Redirection...'
+                    : `Associer mon compte ${oidc?.provider_name || 'Authentik'}`}
+                </button>
+              )}
+            </section>
+          )}
+
           {/* Password Change */}
           <section className="glass-card rounded-2xl p-6">
             <h2 className="text-lg font-bold text-white flex items-center gap-2 mb-1">
               <Lock className="w-5 h-5 text-cyan-400" />
-              Modifier le mot de passe
+              {profile.has_local_password === false
+                ? 'Définir un mot de passe local'
+                : 'Modifier le mot de passe'}
             </h2>
             <p className="text-xs text-slate-400 mb-4">
-              Votre mot de passe actuel est requis pour toute modification (hachage Argon2id).
+              {profile.has_local_password === false
+                ? 'Votre compte a été créé via SSO. Vous pouvez définir un mot de passe local optionnel (hachage Argon2id).'
+                : 'Votre mot de passe actuel est requis pour toute modification (hachage Argon2id).'}
             </p>
 
             {passwordMsg && (
@@ -2614,19 +2791,21 @@ export const ProfileView: React.FC<Props> = ({ consoles = [], onProfileChanged }
             )}
 
             <form onSubmit={handleChangePassword} className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
-              <div>
-                <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
-                  Mot de passe actuel
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
-                />
-              </div>
+              {profile.has_local_password !== false && (
+                <div>
+                  <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+                    Mot de passe actuel
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-white/10 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/60 focus:ring-2 focus:ring-cyan-500/20 transition text-sm"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">

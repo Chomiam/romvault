@@ -1454,6 +1454,8 @@ pub async fn update_settings_handler(
             .into_response();
     }
 
+    crate::oidc::invalidate_discovery_cache();
+
     match get_safe_settings(&state.db, &state.config.jwt_secret) {
         Ok(safe) => Json(safe).into_response(),
         Err(e) => (

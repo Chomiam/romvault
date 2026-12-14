@@ -22,11 +22,16 @@ use crate::AppState;
 
 const COOKIE_NAME: &str = "romvault_session";
 
-pub(crate) const USER_SELECT_COLS: &str = "id, username, display_name, role, can_download, can_import, can_edit_metadata, can_delete, totp_enabled, blocked_until, block_reason, last_login_at, created_at, avatar_url, accent_color";
+pub(crate) const USER_SELECT_COLS: &str = "id, username, display_name, role, can_download, can_import, can_edit_metadata, can_delete, totp_enabled, blocked_until, block_reason, last_login_at, created_at, avatar_url, accent_color, oidc_sub, oidc_provider, password_hash";
 
 pub(crate) fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
     let role: String = r.get(3)?;
     let is_admin = role == "admin";
+    let oidc_sub: Option<String> = r.get(15).ok().flatten();
+    let oidc_provider: Option<String> = r.get(16).ok().flatten();
+    let pw_hash: String = r.get(17).unwrap_or_default();
+    let oidc_linked = oidc_sub.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let has_local_password = !pw_hash.is_empty() && pw_hash != "!oidc";
     Ok(User {
         id: r.get(0)?,
         username: r.get(1)?,
@@ -39,6 +44,13 @@ pub(crate) fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
         can_edit_metadata: is_admin || r.get::<_, i64>(6).unwrap_or(0) != 0,
         can_delete: is_admin || r.get::<_, i64>(7).unwrap_or(0) != 0,
         totp_enabled: r.get::<_, i64>(8).unwrap_or(0) != 0,
+        oidc_linked,
+        oidc_provider: if oidc_linked {
+            Some(oidc_provider.unwrap_or_else(|| "Authentik".to_string()))
+        } else {
+            None
+        },
+        has_local_password,
         blocked_until: r.get(9)?,
         block_reason: r.get(10)?,
         last_login_at: r.get(11)?,
@@ -155,7 +167,7 @@ pub fn verify_totp_challenge_token(token: &str, secret: &str) -> Option<Claims> 
     }
 }
 
-fn extract_token_from_headers(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_token_from_headers(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(tok) = auth.strip_prefix("Bearer ") {
             return Some(tok.trim().to_string());
@@ -296,8 +308,10 @@ pub async fn auth_status(
         .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
         .unwrap_or(0);
 
-    let needs_setup = count == 0;
-    let user = if !needs_setup {
+    let oidc = crate::oidc::build_public_oidc_status(&state.db, &state.config.jwt_secret);
+    // If OIDC is already enabled via .env on a brand-new instance, let users log in directly with Authentik
+    let needs_setup = count == 0 && !oidc.enabled;
+    let user = if count > 0 {
         decode_user(&headers, &state).ok().and_then(|au| {
             let sql = format!("SELECT {} FROM users WHERE id = ?1", USER_SELECT_COLS);
             conn.query_row(&sql, params![au.id], row_to_user).ok()
@@ -310,6 +324,7 @@ pub async fn auth_status(
         needs_setup,
         authenticated: user.is_some(),
         user,
+        oidc,
     })
     .into_response()
 }
@@ -395,6 +410,9 @@ pub async fn setup_admin(
         can_edit_metadata: true,
         can_delete: true,
         totp_enabled: false,
+        oidc_linked: false,
+        oidc_provider: None,
+        has_local_password: true,
         blocked_until: None,
         block_reason: None,
         last_login_at: Some(now.clone()),
@@ -439,12 +457,32 @@ pub async fn setup_admin(
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    #[serde(default)]
+    pub force_local: Option<bool>,
 }
 
 pub async fn login(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoginRequest>,
 ) -> impl IntoResponse {
+    if let Ok(settings) = crate::db::get_settings(&state.db, &state.config.jwt_secret) {
+        let oidc_ready = settings.oidc_enabled
+            && !settings.oidc_issuer_url.trim().is_empty()
+            && !settings.oidc_client_id.trim().is_empty();
+        if oidc_ready && settings.oidc_disable_local_login && req.force_local != Some(true) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "La connexion par mot de passe local est désactivée. Utilisez {}.",
+                        settings.oidc_provider_name
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
@@ -461,7 +499,7 @@ pub async fn login(
         USER_SELECT_COLS
     );
     let row: Result<(User, String), _> = conn.query_row(&sql, params![req.username.trim()], |r| {
-        Ok((row_to_user(r)?, r.get::<_, String>(15)?))
+        Ok((row_to_user(r)?, r.get::<_, String>(18)?))
     });
 
     let (mut user, pw_hash) = match row {
@@ -569,10 +607,21 @@ pub async fn login(
         .into_response()
 }
 
-pub async fn logout() -> impl IntoResponse {
+pub async fn logout(
+    State(state): State<Arc<AppState>>,
+    req_headers: HeaderMap,
+) -> impl IntoResponse {
+    let oidc_logout_url = crate::oidc::resolve_end_session_logout_url(&state, &req_headers).await;
     let mut headers = HeaderMap::new();
     headers.insert(header::SET_COOKIE, clear_session_cookie());
-    (StatusCode::OK, headers, Json(serde_json::json!({ "ok": true })))
+    (
+        StatusCode::OK,
+        headers,
+        Json(serde_json::json!({
+            "ok": true,
+            "oidc_logout_url": oidc_logout_url,
+        })),
+    )
 }
 
 pub async fn list_users(
@@ -719,6 +768,9 @@ pub async fn create_user(
             can_edit_metadata,
             can_delete,
             totp_enabled: false,
+            oidc_linked: false,
+            oidc_provider: None,
+            has_local_password: true,
             blocked_until: None,
             block_reason: None,
             last_login_at: None,

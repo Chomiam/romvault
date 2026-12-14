@@ -13,6 +13,9 @@ pub struct User {
     pub can_edit_metadata: bool,
     pub can_delete: bool,
     pub totp_enabled: bool,
+    pub oidc_linked: bool,
+    pub oidc_provider: Option<String>,
+    pub has_local_password: bool,
     pub blocked_until: Option<String>,
     pub block_reason: Option<String>,
     pub last_login_at: Option<String>,
@@ -83,6 +86,10 @@ pub struct UserProfile {
     pub can_edit_metadata: bool,
     pub can_delete: bool,
     pub totp_enabled: bool,
+    pub oidc_linked: bool,
+    pub oidc_provider: Option<String>,
+    pub oidc_sub: Option<String>,
+    pub has_local_password: bool,
     pub recovery_codes_remaining: usize,
     pub passkeys_count: i64,
     pub created_at: String,
@@ -150,10 +157,19 @@ pub struct AdminOverview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcPublicStatus {
+    pub enabled: bool,
+    pub provider_name: String,
+    pub auto_redirect: bool,
+    pub disable_local_login: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub needs_setup: bool,
     pub authenticated: bool,
     pub user: Option<User>,
+    pub oidc: OidcPublicStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +313,28 @@ pub struct AppSettings {
     pub ra_api_key: String,
     pub auto_scrape_on_import: bool,
     pub auto_ra_on_import: bool,
+    // SSO / OpenID Connect (Authentik)
+    pub oidc_enabled: bool,
+    pub oidc_provider_name: String,
+    pub oidc_issuer_url: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret: String,
+    pub oidc_redirect_uri: String,
+    pub oidc_scopes: String,
+    pub oidc_auto_register: bool,
+    pub oidc_link_by_email: bool,
+    pub oidc_auto_redirect: bool,
+    pub oidc_disable_local_login: bool,
+    pub oidc_sync_groups: bool,
+    pub oidc_admin_groups: String,
+    pub oidc_import_groups: String,
+    pub oidc_edit_groups: String,
+    pub oidc_delete_groups: String,
+    pub oidc_default_can_download: bool,
+    pub oidc_default_can_import: bool,
+    pub oidc_default_can_edit: bool,
+    pub oidc_default_can_delete: bool,
+    pub oidc_allow_private_ips: bool,
 }
 
 /// Safe view of settings returned to the frontend: never exposes plaintext secrets.
@@ -316,6 +354,29 @@ pub struct SafeSettingsResponse {
     pub ra_api_key_set: bool,
     pub auto_scrape_on_import: bool,
     pub auto_ra_on_import: bool,
+    // SSO / OpenID Connect (Authentik)
+    pub oidc_from_env: bool,
+    pub oidc_enabled: bool,
+    pub oidc_provider_name: String,
+    pub oidc_issuer_url: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret_set: bool,
+    pub oidc_redirect_uri: String,
+    pub oidc_scopes: String,
+    pub oidc_auto_register: bool,
+    pub oidc_link_by_email: bool,
+    pub oidc_auto_redirect: bool,
+    pub oidc_disable_local_login: bool,
+    pub oidc_sync_groups: bool,
+    pub oidc_admin_groups: String,
+    pub oidc_import_groups: String,
+    pub oidc_edit_groups: String,
+    pub oidc_delete_groups: String,
+    pub oidc_default_can_download: bool,
+    pub oidc_default_can_import: bool,
+    pub oidc_default_can_edit: bool,
+    pub oidc_default_can_delete: bool,
+    pub oidc_allow_private_ips: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -341,6 +402,63 @@ pub struct UpdateSettingsRequest {
     pub auto_scrape_on_import: bool,
     #[serde(default)]
     pub auto_ra_on_import: Option<bool>,
+    // SSO / OpenID Connect (Authentik)
+    #[serde(default)]
+    pub oidc_enabled: Option<bool>,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
+    #[serde(default)]
+    pub oidc_issuer_url: Option<String>,
+    #[serde(default)]
+    pub oidc_client_id: Option<String>,
+    #[serde(default)]
+    pub oidc_client_secret: Option<String>,
+    #[serde(default)]
+    pub clear_oidc_client_secret: Option<bool>,
+    #[serde(default)]
+    pub oidc_redirect_uri: Option<String>,
+    #[serde(default)]
+    pub oidc_scopes: Option<String>,
+    #[serde(default)]
+    pub oidc_auto_register: Option<bool>,
+    #[serde(default)]
+    pub oidc_link_by_email: Option<bool>,
+    #[serde(default)]
+    pub oidc_auto_redirect: Option<bool>,
+    #[serde(default)]
+    pub oidc_disable_local_login: Option<bool>,
+    #[serde(default)]
+    pub oidc_sync_groups: Option<bool>,
+    #[serde(default)]
+    pub oidc_admin_groups: Option<String>,
+    #[serde(default)]
+    pub oidc_import_groups: Option<String>,
+    #[serde(default)]
+    pub oidc_edit_groups: Option<String>,
+    #[serde(default)]
+    pub oidc_delete_groups: Option<String>,
+    #[serde(default)]
+    pub oidc_default_can_download: Option<bool>,
+    #[serde(default)]
+    pub oidc_default_can_import: Option<bool>,
+    #[serde(default)]
+    pub oidc_default_can_edit: Option<bool>,
+    #[serde(default)]
+    pub oidc_default_can_delete: Option<bool>,
+    #[serde(default)]
+    pub oidc_allow_private_ips: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcTestResult {
+    pub ok: bool,
+    pub message: String,
+    pub issuer: Option<String>,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub userinfo_endpoint: Option<String>,
+    pub end_session_endpoint: Option<String>,
+    pub jwks_keys_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

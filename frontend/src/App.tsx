@@ -33,6 +33,7 @@ import type {
   ConsoleSummary,
   DashboardStats,
   ImportJob,
+  OidcPublicStatus,
   ScrapeBatchState,
   User,
   UserProfile,
@@ -52,10 +53,21 @@ type Tab =
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [oidcStatus, setOidcStatus] = useState<OidcPublicStatus | undefined>(undefined);
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
 
-  const [tab, setTab] = useState<Tab>('dashboard');
+  const [tab, setTab] = useState<Tab>(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      if (p.get('oidc_linked') || p.get('oidc_link_error')) {
+        return 'profile';
+      }
+    } catch {
+      // ignore
+    }
+    return 'dashboard';
+  });
   const [selectedConsoleId, setSelectedConsoleId] = useState<string | null>(null);
   const [selectedGameId, setSelectedGameId] = useState<number | null>(null);
 
@@ -70,6 +82,7 @@ export default function App() {
     try {
       const status = await api.authStatus();
       setNeedsSetup(status.needs_setup);
+      setOidcStatus(status.oidc);
       setUser(status.authenticated ? status.user : null);
     } catch {
       setUser(null);
@@ -227,7 +240,10 @@ export default function App() {
         prev.display_name === p.display_name &&
         prev.avatar_url === p.avatar_url &&
         prev.accent_color === p.accent_color &&
-        prev.totp_enabled === p.totp_enabled
+        prev.totp_enabled === p.totp_enabled &&
+        prev.oidc_linked === p.oidc_linked &&
+        prev.oidc_provider === p.oidc_provider &&
+        prev.has_local_password === p.has_local_password
       ) {
         return prev;
       }
@@ -237,13 +253,18 @@ export default function App() {
         avatar_url: p.avatar_url,
         accent_color: p.accent_color,
         totp_enabled: p.totp_enabled,
+        oidc_linked: p.oidc_linked,
+        oidc_provider: p.oidc_provider,
+        has_local_password: p.has_local_password,
       };
     });
   }, []);
 
   const handleLogout = async () => {
+    let ssoLogoutUrl: string | null | undefined = null;
     try {
-      await api.logout();
+      const res = await api.logout();
+      ssoLogoutUrl = res?.oidc_logout_url;
     } catch {
       // Ignore network/server errors and still clear local session state
     } finally {
@@ -259,6 +280,9 @@ export default function App() {
       setSelectedConsoleId(null);
       setSelectedGameId(null);
       setTab('dashboard');
+      if (ssoLogoutUrl) {
+        window.location.assign(ssoLogoutUrl);
+      }
     }
   };
 
@@ -274,6 +298,7 @@ export default function App() {
     return (
       <AuthScreen
         needsSetup={needsSetup}
+        oidc={oidcStatus}
         onAuthenticated={(u) => {
           setUser(u);
           setNeedsSetup(false);
@@ -566,7 +591,11 @@ export default function App() {
         )}
 
         {tab === 'profile' && (
-          <ProfileView consoles={consoles} onProfileChanged={handleProfileChanged} />
+          <ProfileView
+            consoles={consoles}
+            oidc={oidcStatus}
+            onProfileChanged={handleProfileChanged}
+          />
         )}
 
         {tab === 'admin' && isAdmin && (
@@ -577,7 +606,11 @@ export default function App() {
         )}
 
         {tab === 'settings' && isAdmin && (
-          <SettingsView currentUser={user} onLibraryChanged={refreshData} />
+          <SettingsView
+            currentUser={user}
+            onLibraryChanged={refreshData}
+            onAuthConfigChanged={refreshAuth}
+          />
         )}
         </main>
       </div>

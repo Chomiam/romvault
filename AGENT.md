@@ -24,7 +24,8 @@ Ce document sert de référence technique pour tout agent IA intervenant sur **R
 | `main.rs` | Bootstrap Axum, montage des routes, `DefaultBodyLimit`, démarrage des tâches de fond (janitor staging, recovery compression, vérificateur d'update Docker, shutdown `SIGTERM`). |
 | `db.rs` | Initialisation du pool SQLite `r2d2` (`with_init` pour `PRAGMA`), migrations idempotentes, chiffrement AES-256-GCM des secrets (`encrypt_secret` / `decrypt_secret`), gestion `settings`. |
 | `models.rs` | Structs sérialisables (`Game`, `GameExtra`, `User`, `UserProfile`, `Settings`, etc.). |
-| `auth.rs` | Inscription/login, cookies JWT `HttpOnly`, Argon2, extracteurs `AuthUser` & `AdminUser`, gestion utilisateurs/permissions. |
+| `auth.rs` | Inscription/login, cookies JWT `HttpOnly`, Argon2, extracteurs `AuthUser` & `AdminUser`, gestion utilisateurs/permissions, Single Logout OIDC. |
+| `oidc.rs` | Intégration SSO OpenID Connect / Authentik (découverte `.well-known` + cache `JWKS`, Authorization Code + PKCE S256, vérification JWT/nonce/audience, `UserInfo`, JIT provisioning, liaison e-mail/profil, synchronisation des groupes, protection dernier admin). |
 | `security.rs` | Profil utilisateur (avatars, bannières, stats, badges/XP, passkeys WebAuthn, TOTP 2FA), validation SSRF/OOM (`download_public_image_bytes`), résolution des clés RA par utilisateur. |
 | `systems.rs` | Catalogue des **46 systèmes ES-DE**, extensions reconnues, politiques de compression par console, inspection sécurisée d'archives (`7z`). |
 | `content_kind.rs` | Détection `base` / `update` / `dlc`, extraction binaire TitleID Switch PFS0 (`.nsp`/`.7z`), normalisation NFD/NFC, regroupement et consolidation des coquilles `pending://`. |
@@ -109,7 +110,7 @@ Ce document sert de référence technique pour tout agent IA intervenant sur **R
   - `PUT /api/users/{id}/password` est strictement réservé à `AdminUser` (un utilisateur standard doit passer par `PUT /api/profile/password` qui vérifie `current_password`).
   - Les routes d'édition de médias, suppression média, vérification RA manuelle et gestion de batch scrape doivent vérifier `auth.can_edit_metadata || auth.is_admin()`.
 - **Path Traversal** : avant tout `fs::remove_dir_all` sur un dossier de job staging, valider `Uuid::parse_str` **et** vérifier la contenance après `canonicalize()`.
-- **Secrets au repos** : toutes les clés API (`ss_password`, `igdb_client_secret`, `users.ra_api_key_enc`) doivent être chiffrées via `encrypt_secret` (AES-256-GCM) et **jamais** renvoyées en clair dans les réponses JSON (exposer un booléen `*_set`).
+- **Secrets au repos** : toutes les clés API (`ss_password`, `igdb_client_secret`, `oidc_client_secret`, `users.ra_api_key_enc`) doivent être chiffrées via `encrypt_secret` (AES-256-GCM) et **jamais** renvoyées en clair dans les réponses JSON (exposer un booléen `*_set`).
 
 ### Compression & Stockage (`compressor.rs`, `StorageView.tsx`)
 - **Crash recovery atomique** : `compression_journal.stage = 'committed'` doit être écrit dans la **même transaction SQLite** que `UPDATE games`/`game_extras`. En reprise au démarrage, si la DB pointe déjà vers `target_path` (ou `stage == 'committed'`), préserver `target_path` et supprimer `source_path` — **jamais l'inverse**.

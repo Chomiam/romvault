@@ -318,6 +318,14 @@ pub fn is_valid_accent_color(value: &str) -> bool {
     v.len() == 7 && v.starts_with('#') && v[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+pub fn compute_email_hash(email: &str) -> String {
+    let normalized = email.trim().to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(b"romvault-email-v1:");
+    hasher.update(normalized.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 pub fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
         return Some("png");
@@ -866,6 +874,7 @@ struct RawProfileData {
     ra_username: Option<String>,
     ra_api_key: Option<String>,
     email: Option<String>,
+    oidc_sub: Option<String>,
     recovery_codes_remaining: usize,
     passkeys_count: i64,
     recent_activity: Vec<AuditLogEntry>,
@@ -886,8 +895,9 @@ fn load_raw_profile(
         "SELECT {}, banner_url, bio, favorite_console, ra_username, ra_api_key_enc, email_enc, totp_recovery_codes_enc FROM users WHERE id = ?1",
         USER_SELECT_COLS
     );
-    let (user, banner_url, bio, favorite_console, ra_username, ra_api_key_enc, email_enc, codes_enc): (
+    let (user, banner_url, bio, favorite_console, ra_username, ra_api_key_enc, email_enc, codes_enc, oidc_sub): (
         User,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -899,13 +909,14 @@ fn load_raw_profile(
         .query_row(&sql, params![user_id], |r| {
             Ok((
                 row_to_user(r)?,
-                r.get(15)?,
-                r.get(16)?,
-                r.get(17)?,
                 r.get(18)?,
                 r.get(19)?,
                 r.get(20)?,
                 r.get(21)?,
+                r.get(22)?,
+                r.get(23)?,
+                r.get(24)?,
+                r.get(15).ok().flatten(),
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -994,6 +1005,7 @@ fn load_raw_profile(
         ra_username,
         ra_api_key,
         email,
+        oidc_sub,
         recovery_codes_remaining,
         passkeys_count,
         recent_activity,
@@ -1063,6 +1075,10 @@ async fn build_full_user_profile(
         can_edit_metadata: raw.user.can_edit_metadata,
         can_delete: raw.user.can_delete,
         totp_enabled: raw.user.totp_enabled,
+        oidc_linked: raw.user.oidc_linked,
+        oidc_provider: raw.user.oidc_provider,
+        oidc_sub: raw.oidc_sub,
+        has_local_password: raw.user.has_local_password,
         recovery_codes_remaining: raw.recovery_codes_remaining,
         passkeys_count: raw.passkeys_count,
         created_at: raw.user.created_at,
@@ -1251,6 +1267,7 @@ pub async fn update_profile(
     let email_enc = email_plain
         .as_deref()
         .map(|em| encrypt_secret(em, &state.config.jwt_secret));
+    let email_hash = email_plain.as_deref().map(compute_email_hash);
 
     let ra_username_changed = {
         let conn = match state.db.get() {
@@ -1282,14 +1299,16 @@ pub async fn update_profile(
             "UPDATE users
              SET display_name = ?1,
                  email_enc = ?2,
-                 bio = ?3,
-                 favorite_console = ?4,
-                 accent_color = ?5,
-                 ra_username = ?6
-             WHERE id = ?7",
+                 email_hash = ?3,
+                 bio = ?4,
+                 favorite_console = ?5,
+                 accent_color = ?6,
+                 ra_username = ?7
+             WHERE id = ?8",
             params![
                 display_name,
                 email_enc,
+                email_hash,
                 bio,
                 favorite_console,
                 accent_color,
@@ -2255,6 +2274,7 @@ pub async fn refresh_profile_ra(
 
 #[derive(Deserialize)]
 pub struct ChangeOwnPasswordRequest {
+    #[serde(default)]
     pub current_password: String,
     pub new_password: String,
 }
@@ -2298,7 +2318,9 @@ pub async fn change_own_password(
         }
     };
 
-    if !verify_password(&req.current_password, &current_hash) {
+    // Allow SSO-only users (password_hash == "!oidc") to define their initial local password without a current password
+    let has_local_pw = !current_hash.is_empty() && current_hash != "!oidc";
+    if has_local_pw && !verify_password(&req.current_password, &current_hash) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Mot de passe actuel incorrect" })),
@@ -2553,7 +2575,8 @@ pub async fn totp_disable(
             .into_response();
     }
 
-    if !verify_password(&req.password, &pw_hash) {
+    let has_local_pw = !pw_hash.is_empty() && pw_hash != "!oidc";
+    if has_local_pw && !verify_password(&req.password, &pw_hash) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Mot de passe actuel incorrect" })),
@@ -2649,7 +2672,7 @@ pub async fn login_totp(
     );
     let (mut user, secret_enc, codes_enc): (User, Option<String>, Option<String>) =
         match conn.query_row(&sql, params![claims.sub], |r| {
-            Ok((row_to_user(r)?, r.get(15)?, r.get(16)?))
+            Ok((row_to_user(r)?, r.get(18)?, r.get(19)?))
         }) {
             Ok(v) => v,
             Err(_) => {

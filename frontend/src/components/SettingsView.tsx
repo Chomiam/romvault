@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowDownToLine,
+  Check,
   CheckCircle2,
+  Copy,
   Database,
   FolderPlus,
   FolderSync,
@@ -15,6 +17,7 @@ import {
   RefreshCw,
   Save,
   Shield,
+  ShieldCheck,
   Sparkles,
   Trash2,
   UserPlus,
@@ -28,6 +31,7 @@ import type {
   DockerUpdateStatus,
   FsStatus,
   IgdbTestResult,
+  OidcTestResult,
   ScanResult,
   ScreenScraperTestResult,
   User,
@@ -36,9 +40,14 @@ import type {
 interface Props {
   currentUser: User;
   onLibraryChanged: () => void;
+  onAuthConfigChanged?: () => void;
 }
 
-export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged }) => {
+export const SettingsView: React.FC<Props> = ({
+  currentUser,
+  onLibraryChanged,
+  onAuthConfigChanged,
+}) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [ssPasswordInput, setSsPasswordInput] = useState('');
   const [ssDevPasswordInput, setSsDevPasswordInput] = useState('');
@@ -48,6 +57,10 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
   const [ssTestResult, setSsTestResult] = useState<ScreenScraperTestResult | null>(null);
   const [testingIgdb, setTestingIgdb] = useState(false);
   const [igdbTestResult, setIgdbTestResult] = useState<IgdbTestResult | null>(null);
+  const [oidcSecretInput, setOidcSecretInput] = useState('');
+  const [testingOidc, setTestingOidc] = useState(false);
+  const [oidcTestResult, setOidcTestResult] = useState<OidcTestResult | null>(null);
+  const [copiedRedirectUri, setCopiedRedirectUri] = useState(false);
 
   const [fsStatus, setFsStatus] = useState<FsStatus | null>(null);
   const [users, setUsers] = useState<User[]>([]);
@@ -142,11 +155,34 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
         igdb_client_id: settings.igdb_client_id,
         igdb_client_secret: igdbSecretInput || undefined,
         auto_scrape_on_import: settings.auto_scrape_on_import,
+        oidc_enabled: settings.oidc_from_env ? undefined : settings.oidc_enabled,
+        oidc_provider_name: settings.oidc_from_env ? undefined : settings.oidc_provider_name,
+        oidc_issuer_url: settings.oidc_from_env ? undefined : settings.oidc_issuer_url,
+        oidc_client_id: settings.oidc_from_env ? undefined : settings.oidc_client_id,
+        oidc_client_secret: settings.oidc_from_env ? undefined : (oidcSecretInput || undefined),
+        oidc_redirect_uri: settings.oidc_from_env ? undefined : settings.oidc_redirect_uri,
+        oidc_scopes: settings.oidc_from_env ? undefined : settings.oidc_scopes,
+        oidc_auto_register: settings.oidc_auto_register,
+        oidc_link_by_email: settings.oidc_link_by_email,
+        oidc_auto_redirect: settings.oidc_auto_redirect,
+        oidc_disable_local_login: settings.oidc_disable_local_login,
+        oidc_sync_groups: settings.oidc_sync_groups,
+        oidc_admin_groups: settings.oidc_admin_groups,
+        oidc_import_groups: settings.oidc_import_groups,
+        oidc_edit_groups: settings.oidc_edit_groups,
+        oidc_delete_groups: settings.oidc_delete_groups,
+        oidc_default_can_download: settings.oidc_default_can_download,
+        oidc_default_can_import: settings.oidc_default_can_import,
+        oidc_default_can_edit: settings.oidc_default_can_edit,
+        oidc_default_can_delete: settings.oidc_default_can_delete,
+        oidc_allow_private_ips: settings.oidc_allow_private_ips,
       });
       setSettings(saved);
       setSsPasswordInput('');
       setSsDevPasswordInput('');
       setIgdbSecretInput('');
+      setOidcSecretInput('');
+      onAuthConfigChanged?.();
       const fs = await api.getFsStatus();
       setFsStatus(fs);
       showToast('Configuration sauvegardée (identifiants chiffrés AES-256) !');
@@ -217,6 +253,57 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
       });
     } finally {
       setTestingIgdb(false);
+    }
+  };
+
+  const computedRedirectUri =
+    settings?.oidc_redirect_uri?.trim() ||
+    (typeof window !== 'undefined'
+      ? `${window.location.origin}/api/auth/oidc/callback`
+      : '/api/auth/oidc/callback');
+
+  const handleCopyRedirectUri = async () => {
+    try {
+      await navigator.clipboard.writeText(computedRedirectUri);
+      setCopiedRedirectUri(true);
+      setTimeout(() => setCopiedRedirectUri(false), 2500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleTestOidc = async () => {
+    if (!settings) return;
+    setTestingOidc(true);
+    setOidcTestResult(null);
+    setError(null);
+    try {
+      const res = await api.testOidc(
+        settings.oidc_issuer_url,
+        settings.oidc_client_id,
+        oidcSecretInput || undefined,
+        settings.oidc_allow_private_ips
+      );
+      setOidcTestResult(res);
+      if (oidcSecretInput) {
+        setOidcSecretInput('');
+      }
+      const fresh = await api.getSettings();
+      setSettings(fresh);
+      onAuthConfigChanged?.();
+    } catch (err) {
+      setOidcTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Erreur lors du test Authentik / OIDC',
+        issuer: null,
+        authorization_endpoint: null,
+        token_endpoint: null,
+        userinfo_endpoint: null,
+        end_session_endpoint: null,
+        jwks_keys_count: null,
+      });
+    } finally {
+      setTestingOidc(false);
     }
   };
 
@@ -731,6 +818,378 @@ export const SettingsView: React.FC<Props> = ({ currentUser, onLibraryChanged })
           </section>
         </div>
 
+        {/* Authentik / OpenID Connect SSO Section */}
+        <section className="glass-card rounded-3xl p-6 space-y-5 border border-orange-500/20">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-orange-500/15 border border-orange-500/35 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-5 h-5 text-orange-400" />
+              </div>
+              <div>
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  SSO / OpenID Connect (Authentik)
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Authentification centralisée OAuth2 / OIDC avec PKCE S256, découverte automatique (<code>.well-known</code>), synchronisation des groupes et Single Logout.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {settings.oidc_client_secret_set && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-semibold">
+                  <Lock className="w-3 h-3" />
+                  Secret chiffré
+                </span>
+              )}
+              <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950/70 border border-white/10 text-xs font-semibold text-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={settings.oidc_from_env}
+                  checked={settings.oidc_enabled}
+                  onChange={(e) =>
+                    setSettings({ ...settings, oidc_enabled: e.target.checked })
+                  }
+                  className="accent-orange-500"
+                />
+                Activer le SSO
+              </label>
+            </div>
+          </div>
+
+          {settings.oidc_from_env && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-200 text-xs flex items-center gap-2">
+              <Lock className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                <strong>Fournisseur OIDC piloté par les variables d&apos;environnement</strong> (<code>OIDC_ISSUER_URL</code> / <code>OIDC_CLIENT_ID</code> dans <code>.env</code> ou <code>docker-compose.yml</code>).
+              </span>
+            </div>
+          )}
+
+          {/* Redirect URI Helper Banner */}
+          <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-orange-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-orange-300">
+                Redirect URI à renseigner dans votre Provider OAuth2/OIDC Authentik
+              </div>
+              <code className="block text-xs text-slate-200 font-mono truncate mt-0.5">
+                {computedRedirectUri}
+              </code>
+            </div>
+            <button
+              type="button"
+              onClick={handleCopyRedirectUri}
+              className="px-3 py-1.5 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/35 text-orange-200 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer"
+            >
+              {copiedRedirectUri ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              {copiedRedirectUri ? 'Copié !' : 'Copier l’URI'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <Field
+              label="Nom du bouton SSO"
+              value={settings.oidc_provider_name}
+              onChange={(v) => setSettings({ ...settings, oidc_provider_name: v })}
+              placeholder="Authentik"
+              disabled={settings.oidc_from_env}
+            />
+            <Field
+              label="URL Issuer Authentik (OpenID Configuration)"
+              value={settings.oidc_issuer_url}
+              onChange={(v) => setSettings({ ...settings, oidc_issuer_url: v })}
+              placeholder="https://auth.exemple.fr/application/o/romvault/"
+              disabled={settings.oidc_from_env}
+            />
+            <Field
+              label="Client ID"
+              value={settings.oidc_client_id}
+              onChange={(v) => setSettings({ ...settings, oidc_client_id: v })}
+              placeholder="Client ID généré par Authentik"
+              disabled={settings.oidc_from_env}
+            />
+            <Field
+              label="Client Secret (optionnel si Client Public PKCE)"
+              type="password"
+              value={oidcSecretInput}
+              onChange={setOidcSecretInput}
+              placeholder={
+                settings.oidc_client_secret_set
+                  ? '•••••••• (chiffré AES-256 — laisser vide pour conserver)'
+                  : 'Client Secret Authentik'
+              }
+              disabled={settings.oidc_from_env}
+            />
+            <Field
+              label="Scopes demandés"
+              value={settings.oidc_scopes}
+              onChange={(v) => setSettings({ ...settings, oidc_scopes: v })}
+              placeholder="openid profile email groups"
+              disabled={settings.oidc_from_env}
+            />
+            <Field
+              label="Redirect URI forcé (laisser vide pour détection auto)"
+              value={settings.oidc_redirect_uri}
+              onChange={(v) => setSettings({ ...settings, oidc_redirect_uri: v })}
+              placeholder="Auto (basé sur l'URL publique / reverse proxy)"
+              disabled={settings.oidc_from_env}
+            />
+          </div>
+
+          {/* Behavior & Security Toggles */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-slate-950/55 border border-white/8 text-xs text-slate-300">
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.oidc_auto_register}
+                onChange={(e) =>
+                  setSettings({ ...settings, oidc_auto_register: e.target.checked })
+                }
+                className="accent-orange-500 mt-0.5"
+              />
+              <span>
+                <strong className="text-white">Provisionnement automatique (JIT)</strong>
+                <span className="block text-slate-400">
+                  Crée automatiquement un compte RomVault lors de la 1re connexion Authentik.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.oidc_link_by_email}
+                onChange={(e) =>
+                  setSettings({ ...settings, oidc_link_by_email: e.target.checked })
+                }
+                className="accent-orange-500 mt-0.5"
+              />
+              <span>
+                <strong className="text-white">Liaison automatique par e-mail vérifié</strong>
+                <span className="block text-slate-400">
+                  Rattache automatiquement un compte local existant ayant la même adresse e-mail.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.oidc_sync_groups}
+                onChange={(e) =>
+                  setSettings({ ...settings, oidc_sync_groups: e.target.checked })
+                }
+                className="accent-orange-500 mt-0.5"
+              />
+              <span>
+                <strong className="text-white">Synchroniser les groupes Authentik à chaque connexion</strong>
+                <span className="block text-slate-400">
+                  Met à jour le rôle Admin et les permissions selon le claim <code>groups</code>.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.oidc_allow_private_ips}
+                onChange={(e) =>
+                  setSettings({ ...settings, oidc_allow_private_ips: e.target.checked })
+                }
+                className="accent-orange-500 mt-0.5"
+              />
+              <span>
+                <strong className="text-white">Autoriser réseau local / Docker interne</strong>
+                <span className="block text-slate-400">
+                  Permet à RomVault de contacter une instance Authentik auto-hébergée sur votre LAN/NAS.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.oidc_auto_redirect}
+                onChange={(e) =>
+                  setSettings({ ...settings, oidc_auto_redirect: e.target.checked })
+                }
+                className="accent-orange-500 mt-0.5"
+              />
+              <span>
+                <strong className="text-white">Redirection SSO automatique</strong>
+                <span className="block text-slate-400">
+                  Redirige immédiatement vers Authentik (contournable via <code>/?local=1</code>).
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.oidc_disable_local_login}
+                onChange={(e) =>
+                  setSettings({ ...settings, oidc_disable_local_login: e.target.checked })
+                }
+                className="accent-orange-500 mt-0.5"
+              />
+              <span>
+                <strong className="text-white">Masquer la connexion par mot de passe local</strong>
+                <span className="block text-slate-400">
+                  Affiche uniquement Authentik & Passkeys (lien de secours local toujours présent).
+                </span>
+              </span>
+            </label>
+          </div>
+
+          {/* Authentik Group -> RomVault Role & Granular Permissions Mapping */}
+          <div className="p-4 rounded-2xl bg-slate-950/55 border border-white/8 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Correspondance des groupes Authentik (séparés par des virgules)
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Dans Authentik, assurez-vous que le Property Mapping du scope <code>groups</code> est activé sur le Provider.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <Field
+                label="Groupes Administrateurs (tous droits)"
+                value={settings.oidc_admin_groups}
+                onChange={(v) => setSettings({ ...settings, oidc_admin_groups: v })}
+                placeholder="romvault-admins, authentik Admins"
+              />
+              <Field
+                label="Groupes Importateurs (upload ROMs & BIOS)"
+                value={settings.oidc_import_groups}
+                onChange={(v) => setSettings({ ...settings, oidc_import_groups: v })}
+                placeholder="romvault-importers"
+              />
+              <Field
+                label="Groupes Éditeurs (scraping & métadonnées)"
+                value={settings.oidc_edit_groups}
+                onChange={(v) => setSettings({ ...settings, oidc_edit_groups: v })}
+                placeholder="romvault-editors"
+              />
+              <Field
+                label="Groupes Suppression (suppression ROMs)"
+                value={settings.oidc_delete_groups}
+                onChange={(v) => setSettings({ ...settings, oidc_delete_groups: v })}
+                placeholder="romvault-deleters"
+              />
+            </div>
+
+            <div className="pt-2 border-t border-white/8">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                Permissions par défaut des nouveaux membres SSO (hors groupes ci-dessus)
+              </div>
+              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.oidc_default_can_download}
+                    onChange={(e) =>
+                      setSettings({ ...settings, oidc_default_can_download: e.target.checked })
+                    }
+                    className="accent-cyan-500"
+                  />
+                  Télécharger
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.oidc_default_can_import}
+                    onChange={(e) =>
+                      setSettings({ ...settings, oidc_default_can_import: e.target.checked })
+                    }
+                    className="accent-violet-500"
+                  />
+                  Importer
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.oidc_default_can_edit}
+                    onChange={(e) =>
+                      setSettings({ ...settings, oidc_default_can_edit: e.target.checked })
+                    }
+                    className="accent-amber-500"
+                  />
+                  Éditer métadonnées
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.oidc_default_can_delete}
+                    onChange={(e) =>
+                      setSettings({ ...settings, oidc_default_can_delete: e.target.checked })
+                    }
+                    className="accent-rose-500"
+                  />
+                  Supprimer
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleTestOidc}
+            disabled={
+              testingOidc ||
+              !settings.oidc_issuer_url.trim() ||
+              !settings.oidc_client_id.trim()
+            }
+            className="w-full py-2.5 px-4 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/35 text-orange-200 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+          >
+            {testingOidc ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <PlugZap className="w-4 h-4" />
+            )}
+            {testingOidc
+              ? 'Découverte OIDC (.well-known & JWKS) en cours...'
+              : 'Tester la découverte OpenID Connect (Authentik)'}
+          </button>
+
+          {oidcTestResult && (
+            <div
+              className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                oidcTestResult.ok
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                {oidcTestResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <span>{oidcTestResult.message}</span>
+              </div>
+              {oidcTestResult.ok && (
+                <div className="space-y-1 text-[11px] text-emerald-300/85 font-mono pl-6 break-all">
+                  {oidcTestResult.issuer && <div>Issuer : {oidcTestResult.issuer}</div>}
+                  {oidcTestResult.authorization_endpoint && (
+                    <div>Auth : {oidcTestResult.authorization_endpoint}</div>
+                  )}
+                  {oidcTestResult.userinfo_endpoint && (
+                    <div>UserInfo : {oidcTestResult.userinfo_endpoint}</div>
+                  )}
+                  {oidcTestResult.end_session_endpoint && (
+                    <div>Single Logout : {oidcTestResult.end_session_endpoint}</div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
         <div className="flex justify-end">
           <button
             type="submit"
@@ -971,7 +1430,8 @@ const Field: React.FC<{
   onChange: (v: string) => void;
   placeholder?: string;
   type?: string;
-}> = ({ label, value, onChange, placeholder, type = 'text' }) => (
+  disabled?: boolean;
+}> = ({ label, value, onChange, placeholder, type = 'text', disabled = false }) => (
   <div>
     <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
       {label}
@@ -979,9 +1439,10 @@ const Field: React.FC<{
     <input
       type={type}
       value={value}
+      disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
-      className="w-full px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-violet-500"
+      className="w-full px-3 py-2 rounded-xl bg-slate-950/80 border border-white/10 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-violet-500 disabled:opacity-55"
     />
   </div>
 );

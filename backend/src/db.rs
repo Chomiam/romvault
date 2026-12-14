@@ -258,6 +258,17 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
     let _ = conn.execute("ALTER TABLE users ADD COLUMN accent_color TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN ra_username TEXT", []);
     let _ = conn.execute("ALTER TABLE users ADD COLUMN ra_api_key_enc TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN oidc_sub TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN oidc_issuer TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN oidc_provider TEXT", []);
+    let _ = conn.execute("ALTER TABLE users ADD COLUMN email_hash TEXT", []);
+    let _ = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc_identity ON users(oidc_issuer, oidc_sub) WHERE oidc_sub IS NOT NULL",
+        [],
+    );
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email_hash ON users(email_hash)", []);
+
+    // Backfill email_hash for existing users whose email_enc is already populated (requires master secret if needed later, or done lazily; safe index exists)
     // Ensure existing admin accounts always have full permissions
     let _ = conn.execute(
         "UPDATE users SET can_download = 1, can_import = 1, can_edit_metadata = 1, can_delete = 1 WHERE role = 'admin'",
@@ -275,6 +286,27 @@ pub fn init_pool(db_path: &Path, default_roms_dir: &str) -> Result<DbPool> {
         ("ra_api_key", ""),
         ("auto_scrape_on_import", "true"),
         ("auto_ra_on_import", "true"),
+        ("oidc_enabled", "false"),
+        ("oidc_provider_name", "Authentik"),
+        ("oidc_issuer_url", ""),
+        ("oidc_client_id", ""),
+        ("oidc_client_secret", ""),
+        ("oidc_redirect_uri", ""),
+        ("oidc_scopes", "openid profile email groups"),
+        ("oidc_auto_register", "true"),
+        ("oidc_link_by_email", "true"),
+        ("oidc_auto_redirect", "false"),
+        ("oidc_disable_local_login", "false"),
+        ("oidc_sync_groups", "true"),
+        ("oidc_admin_groups", "romvault-admins,authentik Admins"),
+        ("oidc_import_groups", "romvault-importers"),
+        ("oidc_edit_groups", "romvault-editors"),
+        ("oidc_delete_groups", "romvault-deleters"),
+        ("oidc_default_can_download", "true"),
+        ("oidc_default_can_import", "false"),
+        ("oidc_default_can_edit", "false"),
+        ("oidc_default_can_delete", "false"),
+        ("oidc_allow_private_ips", "true"),
     ];
 
     for (k, v) in defaults {
@@ -341,6 +373,92 @@ pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
         master_secret,
     );
 
+    let parse_env_bool = |var_name: &str| -> Option<bool> {
+        std::env::var(var_name)
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .and_then(|v| match v.as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+    };
+    let env_non_empty = |var_name: &str| -> Option<String> {
+        std::env::var(var_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let db_bool = |key: &str, default_val: bool| -> bool {
+        map.get(key)
+            .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+            .unwrap_or(default_val)
+    };
+
+    let oidc_issuer_url = env_non_empty("OIDC_ISSUER_URL")
+        .unwrap_or_else(|| map.get("oidc_issuer_url").cloned().unwrap_or_default());
+    let oidc_client_id = env_non_empty("OIDC_CLIENT_ID")
+        .unwrap_or_else(|| map.get("oidc_client_id").cloned().unwrap_or_default());
+    let oidc_client_secret_db = decrypt_secret(
+        map.get("oidc_client_secret").map(|s| s.as_str()).unwrap_or(""),
+        master_secret,
+    );
+    let oidc_client_secret = env_non_empty("OIDC_CLIENT_SECRET").unwrap_or(oidc_client_secret_db);
+    let oidc_enabled = parse_env_bool("OIDC_ENABLED").unwrap_or_else(|| {
+        if env_non_empty("OIDC_ISSUER_URL").is_some() && env_non_empty("OIDC_CLIENT_ID").is_some() {
+            true
+        } else {
+            db_bool("oidc_enabled", false)
+        }
+    });
+    let oidc_provider_name = env_non_empty("OIDC_PROVIDER_NAME").unwrap_or_else(|| {
+        map.get("oidc_provider_name")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Authentik".to_string())
+    });
+    let oidc_redirect_uri = env_non_empty("OIDC_REDIRECT_URI")
+        .unwrap_or_else(|| map.get("oidc_redirect_uri").cloned().unwrap_or_default());
+    let oidc_scopes = env_non_empty("OIDC_SCOPES").unwrap_or_else(|| {
+        map.get("oidc_scopes")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "openid profile email groups".to_string())
+    });
+    let oidc_auto_register =
+        parse_env_bool("OIDC_AUTO_REGISTER").unwrap_or_else(|| db_bool("oidc_auto_register", true));
+    let oidc_link_by_email =
+        parse_env_bool("OIDC_LINK_BY_EMAIL").unwrap_or_else(|| db_bool("oidc_link_by_email", true));
+    let oidc_auto_redirect =
+        parse_env_bool("OIDC_AUTO_REDIRECT").unwrap_or_else(|| db_bool("oidc_auto_redirect", false));
+    let oidc_disable_local_login = parse_env_bool("OIDC_DISABLE_LOCAL_LOGIN")
+        .unwrap_or_else(|| db_bool("oidc_disable_local_login", false));
+    let oidc_sync_groups =
+        parse_env_bool("OIDC_SYNC_GROUPS").unwrap_or_else(|| db_bool("oidc_sync_groups", true));
+    let oidc_admin_groups = std::env::var("OIDC_ADMIN_GROUPS")
+        .ok()
+        .unwrap_or_else(|| map.get("oidc_admin_groups").cloned().unwrap_or_default());
+    let oidc_import_groups = std::env::var("OIDC_IMPORT_GROUPS")
+        .ok()
+        .unwrap_or_else(|| map.get("oidc_import_groups").cloned().unwrap_or_default());
+    let oidc_edit_groups = std::env::var("OIDC_EDIT_GROUPS")
+        .ok()
+        .unwrap_or_else(|| map.get("oidc_edit_groups").cloned().unwrap_or_default());
+    let oidc_delete_groups = std::env::var("OIDC_DELETE_GROUPS")
+        .ok()
+        .unwrap_or_else(|| map.get("oidc_delete_groups").cloned().unwrap_or_default());
+    let oidc_default_can_download = parse_env_bool("OIDC_DEFAULT_CAN_DOWNLOAD")
+        .unwrap_or_else(|| db_bool("oidc_default_can_download", true));
+    let oidc_default_can_import = parse_env_bool("OIDC_DEFAULT_CAN_IMPORT")
+        .unwrap_or_else(|| db_bool("oidc_default_can_import", false));
+    let oidc_default_can_edit = parse_env_bool("OIDC_DEFAULT_CAN_EDIT")
+        .unwrap_or_else(|| db_bool("oidc_default_can_edit", false));
+    let oidc_default_can_delete = parse_env_bool("OIDC_DEFAULT_CAN_DELETE")
+        .unwrap_or_else(|| db_bool("oidc_default_can_delete", false));
+    let oidc_allow_private_ips = parse_env_bool("OIDC_ALLOW_PRIVATE_IPS")
+        .unwrap_or_else(|| db_bool("oidc_allow_private_ips", true));
+
     Ok(AppSettings {
         roms_dir: map.get("roms_dir").cloned().unwrap_or_else(|| "/roms".to_string()),
         ss_dev_id,
@@ -361,7 +479,40 @@ pub fn get_settings(pool: &DbPool, master_secret: &str) -> Result<AppSettings> {
             .get("auto_ra_on_import")
             .map(|v| v == "true")
             .unwrap_or(true),
+        oidc_enabled,
+        oidc_provider_name,
+        oidc_issuer_url,
+        oidc_client_id,
+        oidc_client_secret,
+        oidc_redirect_uri,
+        oidc_scopes,
+        oidc_auto_register,
+        oidc_link_by_email,
+        oidc_auto_redirect,
+        oidc_disable_local_login,
+        oidc_sync_groups,
+        oidc_admin_groups,
+        oidc_import_groups,
+        oidc_edit_groups,
+        oidc_delete_groups,
+        oidc_default_can_download,
+        oidc_default_can_import,
+        oidc_default_can_edit,
+        oidc_default_can_delete,
+        oidc_allow_private_ips,
     })
+}
+
+pub fn is_oidc_from_env() -> bool {
+    let has_iss = std::env::var("OIDC_ISSUER_URL")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_cid = std::env::var("OIDC_CLIENT_ID")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    has_iss && has_cid
 }
 
 pub fn get_safe_settings(pool: &DbPool, master_secret: &str) -> Result<SafeSettingsResponse> {
@@ -369,6 +520,7 @@ pub fn get_safe_settings(pool: &DbPool, master_secret: &str) -> Result<SafeSetti
     let env_dev_id = std::env::var("SS_DEV_ID").unwrap_or_default();
     let env_dev_pw = std::env::var("SS_DEV_PASSWORD").unwrap_or_default();
     let ss_dev_from_env = !env_dev_id.trim().is_empty() && !env_dev_pw.trim().is_empty();
+    let oidc_from_env = is_oidc_from_env();
     Ok(SafeSettingsResponse {
         roms_dir: s.roms_dir,
         ss_dev_id: if ss_dev_from_env { String::new() } else { s.ss_dev_id },
@@ -384,6 +536,28 @@ pub fn get_safe_settings(pool: &DbPool, master_secret: &str) -> Result<SafeSetti
         ra_api_key_set: !s.ra_api_key.is_empty(),
         auto_scrape_on_import: s.auto_scrape_on_import,
         auto_ra_on_import: s.auto_ra_on_import,
+        oidc_from_env,
+        oidc_enabled: s.oidc_enabled,
+        oidc_provider_name: s.oidc_provider_name,
+        oidc_issuer_url: s.oidc_issuer_url,
+        oidc_client_id: s.oidc_client_id,
+        oidc_client_secret_set: !s.oidc_client_secret.is_empty(),
+        oidc_redirect_uri: s.oidc_redirect_uri,
+        oidc_scopes: s.oidc_scopes,
+        oidc_auto_register: s.oidc_auto_register,
+        oidc_link_by_email: s.oidc_link_by_email,
+        oidc_auto_redirect: s.oidc_auto_redirect,
+        oidc_disable_local_login: s.oidc_disable_local_login,
+        oidc_sync_groups: s.oidc_sync_groups,
+        oidc_admin_groups: s.oidc_admin_groups,
+        oidc_import_groups: s.oidc_import_groups,
+        oidc_edit_groups: s.oidc_edit_groups,
+        oidc_delete_groups: s.oidc_delete_groups,
+        oidc_default_can_download: s.oidc_default_can_download,
+        oidc_default_can_import: s.oidc_default_can_import,
+        oidc_default_can_edit: s.oidc_default_can_edit,
+        oidc_default_can_delete: s.oidc_default_can_delete,
+        oidc_allow_private_ips: s.oidc_allow_private_ips,
     })
 }
 
@@ -476,6 +650,61 @@ pub fn save_settings(pool: &DbPool, req: &UpdateSettingsRequest, master_secret: 
         }
     }
 
+    let upsert_opt_str = |key: &str, opt: &Option<String>| -> Result<()> {
+        if let Some(ref val) = opt {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, val.trim()],
+            )?;
+        }
+        Ok(())
+    };
+    let upsert_opt_bool = |key: &str, opt: Option<bool>| -> Result<()> {
+        if let Some(val) = opt {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, if val { "true" } else { "false" }],
+            )?;
+        }
+        Ok(())
+    };
+
+    upsert_opt_bool("oidc_enabled", req.oidc_enabled)?;
+    upsert_opt_str("oidc_provider_name", &req.oidc_provider_name)?;
+    upsert_opt_str("oidc_issuer_url", &req.oidc_issuer_url)?;
+    upsert_opt_str("oidc_client_id", &req.oidc_client_id)?;
+    upsert_opt_str("oidc_redirect_uri", &req.oidc_redirect_uri)?;
+    upsert_opt_str("oidc_scopes", &req.oidc_scopes)?;
+    upsert_opt_bool("oidc_auto_register", req.oidc_auto_register)?;
+    upsert_opt_bool("oidc_link_by_email", req.oidc_link_by_email)?;
+    upsert_opt_bool("oidc_auto_redirect", req.oidc_auto_redirect)?;
+    upsert_opt_bool("oidc_disable_local_login", req.oidc_disable_local_login)?;
+    upsert_opt_bool("oidc_sync_groups", req.oidc_sync_groups)?;
+    upsert_opt_str("oidc_admin_groups", &req.oidc_admin_groups)?;
+    upsert_opt_str("oidc_import_groups", &req.oidc_import_groups)?;
+    upsert_opt_str("oidc_edit_groups", &req.oidc_edit_groups)?;
+    upsert_opt_str("oidc_delete_groups", &req.oidc_delete_groups)?;
+    upsert_opt_bool("oidc_default_can_download", req.oidc_default_can_download)?;
+    upsert_opt_bool("oidc_default_can_import", req.oidc_default_can_import)?;
+    upsert_opt_bool("oidc_default_can_edit", req.oidc_default_can_edit)?;
+    upsert_opt_bool("oidc_default_can_delete", req.oidc_default_can_delete)?;
+    upsert_opt_bool("oidc_allow_private_ips", req.oidc_allow_private_ips)?;
+
+    if req.clear_oidc_client_secret == Some(true) {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('oidc_client_secret', '') ON CONFLICT(key) DO UPDATE SET value = ''",
+            [],
+        )?;
+    } else if let Some(ref osec) = req.oidc_client_secret {
+        if !osec.trim().is_empty() {
+            let enc = encrypt_secret(osec.trim(), master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('oidc_client_secret', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+
     Ok(())
 }
 
@@ -538,6 +767,41 @@ pub fn save_igdb_creds(
                 params![enc],
             )?;
         }
+    }
+    Ok(())
+}
+
+pub fn save_oidc_creds(
+    pool: &DbPool,
+    issuer_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    allow_private_ips: Option<bool>,
+    master_secret: &str,
+) -> Result<()> {
+    let conn = pool.get()?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('oidc_issuer_url', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![issuer_url.trim()],
+    )?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('oidc_client_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![client_id.trim()],
+    )?;
+    if let Some(sec) = client_secret {
+        if !sec.trim().is_empty() {
+            let enc = encrypt_secret(sec.trim(), master_secret);
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('oidc_client_secret', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![enc],
+            )?;
+        }
+    }
+    if let Some(allow_priv) = allow_private_ips {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('oidc_allow_private_ips', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if allow_priv { "true" } else { "false" }],
+        )?;
     }
     Ok(())
 }

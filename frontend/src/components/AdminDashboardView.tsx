@@ -55,6 +55,31 @@ const ACTION_META: Record<string, { label: string; color: string; icon: React.Re
     color: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30',
     icon: <LogIn className="w-3.5 h-3.5" />,
   },
+  login_oidc: {
+    label: 'Connexion SSO',
+    color: 'text-orange-300 bg-orange-500/15 border-orange-500/30',
+    icon: <ShieldCheck className="w-3.5 h-3.5" />,
+  },
+  oidc_registered: {
+    label: 'Inscription SSO',
+    color: 'text-orange-300 bg-orange-500/15 border-orange-500/30',
+    icon: <UserPlus className="w-3.5 h-3.5" />,
+  },
+  oidc_auto_linked: {
+    label: 'Liaison SSO (e-mail)',
+    color: 'text-orange-300 bg-orange-500/15 border-orange-500/30',
+    icon: <ShieldCheck className="w-3.5 h-3.5" />,
+  },
+  oidc_linked: {
+    label: 'Liaison SSO',
+    color: 'text-orange-300 bg-orange-500/15 border-orange-500/30',
+    icon: <ShieldCheck className="w-3.5 h-3.5" />,
+  },
+  oidc_unlinked: {
+    label: 'SSO dissocié',
+    color: 'text-rose-300 bg-rose-500/15 border-rose-500/30',
+    icon: <ShieldAlert className="w-3.5 h-3.5" />,
+  },
   download_rom: {
     label: 'Téléchargement ROM',
     color: 'text-cyan-300 bg-cyan-500/15 border-cyan-500/30',
@@ -673,6 +698,11 @@ export const AdminDashboardView: React.FC<Props> = ({ currentUser, onOpenGame })
                       >
                         {isAdm ? 'Admin' : 'Utilisateur'}
                       </span>
+                      {u.oidc_linked && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-orange-500/15 text-orange-300 border border-orange-500/30">
+                          SSO {u.oidc_provider || 'Authentik'}
+                        </span>
+                      )}
                       {blocked ? (
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/35">
                           {u.blocked_until === 'permanent'

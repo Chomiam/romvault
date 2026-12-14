@@ -10,6 +10,9 @@ export interface User {
   can_edit_metadata: boolean;
   can_delete: boolean;
   totp_enabled: boolean;
+  oidc_linked?: boolean;
+  oidc_provider?: string | null;
+  has_local_password?: boolean;
   blocked_until: string | null;
   block_reason: string | null;
   last_login_at: string | null;
@@ -76,6 +79,10 @@ export interface UserProfile {
   can_edit_metadata: boolean;
   can_delete: boolean;
   totp_enabled: boolean;
+  oidc_linked?: boolean;
+  oidc_provider?: string | null;
+  oidc_sub?: string | null;
+  has_local_password?: boolean;
   recovery_codes_remaining: number;
   passkeys_count: number;
   created_at: string;
@@ -188,10 +195,18 @@ export interface AdminOverview {
   top_users: UserActivityStat[];
 }
 
+export interface OidcPublicStatus {
+  enabled: boolean;
+  provider_name: string;
+  auto_redirect: boolean;
+  disable_local_login: boolean;
+}
+
 export interface AuthStatus {
   needs_setup: boolean;
   authenticated: boolean;
   user: User | null;
+  oidc?: OidcPublicStatus;
 }
 
 export interface ConsoleSummary {
@@ -364,6 +379,29 @@ export interface AppSettings {
   ra_api_key_set: boolean;
   auto_scrape_on_import: boolean;
   auto_ra_on_import: boolean;
+  // SSO / OpenID Connect (Authentik)
+  oidc_from_env: boolean;
+  oidc_enabled: boolean;
+  oidc_provider_name: string;
+  oidc_issuer_url: string;
+  oidc_client_id: string;
+  oidc_client_secret_set: boolean;
+  oidc_redirect_uri: string;
+  oidc_scopes: string;
+  oidc_auto_register: boolean;
+  oidc_link_by_email: boolean;
+  oidc_auto_redirect: boolean;
+  oidc_disable_local_login: boolean;
+  oidc_sync_groups: boolean;
+  oidc_admin_groups: string;
+  oidc_import_groups: string;
+  oidc_edit_groups: string;
+  oidc_delete_groups: string;
+  oidc_default_can_download: boolean;
+  oidc_default_can_import: boolean;
+  oidc_default_can_edit: boolean;
+  oidc_default_can_delete: boolean;
+  oidc_allow_private_ips: boolean;
 }
 
 export interface UpdateSettingsPayload {
@@ -380,6 +418,40 @@ export interface UpdateSettingsPayload {
   ra_api_key?: string;
   auto_scrape_on_import: boolean;
   auto_ra_on_import?: boolean;
+  // SSO / OpenID Connect (Authentik)
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string;
+  oidc_issuer_url?: string;
+  oidc_client_id?: string;
+  oidc_client_secret?: string;
+  clear_oidc_client_secret?: boolean;
+  oidc_redirect_uri?: string;
+  oidc_scopes?: string;
+  oidc_auto_register?: boolean;
+  oidc_link_by_email?: boolean;
+  oidc_auto_redirect?: boolean;
+  oidc_disable_local_login?: boolean;
+  oidc_sync_groups?: boolean;
+  oidc_admin_groups?: string;
+  oidc_import_groups?: string;
+  oidc_edit_groups?: string;
+  oidc_delete_groups?: string;
+  oidc_default_can_download?: boolean;
+  oidc_default_can_import?: boolean;
+  oidc_default_can_edit?: boolean;
+  oidc_default_can_delete?: boolean;
+  oidc_allow_private_ips?: boolean;
+}
+
+export interface OidcTestResult {
+  ok: boolean;
+  message: string;
+  issuer: string | null;
+  authorization_endpoint: string | null;
+  token_endpoint: string | null;
+  userinfo_endpoint: string | null;
+  end_session_endpoint: string | null;
+  jwks_keys_count: number | null;
 }
 
 export interface IgdbTestResult {

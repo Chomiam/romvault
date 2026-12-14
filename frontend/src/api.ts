@@ -21,6 +21,7 @@ import type {
   ImportJob,
   LoginResponse,
   MediaCandidate,
+  OidcTestResult,
   PasskeyInfo,
   ProfileMediaLibraryResponse,
   ProfileMediaSearchResponse,
@@ -124,10 +125,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
-  login: (username: string, password: string) =>
+  login: (username: string, password: string, force_local?: boolean) =>
     apiFetch<LoginResponse>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, force_local: Boolean(force_local) }),
     }),
   loginTotp: (challenge_token: string, code: string) =>
     apiFetch<{ user: User; token: string }>('/api/auth/login/totp', {
@@ -144,7 +145,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ challenge_id, credential }),
     }),
-  logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logout: () =>
+    apiFetch<{ ok: boolean; oidc_logout_url?: string | null }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+  oidcLoginUrl: () => '/api/auth/oidc/login',
+  oidcLinkStart: () =>
+    apiFetch<{ url: string }>('/api/profile/oidc/link/start', { method: 'POST' }),
+  oidcUnlink: () =>
+    apiFetch<{ ok: boolean }>('/api/profile/oidc/link', { method: 'DELETE' }),
 
   // User Profile, TOTP & Passkeys
   getProfile: () => apiFetch<UserProfile>('/api/profile'),
@@ -575,6 +584,22 @@ export const api = {
         igdb_client_id,
         igdb_client_secret:
           igdb_client_secret && igdb_client_secret.length > 0 ? igdb_client_secret : null,
+      }),
+    }),
+  testOidc: (
+    oidc_issuer_url: string,
+    oidc_client_id: string,
+    oidc_client_secret?: string,
+    oidc_allow_private_ips?: boolean
+  ) =>
+    apiFetch<OidcTestResult>('/api/config/test-oidc', {
+      method: 'POST',
+      body: JSON.stringify({
+        oidc_issuer_url,
+        oidc_client_id,
+        oidc_client_secret:
+          oidc_client_secret && oidc_client_secret.length > 0 ? oidc_client_secret : null,
+        oidc_allow_private_ips: oidc_allow_private_ips ?? true,
       }),
     }),
   getFsStatus: () => apiFetch<FsStatus>('/api/config/fs-status'),

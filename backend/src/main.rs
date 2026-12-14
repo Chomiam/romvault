@@ -8,6 +8,7 @@ mod crypto;
 mod db;
 mod importer;
 mod models;
+mod oidc;
 mod region_detect;
 mod retroachievements;
 mod routes;
@@ -168,6 +169,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/auth/login/totp", post(security::login_totp))
         .route("/auth/passkey/login/start", post(security::passkey_login_start))
         .route("/auth/passkey/login/finish", post(security::passkey_login_finish))
+        .route("/auth/oidc/login", get(oidc::oidc_login_start))
+        .route("/auth/oidc/callback", get(oidc::oidc_callback))
         .route("/auth/logout", post(auth::logout))
         // User Profile, TOTP & Passkeys
         .route("/profile", get(security::get_profile).put(security::update_profile))
@@ -202,6 +205,8 @@ async fn main() -> anyhow::Result<()> {
             "/profile/passkeys/register/finish",
             post(security::passkey_register_finish),
         )
+        .route("/profile/oidc/link/start", post(oidc::oidc_link_start))
+        .route("/profile/oidc/link", delete(oidc::oidc_unlink))
         .route("/users", get(auth::list_users).post(auth::create_user))
         .route("/users/{id}/password", put(auth::update_password))
         .route("/users/{id}", delete(auth::delete_user))
@@ -272,6 +277,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/config/batch-scrape", post(routes::batch_scrape_handler))
         .route("/config/test-screenscraper", post(routes::test_screenscraper_handler))
         .route("/config/test-igdb", post(routes::test_igdb_handler))
+        .route("/config/test-oidc", post(oidc::test_oidc_handler))
         // Scraping Control Center
         .route("/scraper/overview", get(scrape_manager::get_scrape_overview))
         .route("/scraper/status", get(scrape_manager::get_scrape_status))
